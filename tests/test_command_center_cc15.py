@@ -225,6 +225,24 @@ def test_the_hook_passes_owner_and_scratch_names_and_other_dirs(gate):
     assert "worktree_gate_blocked" not in st.load_session(SID)
 
 
+def test_a_path_built_from_a_shell_variable_is_checked_too(gate, monkeypatch):
+    def ask_fresh(command):
+        s = st.load_session(SID)
+        s["worktree_gate_blocked"] = False
+        st.write_session(s)
+        return ask(gate, command)
+
+    assert ask_fresh("W=/var/lib/wts; git worktree add -q --detach $W/ng_mut2 main")  # live 11-02: this slipped by
+    monkeypatch.setenv("WTS", "/var/lib/wts")
+    assert ask_fresh("git worktree add ${WTS}/ng_mut3 main")
+    assert ask_fresh("W=/var/lib/wts && git worktree add $W/ops-cc15-y main") is None
+
+
+def test_an_unknown_variable_is_skipped_not_guessed(gate):
+    assert ask(gate, "git worktree add $NOPE_UNSET/ng_mut4 main") is None
+    assert "worktree_gate_blocked" not in st.load_session(SID)
+
+
 def test_a_session_with_no_prompt_is_told_scratch_or_claim(gate, tmp_path):
     other = "dddd4444-0000-0000-0000-000000000004"
     write_sessions(tmp_path / "tracker", [session(other)])

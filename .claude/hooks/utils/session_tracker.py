@@ -1013,10 +1013,21 @@ WORKTREE_NAME_REASON = (
 
 
 def _worktree_adds(command: str, cwd: str) -> list[str]:
-    """The paths of the ``git worktree add`` runs this command executes (resolved against cwd and ``-C``)."""
+    """The paths of the ``git worktree add`` runs this command executes (resolved against cwd and ``-C``; ``$VAR`` from an
+    earlier ``VAR=…`` in the command or the environment; a path still holding ``$`` is skipped, not guessed)."""
     out = []
     cur = cwd
+    env: dict[str, str] = {}
+
+    def expand(word: str) -> str:
+        return re.sub(r"\$\{?([A-Za-z_]\w*)\}?", lambda m: env.get(m.group(1), os.environ.get(m.group(1), m.group(0))), word)
+
     for seg in _segments(command):
+        for word in seg:
+            if not _ENV_ASSIGN.match(word):
+                break
+            name, _, value = word.partition("=")
+            env[name] = expand(value)
         for run in _executed(seg):
             if run[0] == "cd" and len(run) > 1 and run[1] not in ("-", "~-"):
                 cur = _resolve(run[1], cur)
@@ -1034,8 +1045,8 @@ def _worktree_adds(command: str, cwd: str) -> list[str]:
             if run[i:i + 2] != ["worktree", "add"]:
                 continue
             j = _skip_opts(run, i + 2, ("-b", "-B", "--reason", "--orphan"))
-            if j < len(run):
-                out.append(_resolve(run[j], git_dir))
+            if j < len(run) and "$" not in expand(run[j]):
+                out.append(_resolve(expand(run[j]), git_dir))
     return out
 
 
