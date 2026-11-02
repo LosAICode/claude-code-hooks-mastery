@@ -269,14 +269,17 @@ def content_tree(d: str, untracked: list[str]) -> str:
     os.unlink(index)  # git wants no file or a real index, never an empty one
     env = {**os.environ, "GIT_INDEX_FILE": index}
     try:
-        def run(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-            return subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, env=env, input=stdin)
+        def run(*args: str, stdin: str | None = None) -> str:
+            res = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, env=env, input=stdin)
+            if res.returncode != 0:  # an empty answer on both sides must never pass as "the same"
+                raise ArchiveRefused(f"git {args[0]} failed in {d}: {res.stderr.strip()[:160]}")
+            return res.stdout.strip()
 
         run("read-tree", "HEAD")
         run("add", "-u")
         if untracked:
             run("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul", stdin="\0".join(untracked))
-        return run("write-tree").stdout.strip()
+        return run("write-tree")
     finally:
         if os.path.exists(index):
             os.unlink(index)
@@ -322,7 +325,8 @@ def archive(repo: str | Path, wt: dict, out_dir: str = ARCHIVE_DIR, busy: Iterab
     scratch = tempfile.mkdtemp(prefix=".verify-", dir=out_dir)
     why = None
     try:
-        git(repo, "worktree", "add", "-q", "--detach", scratch, base)
+        if git(repo, "worktree", "add", "-q", "--detach", scratch, base).returncode != 0:
+            raise ArchiveRefused(f"could not make a scratch worktree on {base[:9]}; the files stay at {stem}.*")
         env = {**os.environ, "GIT_COMMITTER_NAME": "park", "GIT_COMMITTER_EMAIL": "park@neurogen.invalid"}
         if "patch" in files:
             with open(files["patch"]) as f:
@@ -330,7 +334,8 @@ def archive(repo: str | Path, wt: dict, out_dir: str = ARCHIVE_DIR, busy: Iterab
                                     text=True, env=env)
             if am.returncode != 0:
                 why = f"git am failed: {am.stderr.strip()[:160]}"
-            elif git(scratch, "rev-parse", "HEAD^{tree}").stdout != git(repo, "rev-parse", f"{head}^{{tree}}").stdout:
+            elif (git(scratch, "rev-parse", "HEAD^{tree}").stdout.strip() or "?") != git(
+                    repo, "rev-parse", f"{head}^{{tree}}").stdout.strip():
                 why = "the patch does not rebuild the commits' tree (merge commits?)"
         if not why and "uncommitted" in files:
             ap = git(scratch, "apply", "--binary", files["uncommitted"])
@@ -339,8 +344,12 @@ def archive(repo: str | Path, wt: dict, out_dir: str = ARCHIVE_DIR, busy: Iterab
         if not why and "untracked" in files:
             with tarfile.open(files["untracked"]) as tar:
                 tar.extractall(scratch, filter="tar")
-        if not why and content_tree(scratch, extra) != want:
-            why = "the archive does not rebuild the same content"
+        if not why:
+            try:
+                if content_tree(scratch, extra) != want:
+                    why = "the archive does not rebuild the same content"
+            except ArchiveRefused as e:
+                why = str(e)
     finally:
         git(repo, "worktree", "remove", "--force", scratch)
         shutil.rmtree(scratch, ignore_errors=True)
