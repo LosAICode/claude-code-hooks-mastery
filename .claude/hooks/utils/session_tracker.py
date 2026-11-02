@@ -1004,6 +1004,83 @@ def landing_guard(payload: dict[str, Any], cfg: dict[str, Any], git: GitRunner =
         return None
 
 
+# --- worktree names (CC15) -------------------------------------------------------------------------
+
+WORKTREE_NAME_REASON = (
+    "BLOCKED once: name a new worktree under {root} after its owner so the nightly clean-up and /cc can tell whose it "
+    "is: {want}. Rename the path and run it again (this session is not asked twice)."
+)
+
+
+def _worktree_adds(command: str, cwd: str) -> list[str]:
+    """The paths of the ``git worktree add`` runs this command executes (resolved against cwd and ``-C``)."""
+    out = []
+    cur = cwd
+    for seg in _segments(command):
+        for run in _executed(seg):
+            if run[0] == "cd" and len(run) > 1 and run[1] not in ("-", "~-"):
+                cur = _resolve(run[1], cur)
+                continue
+            if os.path.basename(run[0]) != "git":
+                continue
+            i, git_dir = 1, cur
+            while i < len(run) and run[i].startswith("-"):
+                if run[i] in ("-C", "-c") and i + 1 < len(run):
+                    if run[i] == "-C":
+                        git_dir = _resolve(run[i + 1], git_dir)
+                    i += 2
+                else:
+                    i += 1
+            if run[i:i + 2] != ["worktree", "add"]:
+                continue
+            j = _skip_opts(run, i + 2, ("-b", "-B", "--reason", "--orphan"))
+            if j < len(run):
+                out.append(_resolve(run[j], git_dir))
+    return out
+
+
+def worktree_name_gate(payload: dict[str, Any], cfg: dict[str, Any]) -> str | None:
+    """PreToolUse Bash: once per session, the block message for a ``git worktree add`` under ``prompts.worktree_root``
+    whose name does not start with the claimed prompt's ``<module>-<id>`` or ``scratch-`` (CC15 Do 4). Never raises."""
+    try:
+        spec = cfg.get("prompts")
+        if not isinstance(spec, dict) or not spec.get("worktree_root"):
+            return None
+        root = os.path.normpath(str(spec["worktree_root"]))
+        command = str((payload.get("tool_input") or {}).get("command") or "")
+        if "worktree" not in command:
+            return None
+        paths = [p for p in _worktree_adds(command, str(payload.get("cwd") or "")) if os.path.dirname(p) == root]
+        if not paths:
+            return None
+        session = load_session(str(payload.get("session_id") or "")) if payload.get("session_id") else None
+        if not session or session.get("worktree_gate_blocked"):
+            return None  # no record to remember the one ask by: never block twice
+        prefix = None
+        if session.get("prompt_claimed") and session.get("prompt_file") and spec.get("repo"):
+            import importlib
+
+            pc = importlib.import_module(_PROMPT_CENTER_MODULE)
+            try:
+                meta = pc.parse_frontmatter((Path(str(spec["repo"])) / str(session["prompt_file"])).read_text())[0]
+            except OSError:
+                meta = {}
+            if meta.get("module") and meta.get("id"):
+                prefix = f"{meta['module']}-{meta['id']}".lower()
+        bad = [p for p in paths if not os.path.basename(p).lower().startswith(("scratch-",) + ((prefix,) if prefix else ()))]
+        if not bad:
+            return None
+        session["worktree_gate_blocked"] = True
+        write_session(session)
+        want = (f"{root}/{prefix}-<what> for this prompt's work, or {root}/scratch-<what> for a mutation, rehearsal "
+                f"or diag tree (archived after 1 day untouched)" if prefix else
+                f"{root}/scratch-<what> (this session holds no prompt; claim one to use <module>-<id>-<what>)")
+        return WORKTREE_NAME_REASON.format(root=root, want=want)
+    except Exception as e:
+        log_error("worktree_name_gate", e)
+        return None
+
+
 # --- verify gate (owner 11-01) --------------------------------------------------------------------
 
 VERIFY_RECORD = "verified.jsonl"

@@ -74,7 +74,7 @@ python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA
 python3 scripts/command_center.py claim <ref> --session SID [--no-commit]   # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14)
-python3 scripts/command_center.py park <worktree> [--archive]             # parked commits -> archive/<branch>.patch, checked, then remove (CC14)
+python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
 python3 scripts/command_center.py audit [--module M]      # exit 1 when it finds something
@@ -97,7 +97,8 @@ spends credits, writes a file or starts a session.
 `--json` lists `running`, `stalled` and `blocked` prompts with `updated`, `session_id` and `session_live`, so a check can
 age a stalled prompt or spot a blocked one whose session is gone. `sessions` holds the Sessions rows (below) as
 `{sid, sid8, state, age_s, waiting_on, prompt, unclaimed, branch, worktree, last_commit, task}`, `session_counts` the
-header counts, and `parked` the Parked prompts with their `tip` and `age_s`.
+header counts, `parked` the Parked prompts with their `tip` and `age_s`, and `stale_branches` the on-branch ones idle
+3 days+ (shown under Stalled).
 
 **Sessions** (CC8: every live session, one list). Every live session (`pc.live_session_ids`: not ended, seen in the
 last 2 h), WAITING ON YOU first (with the tool or message it waits on: `waiting_reason`, else `last_tool`), then the
@@ -111,7 +112,9 @@ same card. A session is joined to a prompt by its `prompt_file`, by the prompt's
 words claim it (`run X`); a task that only mentions a prompt (`look at X`) is no run.
 
 **Parked** (report only): an `on-branch` prompt no live session holds whose `updated` (else the file's mtime) is 24 h
-old or more, with its branch tip (the last sha in `commits:`) and age. Rerun its session or `set` its real status.
+old or more (under 3 days), with its branch tip (the last sha in `commits:`) and age. Rerun its session or `set` its
+real status. At 3 days+ (CC15) it moves under **Stalled** as `on-branch Nd, land or park`: land the branch, or `park`
+its worktree.
 
 `set` updates the frontmatter, regenerates that module's table and the board, and commits those files with a
 pathspec (`docs(prompts): <module> <ID> → <status>`), because an uncommitted edit in a shared tree blocks any later
@@ -335,15 +338,39 @@ the command then says so and the next run catches up. `board-check` ignores the 
   main, nothing is uncommitted, every untracked file is noise (`venv`, `__pycache__`, `.pytest_cache`,
   `discovery_reports/`, `tests/browser/artifacts/`, …) or byte-identical on main, no process has its cwd or a file open
   in it, and no other prompt's `proof:`/`tests:`/`notes:` names its path. Each REMOVE and KEEP prints its reason;
-  `--dry-run` shows the plan and writes nothing; `--keep-worktree` skips it. Never `-D`.
+  `--dry-run` shows the plan and writes nothing; `--keep-worktree` skips it. `-D` only for a branch that landed under
+  another sha (CC15: `git cherry` finds every commit on main, or `git merge-tree --write-tree main <head>` equals
+  main's tree, i.e. a squash or cherry-pick landing); those count as merged.
 - **Nightly disk report.** neurogenserver's `scripts/cleanup_dev_copies.py` (cron 04:30) applies the same rules to
   `/var/lib/neurogen-worktrees`, deletes merged branches with no worktree (`-d`, tip older than 3 days), reads
   `/var/tmp` + `/tmp` (report only, entries over 50 MB) and writes `disk_report.json`. `/cc` then shows a disk header
   (`Disk · / 74% · /tmp 96% ⚠ · report 11-03 04:30`; ⚠ at / >= 85 %, /tmp >= 90 %) and **Parked, N GB**: worktrees with
-  unmerged commits untouched 7 days+, by prompt, oldest first. `park <worktree> --archive` (the owner's call per
-  branch) writes `git format-patch` of its commits to `<archive_dir>/<branch>.patch` (+ `.json` with the restore line),
-  applies it in a scratch worktree on its base and compares trees, and only then removes the worktree and `-D`s the
-  branch. It refuses a worktree with uncommitted edits or untracked files not on main.
+  unmerged commits untouched 7 days+, by prompt, oldest first.
+
+## Worktrees never pile up (CC15, 2026-11-02)
+
+On 11-02, 82 worktrees (20 GB) stayed forever: dirty mutation trees with no commits, trees no prompt owned, squash-landed
+branches, on-branch work nobody landed.
+
+- **Names.** Make a worktree under `/var/lib/neurogen-worktrees/` as `<module>-<ID>-<what>` (lower case, the claimed
+  prompt's, e.g. `ops-cc15-hooks`) or `scratch-<what>` (mutation, rehearsal, diag). A PreToolUse hook
+  (`session_tracker.worktree_name_gate`, config `prompts.worktree_root`) refuses any other name once per session and
+  gives the right one. A mutation check removes its own scratch tree when it ends (`git worktree remove --force`).
+- **Archive.** `park <worktree> [--archive]` (`prompt_cleanup.archive`) saves everything a tree would lose to
+  `<archive_dir>/<name>.*`: `.patch` (`format-patch base..head`), `.uncommitted.diff` (`git diff --binary HEAD`),
+  `.untracked.tar.gz` (untracked files that are not noise and not on main) and `.json` (path, repo, branch, base, head,
+  files, the restore line). It applies them in a scratch worktree on `base` and compares content trees (HEAD + tracked
+  edits + those untracked files, built in a throwaway index); only on a match does it remove the tree and `-D` its
+  branch. It refuses on a mismatch (the files stay), a tree in use, or nothing to save. A taken name gets a
+  `-YYYYMMDD-HHMMSS` suffix.
+- **Nightly (04:30).** `cleanup_dev_copies.py --apply` archives and removes a tree that would lose work once it has
+  been untouched 7 days (1 day for `scratch-*`), unless an **open** prompt (not done/skipped/superseded) names its path
+  or branch, a live session works in it, or a process uses it. A finished prompt naming a tree no longer keeps it.
+  Each one logs `ARCHIVE <GB> <path> -> <files> (<why>)` and lands in the report's `archived`. Merged, clean trees go
+  after 3 days as before.
+- **Restore.** Run the `restore` line of `/var/lib/neurogen-ops/archive/<name>.json`: `git worktree add -b <name>
+  <path> <base>`, then `git am <name>.patch`, `git apply --binary <name>.uncommitted.diff`, `tar -xzf
+  <name>.untracked.tar.gz -C <path>` (only the files it has).
 - **Sandbox copies.** Name a frozen copy `$(command_center.py sbx-path)` (`/var/tmp/sbx-<module>-<ID>-<n>`):
   `run_sandboxed_tests.sh` removes it when its run ends (`--keep-root` keeps it for a rerun); `set … done` removes any
   left.
@@ -438,7 +465,8 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
-| `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes patches (default `/var/lib/neurogen-ops/archive`) |
+| `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
+| `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |
 | `prod_revision` | `deploy-plan`: a read-only shell query printing prod's `alembic_version` head(s), e.g. `psql -h 127.0.0.1 -U postgres -d neurogenserver -tAc 'SELECT version_num FROM alembic_version'`; unset = "alembic_version unread" |
 
 ## Migration

@@ -451,11 +451,10 @@ def test_park_archive_writes_a_patch_that_rebuilds_the_branch_then_removes_it(bo
     assert git(tmp_path / "restored", "rev-parse", "HEAD^{tree}") == tip_tree
 
 
-def test_park_refuses_uncommitted_edits_or_stray_files(box, parked_wt, capsys):
+def test_park_archives_uncommitted_edits_and_stray_files_too(box, parked_wt, capsys, tmp_path):
+    # CC15 Do 1 replaced CC14's refusal: they go to <name>.uncommitted.diff and <name>.untracked.tar.gz
     (parked_wt / "idea0.py").write_text("edited\n")
-    assert run("park", str(parked_wt), "--archive") == 2
-    assert "uncommitted" in capsys.readouterr().err
-    git(parked_wt, "checkout", "--", "idea0.py")
     (parked_wt / "scratch.txt").write_text("mine\n")
-    assert run("park", str(parked_wt), "--archive") == 2
-    assert "not on main" in capsys.readouterr().err and parked_wt.is_dir()
+    assert run("park", str(parked_wt), "--archive") == 0
+    files = json.loads((tmp_path / "archive" / "old-idea.json").read_text())["files"]
+    assert set(files) == {"patch", "uncommitted", "untracked"} and not parked_wt.exists()
