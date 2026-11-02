@@ -44,6 +44,8 @@
     "module_aliases": {
       "Sec": "security"
     },
-    "message": "`{prompt}` is still `running`. Set its final status: `python3 {script} set {ref} done|deployed|on-main|on-branch|blocked --commit <sha> --notes '<one line>'` (it commits the prompt, its module README and the board with a pathspec)."
+    "message": "`{prompt}` is still `running`. Set its final status: `python3 {script} set {ref} done|deployed|on-main|on-branch|blocked --commit <sha> --notes '<one line>'` (it commits the prompt, its module README and the board with a pathspec).",
+    "worktree_root": "/var/lib/project-worktrees",
+    "archive_dir": "/var/lib/project-ops/archive"
   }
 }

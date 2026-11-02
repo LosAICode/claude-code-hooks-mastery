@@ -30,6 +30,11 @@ try:
 except Exception:  # no guard rather than a broken hook
     landing_guard = None
 
+try:
+    from session_tracker import worktree_name_gate
+except Exception:  # no gate rather than a broken hook
+    worktree_name_gate = None
+
 def is_dangerous_rm_command(command):
     """
     Comprehensive detection of dangerous rm commands.
@@ -142,6 +147,14 @@ def main():
         if tool_name == 'Bash' and landing_guard is not None:  # no code lands on main mid-restart (CC14)
             try:
                 reason = landing_guard(input_data, load_config())
+            except Exception:
+                reason = None
+            if reason:
+                print(reason, file=sys.stderr)
+                sys.exit(2)
+        if tool_name == 'Bash' and worktree_name_gate is not None:  # every new worktree names its owner (CC15)
+            try:
+                reason = worktree_name_gate(input_data, load_config())
             except Exception:
                 reason = None
             if reason:

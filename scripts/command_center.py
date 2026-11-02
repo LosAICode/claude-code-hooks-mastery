@@ -19,7 +19,7 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py board-markers [--no-commit]   # once: a generated Prompts: line per module row
     python3 scripts/command_center.py claim <ref> --session SID [--no-commit]   # attach a live session (or take over an on-main one)
     python3 scripts/command_center.py sbx-path [module/ID]                # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy
-    python3 scripts/command_center.py park <worktree> [--archive]         # parked commits -> patch file, then remove
+    python3 scripts/command_center.py park <worktree> [--archive]         # commits + edits + stray files -> archive, then remove
     python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
     python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, oldest first
     python3 scripts/command_center.py deploy-plan [--module M] [--json]  # guards, migrations, restart order, proofs (prints only)
@@ -214,9 +214,19 @@ def session_line(r: dict[str, Any]) -> str:
 
 
 PARKED_AFTER_S = 24 * 3600
+STALE_BRANCH_S = 3 * 86400  # CC15 Do 5: on-branch this long with no session = Stalled, "land or park"
 
 
 def parked(view: View) -> list[tuple[str, pc.Prompt, str, int]]:
+    """The idle on-branch prompts not yet stale (24 h to 3 days); the older ones are ``stale_branches``."""
+    return [row for row in idle_branches(view) if row[3] < STALE_BRANCH_S]
+
+
+def stale_branches(view: View) -> list[tuple[str, pc.Prompt, str, int]]:
+    return [row for row in idle_branches(view) if row[3] >= STALE_BRANCH_S]
+
+
+def idle_branches(view: View) -> list[tuple[str, pc.Prompt, str, int]]:
     """(module, prompt, branch tip, age) per on-branch prompt no live session holds, unmoved for 24 h (report only)."""
     out = []
     for m in view.modules:
@@ -258,8 +268,9 @@ def render_terminal(view: View) -> str:
         lines += ["", "Sessions"] + [session_line(r) for r in rows]
     lines += request_lines(view)
     sections = [
-        ("Stalled (frontmatter says running, session gone)",
-         [(m["module"], p, _last_run(view.runs_of(p), p)) for m in mods for p in m["stalled"]]),
+        ("Stalled (running with its session gone, or on-branch 3 d+ with none)",
+         [(m["module"], p, _last_run(view.runs_of(p), p)) for m in mods for p in m["stalled"]]
+         + [(mod, p, f"on-branch {secs // 86400}d, land or park · tip {tip}") for mod, p, tip, secs in stale_branches(view)]),
         ("Blocked on owner", blocked_rows(view, [(m["module"], p, meta_str(p, "needs_owner") or meta_str(p, "notes"))
                                                 for m in mods for p in m["blocked"]])),
         ("Parked (on-branch, no live session, unmoved 24 h+)",
@@ -428,6 +439,7 @@ def render_json(view: View, with_prompts: bool = False) -> str:
         "blocked": [{**brief(p), "needs_owner": meta_str(p, "needs_owner")} for m in mods for p in m["blocked"]],
         "sessions": session_rows(view),
         "parked": [{**brief(p), "tip": tip, "age_s": secs} for _, p, tip, secs in parked(view)],
+        "stale_branches": [{**brief(p), "tip": tip, "age_s": secs} for _, p, tip, secs in stale_branches(view)],
     }
     data["session_counts"] = session_counts(data["sessions"])
     rep = disk_report(view)
@@ -591,7 +603,7 @@ def render_html(view: View) -> str:
                                f"<td>{e(session_what(r))}</td><td>{e(r.get('waiting_on') or '')}</td>"
                                f"<td>{e(r.get('branch') or '')}</td><td><code>{e(r.get('last_commit') or '')}</code></td></tr>"
                                for r in rows) + "</table></section>")
-    held = parked(view)
+    held = idle_branches(view)
     if held:
         cards.append("<section class=card><h2>Parked <small>on-branch, no live session, unmoved 24 h+</small></h2><table>"
                      + "".join(f"<tr><td>{e(mod)} <b>{e(p.id or '')}</b> {e(p.title or p.name)}</td><td><code>{e(tip)}</code></td>"
@@ -937,16 +949,11 @@ def cmd_sbx_path(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
-ARCHIVE_DIR = "/var/lib/neurogen-ops/archive"
-
-
 def cmd_park(view: View, args: argparse.Namespace) -> int:
-    """CC14 Do 2: archive a parked worktree's unmerged commits as a patch file, prove the patch rebuilds the same tree
-    on its own base (a scratch worktree), then remove the worktree and ``-D`` its branch. Without --archive: the plan.
-    Refused while anything would be lost beyond the commits: uncommitted edits, untracked files not on main, a
-    process using it, merge commits (format-patch drops them; the tree check catches it)."""
-    import tempfile
-
+    """CC14 Do 2 / CC15 Do 1: archive a worktree (commits off main as a patch, uncommitted edits as a binary diff,
+    untracked files not on main as a tarball), prove the archive rebuilds the same content on its base in a scratch
+    worktree, then remove the worktree and ``-D`` its branch (``prompt_cleanup.archive``). Without --archive: the plan.
+    Refused while a process uses it, when there is nothing to save, or on any mismatch (the tree stays)."""
     import prompt_cleanup as pcl
 
     path = os.path.realpath(args.path).rstrip("/")
@@ -956,65 +963,26 @@ def cmd_park(view: View, args: argparse.Namespace) -> int:
         print(f"{path}: not a worktree of {', '.join(repos)} (or it is the main tree)", file=sys.stderr)
         return 2
     repo, wt = found[0]
-    head, branch = wt["head"], wt.get("branch")
-    base = pcl.git(repo, "merge-base", "main", head).stdout.strip()
-    n = int(pcl.git(repo, "rev-list", "--count", f"{base}..{head}").stdout.strip() or 0)
-    if n == 0:
-        print(f"{path}: no commit off main; `set <ref> done` or the nightly clean-up removes it", file=sys.stderr)
-        return 2
-    dirty = [l for l in pcl.git(path, "status", "--porcelain", "--untracked-files=no").stdout.splitlines() if l.strip()]
-    extra = pcl.untracked_not_on_main(path)
-    why = (f"{len(dirty)} uncommitted change(s)" if dirty else
-           "untracked file(s) not on main: " + ", ".join(extra[:3]) if extra else
-           "a process has its cwd or a file open in it" if pcl.in_use(path, pcl.busy_paths()) else None)
-    if why:
-        print(f"{path}: {why}; commit or move it first (park archives commits only)", file=sys.stderr)
-        return 2
-    name = re.sub(r"[^\w.-]+", "_", branch or os.path.basename(path))
-    out_dir = str(view.spec.get("archive_dir") or ARCHIVE_DIR)
-    patch = os.path.join(out_dir, f"{name}.patch")
-    restore = f"git -C {repo} checkout -b {name} {base[:12]} && git am {patch}"
-    if not args.archive:
-        print(f"would archive {n} commit(s) of {branch or 'detached HEAD'} ({path}) to {patch}, check it rebuilds "
-              f"{head[:9]}'s tree on {base[:9]}, then remove the worktree" + (f" and -D {branch}" if branch else "")
-              + f"\nrestore later: {restore}\nrun with --archive to do it")
-        return 0
-    os.makedirs(out_dir, exist_ok=True)
-    fp = pcl.git(repo, "format-patch", "--stdout", f"{base}..{head}")
-    if fp.returncode != 0 or not fp.stdout:
-        print(f"format-patch failed: {fp.stderr.strip()[:200]}", file=sys.stderr)
-        return 1
-    with open(patch, "w") as f:
-        f.write(fp.stdout)
-    scratch = tempfile.mkdtemp(prefix=".verify-", dir=out_dir)
-    am = None
+    out_dir = str(view.spec.get("archive_dir") or pcl.ARCHIVE_DIR)
     try:
-        pcl.git(repo, "worktree", "add", "-q", "--detach", scratch, base)
-        env = {**os.environ, "GIT_COMMITTER_NAME": "park", "GIT_COMMITTER_EMAIL": "park@neurogen.invalid"}
-        with open(patch) as f:
-            am = subprocess.run(["git", "-C", scratch, "am", "--keep-cr", "-q"], stdin=f, capture_output=True,
-                                text=True, env=env)
-        same = am.returncode == 0 and (pcl.git(scratch, "rev-parse", "HEAD^{tree}").stdout.strip()
-                                       == pcl.git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip())
-    finally:
-        pcl.git(repo, "worktree", "remove", "--force", scratch)
-        pcl.git(repo, "worktree", "prune")
-    if not same:
-        print(f"KEEP {path}: the patch does not rebuild {head[:9]}'s tree on {base[:9]} (merge commits, or am failed: "
-              f"{(am.stderr if am else '').strip()[:160]}); the patch stays at {patch}", file=sys.stderr)
-        return 1
-    with open(patch[: -len(".patch")] + ".json", "w") as f:
-        json.dump({"path": path, "repo": repo, "branch": branch, "base": base, "head": head, "commits": n,
-                   "archived": datetime.now().astimezone().isoformat(timespec="seconds"), "restore": restore}, f, indent=1)
-    size = pcl.size_of(path)
-    gone = pcl.git(repo, "worktree", "remove", "--force", path)
-    if gone.returncode != 0:
-        print(f"archived to {patch}, but git refused to remove {path}: {gone.stderr.strip()[:200]}", file=sys.stderr)
-        return 1
-    if branch:
-        pcl.git(repo, "branch", "-D", branch)
-    print(f"archived {n} commit(s) to {patch} (rebuilds the same tree), removed {path} ({size / 1e9:.2f} GB)"
-          + (f" and branch {branch}" if branch else "") + f"\nrestore: {restore}")
+        plan_ = pcl.archive_plan(repo, wt)
+        if not args.archive:
+            if pcl.in_use(path, pcl.busy_paths()):
+                raise pcl.ArchiveRefused("a process has its cwd or a file open in it")
+            what = [f"{plan_['commits']} commit(s) of {plan_['branch'] or 'detached HEAD'}"] * bool(plan_["commits"])
+            what += [f"{plan_['uncommitted']} uncommitted change(s)"] * bool(plan_["uncommitted"])
+            what += [f"{len(plan_['untracked'])} untracked file(s)"] * bool(plan_["untracked"])
+            print(f"would archive {', '.join(what)} ({path}) to {os.path.join(out_dir, plan_['name'])}.*, check it "
+                  f"rebuilds the same content on {plan_['base'][:9]}, then remove the worktree"
+                  + (f" and -D {plan_['branch']}" if plan_["branch"] else "") + "\nrun with --archive to do it")
+            return 0
+        rec = pcl.archive(repo, wt, out_dir)
+    except pcl.ArchiveRefused as e:
+        print(f"KEEP {path}: {e}", file=sys.stderr)
+        return 2
+    print(f"archived {path} to {', '.join(rec['files'].values())} (rebuilds the same content), removed it "
+          f"({rec['size'] / 1e9:.2f} GB)" + (f" and branch {rec['branch']}" if rec["branch"] else "")
+          + f"\nrecord: {rec['json']}\nrestore: {rec['restore']}")
     return 0
 
 
@@ -2167,7 +2135,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sub.add_parser("board-check", help="Status Board rows that say HELD/ON MAIN or DEPLOYED/LIVE against a prompt's status")
     bm = sub.add_parser("board-markers", help="add a generated Prompts: line to the first Status Board row per module")
     bm.add_argument("--no-commit", action="store_true")
-    pk = sub.add_parser("park", help="archive a parked worktree's commits as a patch, then remove it (dry run without --archive)")
+    pk = sub.add_parser("park", help="archive a worktree (commits, uncommitted edits, untracked files), then remove it (dry run without --archive)")
     pk.add_argument("path", help="the worktree")
     pk.add_argument("--archive", action="store_true", help="do it: patch file, scratch check, remove worktree, -D branch")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
