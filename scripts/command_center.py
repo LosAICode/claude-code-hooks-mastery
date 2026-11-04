@@ -1982,6 +1982,30 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_top(view: View, args: argparse.Namespace) -> int:
+    """The most important open prompts across all modules, each with why it ranked there (CC16). Reads only."""
+    import prompt_plan as pp
+    import prompt_requests as pq
+
+    module = args.module.lower() if args.module else None
+    if module and module not in {m["module"] for m in view.modules}:
+        print(f"no prompts in module {args.module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
+        return 2
+    got = pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_ask, module)
+    rows = got["top"][:args.n]
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), **got, "top": rows}, indent=1, default=str))
+        return 0
+    lines = [f"Top {len(rows)} of {got['total']} open prompts · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')}"
+             + (f" · {got['running']} running not ranked" if got["running"] else "")]
+    for r in rows:
+        ref = r["module"] + "/" + (r["id"] or r["name"])
+        lines.append(f"{r['rank']:>3}  {fit(ref, 20):<21}{pc.MARKS.get(r['status'], '?')} {r['status']:<10}"
+                     f"{fit(r['title'], 44):<45}{fit(r['why'], 70)}")
+    print("\n".join(lines if rows else lines + ["  none"]))
+    return 0
+
+
 # --- owner holds and deploy requests (CC10) ------------------------------------------------------------------
 
 
@@ -2087,6 +2111,13 @@ def close_requests(view: View, rels: list[str], deploy_id: str | None) -> None:
 # --- main ------------------------------------------------------------------------------------------------
 
 
+def _positive_int(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--now", help=argparse.SUPPRESS)
@@ -2170,6 +2201,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     nx = sub.add_parser("next", help="pending prompts that can start now (deps done, no run-last, no overlap)")
     nx.add_argument("--parallel", action="store_true", help="every startable prompt, not just the first per module")
     nx.add_argument("--json", action="store_true")
+    tp = sub.add_parser("top", help="the most important open prompts across all modules, with why (reads only)")
+    tp.add_argument("n", nargs="?", type=_positive_int, default=10, help="how many (default 10)")
+    tp.add_argument("--module")
+    tp.add_argument("--json", action="store_true")
     ho = sub.add_parser("hold", help="the owner holds a prompt: deploy-ready WAITs on it, deploy-run refuses it")
     ho.add_argument("ref", help="module/ID, ID or file name")
     ho.add_argument("--owner", required=True, metavar="QUOTE", help="the owner's words, quoted from this session")
@@ -2235,6 +2270,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_proofs(view, args)
     if args.cmd == "next":
         return cmd_next(view, args)
+    if args.cmd == "top":
+        return cmd_top(view, args)
     if args.cmd == "issues":
         return cmd_issues(view, args)
     if args.cmd == "audit":
