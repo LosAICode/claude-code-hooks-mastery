@@ -20,7 +20,7 @@ from typing import Any
 KNOWN_KEYS = (
     "module", "id", "order", "title", "status", "needs_owner", "cost", "depends_on",
     "session_id", "progress", "commits", "commit", "tests", "deployed", "updated", "notes", "todo", "issue", "proof", "after",
-    "run_last",
+    "run_last", "priority",
 )
 MAX_FRONTMATTER_LINES = 60
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")

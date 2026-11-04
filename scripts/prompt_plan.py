@@ -458,3 +458,76 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
         starting.append((p, paths))
         started_modules.add(p.module)
     return {"start": start, "held": held}
+
+
+# --- top: the most important open prompts across modules (CC16) ---------------------------------------------
+
+_CLOSED = ("done", "skipped", "superseded")
+_PRIORITY = {"high": 0, "low": 2}
+
+
+def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, module: str | None = None) -> dict[str, Any]:
+    """Every open prompt, most important first, with the reason it ranked there. Running prompts have a session
+    already and are only counted.
+
+    Order: ``priority: high`` first and ``low`` last; then what is nearly done (a deploy request not yet done or
+    on-main; on-branch or stalled; waiting on the owner; pending that can start; pending that waits; deployed); then
+    how many unfinished prompts of the module wait on it; then the oldest ``updated``, module and order.
+    ``requests`` are the deploy requests not yet done; ``owner_ask(p)`` is what a prompt waits on the owner for.
+    """
+    status = {p.rel: view.status_of(p) for p in view.prompts}
+    live = [p for p in view.prompts if not p.legacy]
+    finished = {(p.module, (p.id or "").lower()) for p in live if status[p.rel] in pc.FINISHED}
+    waits_on: dict[str, list[str]] = {}
+    blocks: dict[tuple[str, str], int] = {}
+    for p in live:
+        if status[p.rel] in _CLOSED:
+            continue
+        needs = list(dict.fromkeys(_as_list(p.meta.get("depends_on")) + order_hints(p.meta, body_of(p))[1]))
+        waits_on[p.rel] = [d for d in needs if (p.module, d.lower()) not in finished]
+        for d in {d.lower() for d in needs} if status[p.rel] != "deployed" else ():
+            blocks[(p.module, d)] = blocks.get((p.module, d), 0) + 1
+    asked = {str(r.get("prompt")).lower(): r for r in requests}  # oldest first, so the newest request wins
+
+    def tier_why(p: pc.Prompt, st: str) -> tuple[int, str]:
+        req = asked.get(f"{p.module}/{p.id}".lower())
+        verdict = str((req or {}).get("verdict") or "").split(":")[0].split(" ")[0]
+        if req and not (st == "deployed" and verdict == "OK"):  # answered OK and since deployed: nothing left to ask
+            return 0, f"deploy request {verdict or req.get('state')}"
+        if st == "on-main":
+            return 0, "on main, waits for a deploy"
+        if st == "on-branch":
+            return 1, "on a branch, land it"
+        if st == "stalled":
+            return 1, "stalled, its session is gone"
+        if st == "deployed":  # first: a needs_owner often outlives its answer
+            return 5, "live, proof owed"
+        ask = owner_ask(p)
+        if ask:
+            return 2, f"needs you: {ask}"
+        if st == "blocked":
+            notes = str(p.meta.get("notes") or "no reason given")
+            return 2, notes if notes.lower().startswith("blocked") else f"blocked: {notes}"
+        if waits_on.get(p.rel):
+            return 4, "waits on " + ", ".join(waits_on[p.rel])
+        return 3, "can start now"
+
+    rows = []
+    for p in live:
+        st = status[p.rel]
+        if st in _CLOSED or st == "running" or (module and p.module != module):
+            continue
+        tier, why = tier_why(p, st)
+        count = blocks.get((p.module, (p.id or "").lower()), 0)
+        raw = str(p.meta.get("priority") or "").strip()
+        priority = raw.lower() if raw.lower() in _PRIORITY else ""
+        notes = [f"priority {priority}"] if priority else []
+        notes += [f"blocks {count}"] if count else []
+        notes += [f"priority {raw!r} ignored"] if raw and not priority else []
+        rows.append(({"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": st, "title": p.title,
+                      "tier": tier, "blocks": count, "priority": priority, "why": " · ".join([*notes, why])},
+                     (_PRIORITY.get(priority, 1), tier, -count, str(p.meta.get("updated") or ""), p.module,
+                      pc._order_key(p.order), p.name)))
+    rows.sort(key=lambda r: r[1])
+    running = sum(1 for p in live if status[p.rel] == "running" and not (module and p.module != module))
+    return {"total": len(rows), "running": running, "top": [{"rank": i, **r[0]} for i, r in enumerate(rows, 1)]}

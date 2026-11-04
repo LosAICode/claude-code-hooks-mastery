@@ -51,6 +51,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `tests` | the verdict behind a landing: `"<SUMMARY line> · <results file> · <sha tested>"` (`set --tests`), `"<text> · <sha>"` (a value that is not an existing file is text, whatever its length; its first 300 characters are kept, CC11), or `"none: <why>"` (`--no-tests`, a docs/config landing). `deploy-plan` lists what it would ship without one |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `after`, `run_last` | optional: `[ID, …]` that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
+| `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
 
@@ -81,6 +82,7 @@ python3 scripts/command_center.py audit [--module M]      # exit 1 when it finds
 python3 scripts/command_center.py board-check             # the hand-written Status Board vs the prompts; exit 1 on a mismatch
 python3 scripts/command_center.py board-markers [--no-commit]   # once: a generated Prompts: line in each module's board row
 python3 scripts/command_center.py sort [--dry-run] [--no-commit]   # file every prompt under Completed/ or Pending/
+python3 scripts/command_center.py top [N] [--module M] [--json]           # the most important open prompts across modules, with why; default 10, reads only (/cc-top)
 python3 scripts/command_center.py prompts pending|completed [--module M] [--status S]  # full paths by module; 1 = a prompt misfiled (/cc-prompts-pending [module], /cc-prompts-completed [module])
 python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, longest waiting first
 python3 scripts/command_center.py deploy-plan [--module M] [--json]  # guards, migrations, restart order, proofs: prints, runs nothing
@@ -233,6 +235,13 @@ sends them with SendMessage; the script cannot.
 under `## Done when` that says "live". Ranked by `cost` + `proof`: free ("session tokens only", "no AI credits",
 "0 credits", "NO … build") first, then unknown (no cost stated), then paid (credits, `$`, a build; the larger `$` later),
 then the longest deployed.
+
+**`top [N]`** (CC16) ranks every open prompt across modules and says why each ranked there. `priority: high` comes
+first and `low` last; then what is nearly done: a deploy request not yet done or on-main; on-branch or stalled; waiting
+on the owner (`blocked`, or a real `needs_owner`); pending that can start; pending that waits on a `depends_on`/`after`;
+deployed (proof owed). Ties go to the prompt that most unfinished prompts of its module wait on, then the oldest
+`updated`. Running prompts have a session and are only counted. It does not check file overlap: `next` still decides
+what can start in parallel.
 
 **`next`** lists the pending prompts that can start now: every `depends_on`/`after` id done or deployed; not run-last
 while another prompt of its module runs or is on a branch; no file shared with a running/on-branch prompt (its commits'
