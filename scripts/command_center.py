@@ -206,10 +206,13 @@ def session_what(r: dict[str, Any]) -> str:
     return "no prompt" + (f" · {fit(str(r['task']), 40)}" if r.get("task") else "")
 
 
+GENERIC_WAIT = "Claude is waiting for your input"  # says no more than the row's WAITING ON YOU
+
+
 def session_line(r: dict[str, Any]) -> str:
     where = r.get("branch") or os.path.basename(str(r.get("worktree") or "")) or ""
-    extras = [f"waits on: {r['waiting_on']}" if r.get("waiting_on") else "", f"@{where}" if where else "",
-              f"last {r['last_commit']}" if r.get("last_commit") else ""]
+    extras = [f"waits on: {r['waiting_on']}" if r.get("waiting_on") and r["waiting_on"] != GENERIC_WAIT else "", f"@{where}" if where else "",
+              f"last {str(r['last_commit']).split()[0]}" if str(r.get("last_commit") or "").strip() else ""]
     return f"  {r['sid8']}  {r['state']} {age(r['age_s'])}  {session_what(r)}" + "".join(f" · {x}" for x in extras if x)
 
 
@@ -244,44 +247,71 @@ def idle_branches(view: View) -> list[tuple[str, pc.Prompt, str, int]]:
     return sorted(out, key=lambda x: -x[3])
 
 
+def header_lines(view: View, sessions: dict[str, int], stalled: int, blocked: int) -> list[str]:
+    """CC17: what needs the owner first, then what is moving; a count of zero says nothing."""
+    import prompt_requests as pq
+
+    asks = sum(r.get("state") == "open" for r in pq.load())
+    needs = [f"{sessions['waiting']} waiting" if sessions["waiting"] else "",
+             f"{asks} deploy request{'s' if asks != 1 else ''}" if asks else "",
+             f"{blocked} blocked" if blocked else "", f"{stalled} stalled" if stalled else ""]
+    needs = [x for x in needs if x]
+    stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
+    running = sum(len(m["running"]) for m in view.modules)
+    moving = [f"{running} running" if running else "", f"{sessions['live']} live" if sessions["live"] else "",
+              f"{sessions['working']} working" if sessions["working"] else "", f"{sessions['idle']} idle" if sessions["idle"] else "",
+              f"{sessions['no_prompt']} without a prompt" if sessions["no_prompt"] else ""]
+    return [f"Command center · {stamp} · " + ("Needs you: " + " · ".join(needs) if needs else "Nothing needs you"),
+            "Now: " + (" · ".join(x for x in moving if x) or "nothing running")]
+
+
+def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
+    import prompt_plan as pp
+    import prompt_requests as pq
+
+    return pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_ask, module)
+
+
+def top_line(r: dict[str, Any]) -> str:
+    ref = r["module"] + "/" + (r["id"] or r["name"])
+    return (f"{r['rank']:>3}  {fit(ref, 20):<21}{pc.MARKS.get(r['status'], '?')} {r['status']:<10}"
+            f"{fit(r['title'], 44):<45}{fit(r['why'], 70)}")
+
+
 def render_terminal(view: View) -> str:
     mods = view.modules
-    running = sum(len(m["running"]) for m in mods)
-    stalled = sum(len(m["stalled"]) for m in mods)
-    blocked = sum(len(m["blocked"]) for m in mods)
     rows = session_rows(view)
-    n = session_counts(rows)
-    stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    lines = [f"Prompt command center · {stamp} · {running} running · {stalled} stalled · {blocked} blocked on owner"
-             f" · {n['live']} live · {n['working']} working · {n['waiting']} waiting on you · {n['idle']} idle"
-             f" · {n['no_prompt']} without a prompt", ""]
+    stale = stale_branches(view)
+    stalled_rows = ([(m["module"], p, _last_run(view.runs_of(p), p)) for m in mods for p in m["stalled"]]
+                    + [(mod, p, f"on-branch {secs // 86400}d, land or park · tip {tip}") for mod, p, tip, secs in stale])
+    blocked = blocked_rows(view, [(m["module"], p, meta_str(p, "needs_owner") or meta_str(p, "notes"))
+                                  for m in mods for p in m["blocked"]])
+    lines = header_lines(view, session_counts(rows), len(stalled_rows), len(blocked))
     rep = disk_report(view)
-    if rep:
-        lines.insert(1, disk_header(rep, view.now))
-    lines += [module_line(m) for m in mods]
-    if not mods:
-        lines.append("(no prompts found; check the prompts block of the tracker config)")
     deploy = deploy_line(view)
     if deploy:
-        lines += ["", deploy]
+        lines.append(deploy)
+    if rep:
+        lines.append(disk_header(rep, view.now))
     if rows:
         lines += ["", "Sessions"] + [session_line(r) for r in rows]
     lines += request_lines(view)
-    sections = [
-        ("Stalled (running with its session gone, or on-branch 3 d+ with none)",
-         [(m["module"], p, _last_run(view.runs_of(p), p)) for m in mods for p in m["stalled"]]
-         + [(mod, p, f"on-branch {secs // 86400}d, land or park · tip {tip}") for mod, p, tip, secs in stale_branches(view)]),
-        ("Blocked on owner", blocked_rows(view, [(m["module"], p, meta_str(p, "needs_owner") or meta_str(p, "notes"))
-                                                for m in mods for p in m["blocked"]])),
-        ("Parked (on-branch, no live session, unmoved 24 h+)",
-         [(mod, p, f"tip {tip} · {age(secs)}") for mod, p, tip, secs in parked(view)]),
+    for title, section in (("Stalled (running with its session gone, or on-branch 3 d+ with none)", stalled_rows),
+                           ("Blocked on owner", blocked)):
+        if section:
+            lines += ["", title] + [_row(mod, p, fit(tail, 110)) for mod, p, tail in section]
+    top = _top_rows(view)
+    if top["top"]:
+        lines += ["", f"Top 5 of {top['total']} open prompts (`/cc-top` for more)"] + [top_line(r) for r in top["top"][:5]]
+    for title, section in (
         ("Next up", [(m["module"], m["next"], f"⚑ needs owner: {owner}" if owner else "")
                      for m, owner in sorted(((m, owner_ask(m["next"])) for m in mods if m["next"]),
                                             key=lambda mo: bool(mo[1]))]),
-    ]
-    for title, rows in sections:
-        if rows:
-            lines += ["", title] + [_row(mod, p, tail) for mod, p, tail in rows]
+        ("Parked (on-branch, no live session, unmoved 24 h+)",
+         [(mod, p, f"tip {tip} · {age(secs)}") for mod, p, tip, secs in parked(view)]),
+    ):
+        if section:
+            lines += ["", title] + [_row(mod, p, tail) for mod, p, tail in section]
     groups, total = parked_disk(rep) if rep else ([], 0)
     if groups:
         lines += ["", f"Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {PARKED_DISK_DAYS} d+; "
@@ -291,6 +321,13 @@ def render_terminal(view: View) -> str:
             lines += [f"    {r['age_days']:>5.0f} d  {(r['size'] or 0) / 1e9:5.2f} GB  {r['path']}"
                       + (f" ({r['branch']}, {r['unmerged']} unmerged)" if r.get("branch") else f" ({r['unmerged']} unmerged)")
                       for r in rows]
+    open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
+    closed = [m for m in mods if m not in open_mods]
+    lines += ["", "Modules"] + [module_line(m) for m in open_mods]
+    if closed:
+        lines.append("Finished: " + " · ".join(f"{m['module']} {m['total']}" for m in closed))
+    if not mods:
+        lines.append("(no prompts found; check the prompts block of the tracker config)")
     return "\n".join(lines)
 
 
@@ -1984,24 +2021,18 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
 
 def cmd_top(view: View, args: argparse.Namespace) -> int:
     """The most important open prompts across all modules, each with why it ranked there (CC16). Reads only."""
-    import prompt_plan as pp
-    import prompt_requests as pq
-
     module = args.module.lower() if args.module else None
     if module and module not in {m["module"] for m in view.modules}:
         print(f"no prompts in module {args.module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
         return 2
-    got = pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_ask, module)
+    got = _top_rows(view, module)
     rows = got["top"][:args.n]
     if args.json:
         print(json.dumps({"now": _iso(view.now), **got, "top": rows}, indent=1, default=str))
         return 0
     lines = [f"Top {len(rows)} of {got['total']} open prompts · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')}"
              + (f" · {got['running']} running not ranked" if got["running"] else "")]
-    for r in rows:
-        ref = r["module"] + "/" + (r["id"] or r["name"])
-        lines.append(f"{r['rank']:>3}  {fit(ref, 20):<21}{pc.MARKS.get(r['status'], '?')} {r['status']:<10}"
-                     f"{fit(r['title'], 44):<45}{fit(r['why'], 70)}")
+    lines += [top_line(r) for r in rows]
     print("\n".join(lines if rows else lines + ["  none"]))
     return 0
 

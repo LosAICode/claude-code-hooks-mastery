@@ -172,8 +172,8 @@ def busy(center):
 def test_one_sessions_list_every_live_session_waiting_first(busy, capsys):
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[0] == ("Prompt command center · 2026-10-30 16:00 · 2 running · 1 stalled · 1 blocked on owner"
-                                   " · 6 live · 3 working · 2 waiting on you · 1 idle · 3 without a prompt")
+    assert out.splitlines()[0] == "Command center · 2026-10-30 16:00 · Needs you: 2 waiting · 1 blocked · 1 stalled"
+    assert out.splitlines()[1] == "Now: 2 running · 6 live · 3 working · 1 idle · 3 without a prompt"
     assert "Running now" not in out and "Other live sessions" not in out
     block = out.split("\nSessions\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert [line.split()[0] for line in block] == ["f2f2f2f2", "c5588aac", "a6a6a6a6", "a4a4a4a4", "1d1e1d1e", "d60450f0"]
@@ -181,7 +181,7 @@ def test_one_sessions_list_every_live_session_waiting_first(busy, capsys):
     assert "WAITING ON YOU" in rows["f2f2f2f2"] and "waits on: Bash: run the sandbox" in rows["f2f2f2f2"]
     assert "no prompt" in rows["f2f2f2f2"]
     assert "B13" in rows["a6a6a6a6"] and "on-branch 2/5" in rows["a6a6a6a6"] and "@b13" in rows["a6a6a6a6"]
-    assert "abcdef123 feat: b13" in rows["a6a6a6a6"]
+    assert "last abcdef123" in rows["a6a6a6a6"]
     assert ("unclaimed: funnels/B12-4 → command_center.py claim funnels/B12-4 --session a4a4a4a4") in rows["a4a4a4a4"]
     assert "idle" in rows["1d1e1d1e"] and "no prompt" in rows["1d1e1d1e"]
     assert "B4" in rows["d60450f0"] and "running" in rows["d60450f0"]

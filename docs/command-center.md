@@ -102,13 +102,18 @@ age a stalled prompt or spot a blocked one whose session is gone. `sessions` hol
 header counts, `parked` the Parked prompts with their `tip` and `age_s`, and `stale_branches` the on-branch ones idle
 3 days+ (shown under Stalled).
 
+**The default view** (CC17) runs from what needs the owner to the totals: a header with `Needs you: N waiting · N deploy
+requests · N blocked · N stalled` (or `Nothing needs you`; a zero is left out), a `Now:` line, the Deploy and Disk lines,
+then Sessions, Inbox, Stalled, Blocked on owner, Top 5 (`top`), Next up, Parked, and Modules last. A module with every
+prompt finished and no live session collapses into the `Finished:` line. A blocked reason is cut at 110 characters (`inbox` has it whole). The `--json` counts do not change.
+
 **Sessions** (CC8: every live session, one list). Every live session (`pc.live_session_ids`: not ended, seen in the
 last 2 h), WAITING ON YOU first (with the tool or message it waits on: `waiting_reason`, else `last_tool`), then the
 newest activity first. Each row shows its prompt (module, id, title) and that prompt's status, whatever it is
 (`running`, `on-branch`, `deployed`, …), with `progress:`, the branch (or worktree) and the last commit. A session
 with no prompt that named one (`prompt_mentioned`, or a task that resolves to a `pending`/`blocked` prompt) shows
 `unclaimed: <module>/<ID> → command_center.py claim <module>/<ID> --session <sid8>`; one with none shows `no prompt`.
-The header counts `N live · N working · N waiting on you · N idle · N without a prompt`; a module line counts a live
+The `Now:` line counts `N running · N live · N working · N idle · N without a prompt`; a module line counts a live
 session on a prompt that is not `running` (A06, on-branch, 10-31) as `N active (<sid8>, <age>)`. `--html` has the
 same card. A session is joined to a prompt by its `prompt_file`, by the prompt's `session_id`, or by a task whose
 words claim it (`run X`); a task that only mentions a prompt (`look at X`) is no run.
