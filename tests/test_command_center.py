@@ -45,7 +45,7 @@ def run(*args):
 def test_terminal_summary(center, capsys):
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.startswith("Prompt command center · 2026-10-30 16:00 · 2 running · 1 stalled · 1 blocked on owner")
+    assert out.startswith("Command center · 2026-10-30 16:00 · Needs you: 1 waiting · 1 blocked · 1 stalled\nNow: 2 running")
     assert "funnels       1/5 done · 1 on main (held) · 1 running (d60450f0, 5m) · 1 pending · 1 blocked" in out
     assert "history       0/2 done · 1 running (c5588aac, 41m) · 1 stalled" in out
     assert "\nSessions\n" in out and "B4" in out and "d60450f0  working" in out
@@ -288,7 +288,7 @@ def test_next_up_ranks_prompts_needing_no_owner_first(center, capsys):
         "---\nstatus: pending\norder: 9d\nneeds_owner: \"no\"\n---\n# B12-4: webinar honesty\n")
     assert run() == 0
     out = capsys.readouterr().out
-    nxt = out.split("Next up", 1)[1].strip().splitlines()
+    nxt = out.split("Next up", 1)[1].split("\n\n", 1)[0].strip().splitlines()
     b12, h9 = (next(i for i, line in enumerate(nxt) if ident in line) for ident in ("B12-4", "H9"))
     assert b12 < h9 and h9 == len(nxt) - 1  # the one that needs the owner comes last
     assert "⚑ needs owner: cost OK" in nxt[h9] and "needs owner" not in nxt[b12]
@@ -383,8 +383,8 @@ def test_every_live_session_is_listed_even_when_its_prompt_is_past_running(cente
     ])
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[0].endswith("· 1 blocked on owner · 4 live · 2 working · 2 waiting on you · 0 idle"
-                                        " · 1 without a prompt")
+    assert out.splitlines()[0].endswith("Needs you: 2 waiting · 1 blocked · 1 stalled")
+    assert out.splitlines()[1] == "Now: 2 running · 4 live · 2 working · 1 without a prompt"
     rows = out.split("\nSessions\n", 1)[1].split("\n\n", 1)[0]
     assert "e1e1e1e1  working" in rows and "B11" in rows and "deployed" in rows
     assert "f2f2f2f2  WAITING ON YOU" in rows and "no prompt · look at the logs" in rows

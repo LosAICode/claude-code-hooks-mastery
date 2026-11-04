@@ -389,7 +389,7 @@ def report(box, tmp_path):
 def test_cc_shows_the_disk_header_and_parked_gb_by_prompt_oldest_first(report, capsys):
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[1] == "Disk · / 74% · /tmp 96% ⚠ · report 10-30 04:30"
+    assert "Disk · / 74% · /tmp 96% ⚠ · report 10-30 04:30" in out.splitlines()
     assert "Parked, 3.5 GB (worktrees with unmerged commits, untouched 7 d+;" in out
     tail = out[out.index("Parked, 3.5 GB"):]
     assert tail.index("Agents-A1-X.md") < tail.index("/w/a12-old") < tail.index("/w/a12-newer") < tail.index(
@@ -408,7 +408,7 @@ def test_a_stale_report_says_so_and_no_config_key_shows_nothing(box, report, cap
     rep["generated"] = "2026-10-28T04:30:00"
     report.write_text(json.dumps(rep))
     run()
-    assert "stale" in capsys.readouterr().out.splitlines()[1]
+    assert "stale" in next(line for line in capsys.readouterr().out.splitlines() if line.startswith("Disk ·"))
     c = json.loads((tmp_path / "config.json").read_text())
     del c["prompts"]["disk_report"]
     (tmp_path / "config.json").write_text(json.dumps(c))
