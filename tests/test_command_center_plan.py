@@ -286,3 +286,15 @@ def test_cost_rank():
     assert pp.cost_rank("session tokens only; 0 credits; NO Magnus build (canary rule)")[0] == 0
     assert pp.cost_rank("")[0] == 1
     assert pp.cost_rank("one build ~$3") > pp.cost_rank("a few credits") > pp.cost_rank("")
+
+
+def test_next_skips_a_file_without_frontmatter(plan, capsys):
+    # A document filed under a module folder (no frontmatter: no id, no status) is not a prompt: `next` never offers it.
+    p = plan / "docs/Prompts/notes/Pending/Notes-Audit-Evidence.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("# Audit evidence, not a prompt\n\nFindings live here.\n")
+    for args in (("next",), ("next", "--parallel")):
+        data = out_json(capsys, *args)
+        rels = [r["rel"] for r in data["start"] + data["held"]]
+        assert not any(r.endswith("Notes-Audit-Evidence.md") for r in rels), (args, rels)
+        assert "E5" in [r["id"] for r in data["start"]]  # real prompts still start

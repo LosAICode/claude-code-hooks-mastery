@@ -418,7 +418,8 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
     busy = [(p, keep(touched(p, view.runs_of(p), repo, branch))) for p in view.prompts if status[p.rel] in BUSY]
     busy = [(p, files, units_of(files)) for p, files in busy]
     tracked = (_git(repo, "ls-files", "-z") or "").split("\0")
-    cands = sorted((p for p in view.prompts if status[p.rel] == "pending" and not p.legacy),
+    # A file without frontmatter (evidence or notes filed in a module folder) is no prompt: never offer it.
+    cands = sorted((p for p in view.prompts if status[p.rel] == "pending" and not p.legacy and p.has_frontmatter),
                    key=lambda p: (p.module, pc._order_key(p.order), p.name))
     start: list[dict[str, Any]] = []
     held: list[dict[str, Any]] = []
