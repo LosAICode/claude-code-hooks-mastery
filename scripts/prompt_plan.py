@@ -477,7 +477,7 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
     ``requests`` are the deploy requests not yet done; ``owner_ask(p)`` is what a prompt waits on the owner for.
     """
     status = {p.rel: view.status_of(p) for p in view.prompts}
-    live = [p for p in view.prompts if not p.legacy]
+    live = [p for p in view.prompts if not p.legacy and p.has_frontmatter]  # no frontmatter: notes, not a prompt
     finished = {(p.module, (p.id or "").lower()) for p in live if status[p.rel] in pc.FINISHED}
     waits_on: dict[str, list[str]] = {}
     blocks: dict[tuple[str, str], int] = {}

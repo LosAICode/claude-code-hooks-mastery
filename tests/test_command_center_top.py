@@ -177,3 +177,13 @@ def test_top_writes_nothing(tree, capsys):
     before = git(tree, "status", "--porcelain")
     run("top")
     assert git(tree, "status", "--porcelain") == before
+
+
+def test_a_file_without_frontmatter_is_no_prompt(tree, capsys):
+    # Evidence or notes filed in a module folder (no frontmatter) is neither ranked nor counted.
+    add(tree, "M", "on-main")
+    commit_file(tree, f"{ROOT}/Zeta/Pending/Zeta-Audit-Evidence.md", "# Audit evidence, not a prompt\n", "evidence",
+                when="2020-01-02T00:00:00")
+    got = top(capsys)
+    assert [r["rel"].rsplit("/", 1)[-1] for r in got["top"]] == ["Zeta-M-Item.md"]
+    assert got["total"] == 1
