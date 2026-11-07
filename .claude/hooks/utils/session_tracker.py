@@ -1376,6 +1376,39 @@ def sync_session_log(cfg: dict[str, Any]) -> bool:
     return True
 
 
+HTML_EVERY_S = 60  # CC19 Do 3: the Stop hook rewrites the command center page at most this often
+COMMAND_CENTER = Path(__file__).resolve().parents[3] / "scripts" / "command_center.py"
+
+
+def refresh_html_soon(cfg: dict[str, Any], now: float | None = None) -> bool:
+    """Start one detached ``command_center.py --html`` when ``prompts.html`` is set and the page is 60 s old or more.
+
+    The file's mtime is bumped first, so the Stops of parallel sessions start one rewrite, not one each; the hook
+    never waits for the view (~5 s live). Returns True when it started one. Never raises."""
+    import subprocess
+    import sys
+
+    try:
+        spec = cfg.get("prompts") if isinstance(cfg, dict) else None
+        path = spec.get("html") if isinstance(spec, dict) else None
+        if not path:
+            return False
+        out = Path(os.path.expanduser(str(path)))
+        now = time.time() if now is None else now
+        try:
+            if now - out.stat().st_mtime < HTML_EVERY_S:
+                return False
+            os.utime(out, (now, now))
+        except FileNotFoundError:
+            pass
+        subprocess.Popen([sys.executable, str(COMMAND_CENTER), "--html"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        return True
+    except Exception as e:
+        log_error("refresh_html", e)
+        return False
+
+
 def stop_gate(payload: dict[str, Any]) -> dict[str, str] | None:
     """Run from the Stop hook. Returns {"decision": "block", "reason": ...} or None. Never raises.
 
@@ -1387,6 +1420,7 @@ def stop_gate(payload: dict[str, Any]) -> dict[str, str] | None:
         sync_session_log(cfg)
     except Exception as e:
         log_error("session_log", e)
+    refresh_html_soon(cfg)
     try:
         sid = str(payload.get("session_id") or "")
         if not sid:

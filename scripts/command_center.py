@@ -524,34 +524,63 @@ def next_flag(p: pc.Prompt) -> str:
     return f"⚑ proof: {ask}" if kind == "proof" else f"⚑ needs owner: {ask}"
 
 
-def work_queue_lines(view: View, mod_w: int, ref_w: int, rep: dict[str, Any] | None,
-                     queue: dict[str, int]) -> list[str]:
-    """The Work queue: Stalled (each with its action), Top 5, Next up, Parked, Proofs owed, Parked GB."""
+def view_sections(view: View) -> dict[str, Any]:
+    """CC19 Do 1: every section of the view, built once. ``render_terminal``, ``render_json`` and ``render_html``
+    only format it, so the three never drift."""
+    rows = session_rows(view)
+    items = needs_you(view, rows)
+    queue = work_queue(view)
+    counts = session_counts(rows)
+    rep = disk_report(view)
     mods = view.modules
-    blocks: list[list[str]] = []
-    stalled = [(m["module"], p, _last_run(view.runs_of(p), p), False) for m in mods for p in m["stalled"]]
-    stalled += [(mod, p, f"on-branch {secs // 86400}d, land or park · tip {tip}", True)
-                for mod, p, tip, secs in stale_branches(view)]
-    if stalled:
-        blocks.append([f"  Stalled ({len(stalled)}): running with its session gone, or on-branch 3 d+ with none"]
-                      + [x for mod, p, tail, branch in stalled
-                         for x in ("  " + _row(mod, p, tail, mod_w), f"         → {stalled_action(view, p, branch)}")])
+    stalled = [{"module": m["module"], "prompt": p, "tail": _last_run(view.runs_of(p), p), "on_branch": False}
+               for m in mods for p in m["stalled"]]
+    stalled += [{"module": mod, "prompt": p, "tail": f"on-branch {secs // 86400}d, land or park · tip {tip}",
+                 "on_branch": True} for mod, p, tip, secs in stale_branches(view)]
+    for s in stalled:
+        s["action"] = stalled_action(view, s["prompt"], s["on_branch"])
     top = _top_rows(view)
-    if top["top"]:
-        blocks.append([f"  Top 5 of {top['total']} open prompts (`/cc-top` for more)"]
-                      + ["  " + top_line(r, ref_w) for r in top["top"][:5]])
     nxt = sorted(((m, owner_only_ask(m["next"])) for m in mods if m["next"]), key=lambda mo: bool(mo[1]))
-    if nxt:
-        blocks.append([f"  Next up ({queue['startable']} startable; `next` says why the rest wait)"]
-                      + ["  " + _row(m["module"], m["next"], next_flag(m["next"]), mod_w) for m, _ in nxt])
-    idle = parked(view)
-    if idle:
-        blocks.append(["  Parked (on-branch, no live session, unmoved 24 h+)"]
-                      + ["  " + _row(mod, p, f"tip {tip} · {age(secs)}", mod_w) for mod, p, tip, secs in idle])
-    if queue["proofs_owed"]:
-        n = queue["proofs_owed"]
-        blocks.append([f"  Proofs owed: {n} deployed prompt{'s' if n != 1 else ''} (`proofs`)"])
     groups, total = parked_disk(rep) if rep else ([], 0)
+    open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
+    return {
+        "header": {"lines": header_lines(view, items, counts, queue), "deploy": deploy_line(view),
+                   "disk": disk_header(rep, view.now) if rep else None},
+        "needs_you": items,
+        "sessions": rows,
+        "session_counts": counts,
+        "work_queue": {
+            "counts": queue, "stalled": stalled, "top": top["top"][:5], "top_total": top["total"],
+            "next": [{"module": m["module"], "prompt": m["next"], "flag": next_flag(m["next"])} for m, _ in nxt],
+            "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
+            "proofs_owed": queue["proofs_owed"], "disk": {"groups": groups, "total": total}},
+        "modules": {"open": open_mods, "finished": [m for m in mods if m not in open_mods]},
+        "disk_report": rep,
+    }
+
+
+def work_queue_lines(s: dict[str, Any], mod_w: int, ref_w: int) -> list[str]:
+    """The Work queue: Stalled (each with its action), Top 5, Next up, Parked, Proofs owed, Parked GB."""
+    q = s["work_queue"]
+    blocks: list[list[str]] = []
+    if q["stalled"]:
+        blocks.append([f"  Stalled ({len(q['stalled'])}): running with its session gone, or on-branch 3 d+ with none"]
+                      + [x for r in q["stalled"]
+                         for x in ("  " + _row(r["module"], r["prompt"], r["tail"], mod_w), f"         → {r['action']}")])
+    if q["top"]:
+        blocks.append([f"  Top 5 of {q['top_total']} open prompts (`/cc-top` for more)"]
+                      + ["  " + top_line(r, ref_w) for r in q["top"]])
+    if q["next"]:
+        blocks.append([f"  Next up ({q['counts']['startable']} startable; `next` says why the rest wait)"]
+                      + ["  " + _row(r["module"], r["prompt"], r["flag"], mod_w) for r in q["next"]])
+    if q["parked"]:
+        blocks.append(["  Parked (on-branch, no live session, unmoved 24 h+)"]
+                      + ["  " + _row(r["module"], r["prompt"], f"tip {r['tip']} · {age(r['age_s'])}", mod_w)
+                         for r in q["parked"]])
+    if q["proofs_owed"]:
+        n = q["proofs_owed"]
+        blocks.append([f"  Proofs owed: {n} deployed prompt{'s' if n != 1 else ''} (`proofs`)"])
+    groups, total = q["disk"]["groups"], q["disk"]["total"]
     if groups:
         block = [f"  Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {PARKED_DISK_DAYS} d+; "
                  "`park <path> --archive` = patch file, then remove)"]
@@ -568,30 +597,21 @@ def work_queue_lines(view: View, mod_w: int, ref_w: int, rep: dict[str, Any] | N
 
 
 def render_terminal(view: View) -> str:
-    mods = view.modules
+    s = view_sections(view)
     mod_w, ref_w = col_widths(view)
-    rows = session_rows(view)
-    items = needs_you(view, rows)
-    queue = work_queue(view)
-    lines = header_lines(view, items, session_counts(rows), queue)
-    rep = disk_report(view)
-    deploy = deploy_line(view)
-    if deploy:
-        lines.append(deploy)
-    if rep:
-        lines.append(disk_header(rep, view.now))
-    lines += needs_you_lines(items, ref_w)
-    if rows:
-        lines += ["", "Sessions"] + [session_line(r) for r in rows]
-    queue_lines = work_queue_lines(view, mod_w, ref_w, rep, queue)
+    lines = list(s["header"]["lines"])
+    lines += [x for x in (s["header"]["deploy"], s["header"]["disk"]) if x]
+    lines += needs_you_lines(s["needs_you"], ref_w)
+    if s["sessions"]:
+        lines += ["", "Sessions"] + [session_line(r) for r in s["sessions"]]
+    queue_lines = work_queue_lines(s, mod_w, ref_w)
     if queue_lines:
         lines += ["", "Work queue"] + queue_lines
-    open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
-    closed = [m for m in mods if m not in open_mods]
-    lines += ["", "Modules"] + [module_line(m, mod_w) for m in open_mods]
+    closed = s["modules"]["finished"]
+    lines += ["", "Modules"] + [module_line(m, mod_w) for m in s["modules"]["open"]]
     if closed:
         lines.append("Finished: " + " · ".join(f"{m['module']} {m['total']}" for m in closed))
-    if not mods:
+    if not view.modules:
         lines.append("(no prompts found; check the prompts block of the tracker config)")
     return wrap_text("\n".join(lines))
 
@@ -722,6 +742,7 @@ def render_module(view: View, modules: list[dict[str, Any]], show_all: bool) -> 
 
 def render_json(view: View, with_prompts: bool = False) -> str:
     mods = view.modules
+    s = view_sections(view)
 
     live = pc.live_session_ids(view.sessions, view.now)
 
@@ -739,16 +760,16 @@ def render_json(view: View, with_prompts: bool = False) -> str:
                      "age_s": r["age_s"] if r else None} for m in mods for p, r in m["running"]],
         "stalled": [brief(p) for m in mods for p in m["stalled"]],
         "blocked": [{**brief(p), "needs_owner": meta_str(p, "needs_owner")} for m in mods for p in m["blocked"]],
-        "sessions": session_rows(view),
-        "parked": [{**brief(p), "tip": tip, "age_s": secs} for _, p, tip, secs in parked(view)],
+        "sessions": s["sessions"],
+        "parked": [{**brief(r["prompt"]), "tip": r["tip"], "age_s": r["age_s"]} for r in s["work_queue"]["parked"]],
         "stale_branches": [{**brief(p), "tip": tip, "age_s": secs} for _, p, tip, secs in stale_branches(view)],
     }
-    data["session_counts"] = session_counts(data["sessions"])
-    data["needs_you"] = needs_you(view, data["sessions"])  # CC18: new keys only; every CC17 key above stays
-    data["work_queue"] = work_queue(view)
-    rep = disk_report(view)
+    data["session_counts"] = s["session_counts"]
+    data["needs_you"] = s["needs_you"]  # CC18: new keys only; every CC17 key above stays
+    data["work_queue"] = s["work_queue"]["counts"]
+    rep = s["disk_report"]
     if rep:
-        groups, total = parked_disk(rep)
+        groups, total = s["work_queue"]["disk"]["groups"], s["work_queue"]["disk"]["total"]
         data["disk"] = {"df": rep.get("df"), "generated": rep.get("generated"), "parked_bytes": total,
                         "parked": [r for _, rows in groups for r in rows]}
     if with_prompts:
@@ -886,56 +907,131 @@ th{color:var(--muted);font-weight:500;border-top:0}.s{white-space:nowrap;font-we
 .s-running{color:var(--running)}.s-pending{color:var(--pending)}.s-blocked{color:var(--blocked)}.s-stalled{color:var(--stalled)}
 .s-skipped,.s-superseded{color:var(--muted);text-decoration:line-through}.muted{color:var(--muted)}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px}.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:13px}
+.chip.warn{border-color:var(--blocked)}.wide{grid-column:1/-1}.card h3{font-size:14px;margin:10px 0 4px}
+ol.ny{margin:0;padding-left:28px}ol.ny li{margin:0 0 8px}.kind{font-weight:600}.kind-decision{color:var(--onbranch)}
+.kind-blocked,.kind-held{color:var(--blocked)}.kind-waiting{color:var(--running)}.kind-deploy-request{color:var(--deployed)}
+code{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}code.act{display:block;margin-top:2px;padding:3px 6px;background:var(--bg);border-radius:6px}
+.tablewrap{overflow-x:auto}
+@media(max-width:520px){body{padding:12px}.grid{grid-template-columns:1fr}td,th{padding:3px 4px}}
 """
 
 
-def render_html(view: View) -> str:
+HTML_REFRESH_S = 120  # CC19 Do 4: the open page reloads itself this often
+
+
+def _h_prompt(p: pc.Prompt, module: str | None = None) -> str:
     e = html.escape
+    return (f"{e(module) + ' ' if module else ''}<b>{e(p.id or '')}</b> {e(p.title or p.name)}")
+
+
+def _h_card(title: str, body: str, sub: str = "", cls: str = "") -> str:
+    small = f" <small>{html.escape(sub)}</small>" if sub else ""
+    return f"<section class='card{(' ' + cls) if cls else ''}'><h2>{html.escape(title)}{small}</h2>{body}</section>"
+
+
+def _h_table(rows: list[str]) -> str:
+    return "<div class=tablewrap><table>" + "".join(rows) + "</table></div>"
+
+
+def render_html(view: View) -> str:
+    """CC19 Do 2: the page at parity with /cc, from the same ``view_sections``: chips, Needs you (numbered, each action
+    in <code>), Sessions, Work queue, modules last (finished ones in one card). No external asset."""
+    e = html.escape
+    s = view_sections(view)
+    hdr = s["header"]
     stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    running = [(m["module"], p, r) for m in view.modules for p, r in m["running"]]
-    stalled = [(m["module"], p) for m in view.modules for p in m["stalled"]]
-    blocked = [(m["module"], p) for m in view.modules for p in m["blocked"]]
-    chips = [f"<span class=chip>▶ {len(running)} running</span>", f"<span class=chip>⚠ {len(stalled)} stalled</span>",
-             f"<span class=chip>🔴 {len(blocked)} blocked on owner</span>"]
-    rows = session_rows(view)
-    n = session_counts(rows)
-    chips.append(f"<span class=chip>{n['live']} live · {n['waiting']} waiting on you · {n['no_prompt']} without a prompt</span>")
-    cards = []
-    if rows:
-        cards.append("<section class=card><h2>Sessions <small>waiting on you first</small></h2><table>"
-                     + "".join(f"<tr><td><code>{e(r['sid8'])}</code></td><td>{e(r['state'])} {e(age(r['age_s']))}</td>"
-                               f"<td>{e(session_what(r))}</td><td>{e(r.get('waiting_on') or '')}</td>"
-                               f"<td>{e(r.get('branch') or '')}</td><td><code>{e(r.get('last_commit') or '')}</code></td></tr>"
-                               for r in rows) + "</table></section>")
-    held = idle_branches(view)
-    if held:
-        cards.append("<section class=card><h2>Parked <small>on-branch, no live session, unmoved 24 h+</small></h2><table>"
-                     + "".join(f"<tr><td>{e(mod)} <b>{e(p.id or '')}</b> {e(p.title or p.name)}</td><td><code>{e(tip)}</code></td>"
-                               f"<td>{e(age(secs))}</td></tr>" for mod, p, tip, secs in held) + "</table></section>")
-    for m in view.modules:
+    chip_lines = hdr["lines"][1:] + [x for x in (hdr["deploy"], hdr["disk"]) if x]
+    chips = "".join(f"<span class='chip{' warn' if ('WAIT' in x or '⚠' in x) else ''}'>{e(x)}</span>" for x in chip_lines)
+    cards: list[str] = []
+
+    items, lis, shown, hidden = s["needs_you"], [], 0, 0
+    for n, it in enumerate(items, 1):
+        if it["kind"] == "decision":
+            shown += 1
+            if shown > DECISIONS_SHOWN:
+                hidden += 1
+                continue
+        when = f" {age(it['age_s'])}" if it["kind"] in ("waiting", "decision") and it["age_s"] is not None else ""
+        lis.append(f"<li value={n} data-ref='{e(it['ref'])}'><span class='kind kind-{e(it['kind'].replace(' ', '-'))}'>"
+                   f"{e(it['kind'])}{e(when)}</span> <b>{e(it['ref'])}</b> <span class=muted>{e(it['detail'])}</span>"
+                   f"<code class=act>{e(it['action'])}</code></li>")
+    more = (f"<p class=muted>+ {hidden} more decision{'s' if hidden != 1 else ''}: <code>inbox</code> lists every one</p>"
+            if hidden else "")
+    body = f"<ol class=ny>{''.join(lis)}</ol>{more}" if lis else "<p class=muted>Nothing needs you.</p>"
+    cards.append(f"<section class='card needs wide'><h2>Needs you <small>{len(items)}</small></h2>{body}</section>")
+
+    if s["sessions"]:
+        cards.append(_h_card("Sessions", _h_table([
+            f"<tr><td><code>{e(r['sid8'])}</code></td><td class=s>{e(r['state'])} {e(age(r['age_s']))}</td>"
+            f"<td>{e(session_what(r))}</td><td>{e(r.get('waiting_on') or (doing(r) if r['state'] == 'WAITING ON YOU' else ''))}</td>"
+            f"<td>{e(r.get('branch') or '')}</td><td><code>{e(str(r.get('last_commit') or '').split(' ')[0])}</code></td></tr>"
+            for r in s["sessions"]]), "waiting on you first", "wide"))
+
+    q, parts = s["work_queue"], []
+    if q["stalled"]:
+        parts.append(f"<h3>Stalled ({len(q['stalled'])})</h3><p class=muted>running with its session gone, or on-branch "
+                     "3 d+ with none</p>" + _h_table([
+                         f"<tr><td>{_h_prompt(r['prompt'], r['module'])}<br><span class=muted>{e(r['tail'])}</span>"
+                         f"<code class=act>{e(r['action'])}</code></td></tr>" for r in q["stalled"]]))
+    if q["top"]:
+        parts.append(f"<h3>Top 5 of {q['top_total']} open prompts</h3>" + _h_table([
+            f"<tr><td class=muted>{r['rank']}</td><td>{e(r['module'])} <b>{e(r['id'] or r['name'])}</b> "
+            f"{e(r['title'] or r['name'])}</td><td class='s s-{e(r['status'])}'>{e(pc.MARKS.get(r['status'], ''))} "
+            f"{e(r['status'])}</td><td class=muted>{e(r['why'])}</td></tr>" for r in q["top"]]))
+    if q["next"]:
+        parts.append(f"<h3>Next up ({q['counts']['startable']} startable)</h3>" + _h_table([
+            f"<tr><td>{_h_prompt(r['prompt'], r['module'])}</td><td>{e(r['flag'])}</td></tr>" for r in q["next"]]))
+    if q["parked"]:
+        parts.append("<h3>Parked</h3><p class=muted>on-branch, no live session, unmoved 24 h+</p>" + _h_table([
+            f"<tr><td>{_h_prompt(r['prompt'], r['module'])}</td><td><code>{e(r['tip'])}</code></td>"
+            f"<td>{e(age(r['age_s']))}</td></tr>" for r in q["parked"]]))
+    if q["proofs_owed"]:
+        n = q["proofs_owed"]
+        parts.append(f"<h3>Proofs owed</h3><p>{n} deployed prompt{'s' if n != 1 else ''} (<code>proofs</code>)</p>")
+    if q["disk"]["groups"]:
+        parts.append(f"<h3>Parked, {q['disk']['total'] / 1e9:.1f} GB</h3><p class=muted>worktrees with unmerged commits, "
+                     f"untouched {PARKED_DISK_DAYS} d+; <code>park &lt;path&gt; --archive</code></p>" + _h_table([
+                         f"<tr><td>{e(os.path.basename(prompt) if prompt else '(no prompt names it)')}</td>"
+                         f"<td>{r['age_days']:.0f} d</td><td>{(r['size'] or 0) / 1e9:.2f} GB</td><td><code>{e(r['path'])}</code></td></tr>"
+                         for prompt, rows in q["disk"]["groups"] for r in rows]))
+    if parts:
+        cards.append(_h_card("Work queue", "".join(parts), cls="wide"))
+
+    for m in s["modules"]["open"]:
         pct = int(round(100 * m["finished"] / m["total"])) if m["total"] else 0
         rows = []
         for p, status in m["prompts"]:
-            runs = view.runs_of(p)
-            who = run_cell(runs)
+            if status in pc.NOT_COUNTED:
+                continue
+            who = run_cell(view.runs_of(p))
             if status == "stalled" and not who:
                 who = str(p.meta.get("session_id") or "")[:8]
             rows.append(
-                f"<tr><td class=muted>{e(p.order or '')}</td><td><b>{e(p.id or '')}</b> {e(p.title or p.name)}"
-                f"<br><span class=muted>{e(p.name)}</span></td>"
+                f"<tr><td class=muted>{e(p.order or '')}</td><td>{_h_prompt(p)}</td>"
                 f"<td class='s s-{e(status)}'>{e(pc.MARKS.get(status, ''))} {e(status)}{e(progress_tail(p).replace('  ', ' '))}</td>"
-                f"<td>{e(who)}</td><td>{e(meta_str(p, 'needs_owner'))}</td>"
-                f"<td><code>{e(commit_cell(p))}</code></td><td>{e(meta_str(p, 'notes'))}</td></tr>")
+                f"<td>{e(who)}</td><td>{e(owner_ask(p))}</td><td><code>{e(commit_cell(p))}</code></td></tr>")
         cards.append(
-            f"<section class=card><h2>{e(m['module'])} <small>{m['finished']}/{m['total']} done · {pct}%</small></h2>"
+            f"<section class='card mod'><h2>{e(m['module'])} <small>{m['finished']}/{m['total']} done · {pct}%</small></h2>"
             f"<div class=progress role=progressbar aria-valuenow='{pct}' aria-valuemin=0 aria-valuemax=100><i style='width:{pct}%'></i></div>"
-            f"<table><tr><th>#</th><th>Prompt</th><th>Status</th><th>Session</th><th>Owner</th><th>Commit</th><th>Notes</th></tr>"
-            + "".join(rows) + "</table></section>")
-    return ("<!doctype html>\n<html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<title>Prompt command center</title><style>{_CSS}</style></head><body>"
-            f"<h1>Prompt command center</h1><p class=sub>{e(stamp)} · {len(view.prompts)} prompts · {len(view.modules)} modules · "
-            f"regenerate with <code>command_center.py --html</code></p><div class=chips>{''.join(chips)}</div>"
+            f"<p class=muted>{e(module_line(m, 0)[len(m['module']):].split(' ', 1)[-1])}</p>"
+            + (_h_table(["<tr><th>#</th><th>Prompt</th><th>Status</th><th>Session</th><th>Owner</th><th>Commit</th></tr>"] + rows)
+               if rows else "") + "</section>")
+    closed = s["modules"]["finished"]
+    if closed:
+        cards.append("<section class='card mod finished'><h2>Finished <small>"
+                     f"{len(closed)} module{'s' if len(closed) != 1 else ''}</small></h2><p>"
+                     + " · ".join(f"{e(m['module'])} {m['total']}" for m in closed) + "</p></section>")
+    if not view.modules:
+        cards.append("<p class=muted>(no prompts found; check the prompts block of the tracker config)</p>")
+    return ("<!doctype html>\n<html lang=en><head><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            f"<meta http-equiv=refresh content={HTML_REFRESH_S}>"
+            f"<title>Command center</title><style>{_CSS}</style></head><body>"
+            f"<h1>Command center</h1><p class=sub>{e(stamp)} · {len(view.prompts)} prompts · {len(view.modules)} modules · "
+            f"reloads every {HTML_REFRESH_S // 60} min · rewritten by <code>set</code>, <code>claim</code>, <code>hold</code>, "
+            f"<code>request</code>, deploys and each session turn</p><div class=chips>{chips}</div>"
             f"<div class=grid>{''.join(cards)}</div></body></html>\n")
+
 
 
 # --- set ------------------------------------------------------------------------------------------------
@@ -2579,7 +2675,43 @@ def main(argv: list[str] | None = None) -> int:
         import prompt_migrate
 
         return prompt_migrate.main(cfg, args.module, args.dry_run, args.force)
-    view = View(cfg, now)
+    rc = _dispatch(View(cfg, now), args)
+    if refreshes(args):
+        refresh_html(cfg, now if args.now else time.time())
+    return rc
+
+
+# CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
+REFRESHING = ("set", "claim", "hold", "unhold", "request", "deploy-check", "deploy-run")
+
+
+def refreshes(args: argparse.Namespace) -> bool:
+    if args.cmd not in REFRESHING or getattr(args, "dry_run", False):
+        return False
+    return args.cmd != "deploy-check" or bool(getattr(args, "apply", False))
+
+
+def html_path(spec: dict[str, Any]) -> Path:
+    return Path(os.path.expanduser(str(spec.get("html") or (tracker_dir() / "command-center.html"))))
+
+
+def refresh_html(cfg: dict[str, Any], now: float) -> Path | None:
+    """Rewrite the page from a fresh view (the command just changed things), only when ``prompts.html`` is set.
+    A failure says so on stderr and never changes the command's exit code."""
+    spec = pc.prompts_cfg(cfg)
+    if not spec or not spec.get("html"):
+        return None
+    try:
+        out = html_path(spec)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_if_changed(out, render_html(View(cfg, now)))
+        return out
+    except Exception as e:  # the page is a view: it never fails the command that changed the prompts
+        print(f"command center page not rewritten: {e}", file=sys.stderr)
+        return None
+
+
+def _dispatch(view: View, args: argparse.Namespace) -> int:
     if args.cmd == "set":
         return cmd_set(view, args)
     if args.cmd == "sort":
@@ -2632,7 +2764,7 @@ def main(argv: list[str] | None = None) -> int:
         print("\n".join(str(c.relative_to(repo)) for c in changed) if changed else "nothing changed")
         return 0
     if args.html:
-        out = Path(os.path.expanduser(str(view.spec.get("html") or (tracker_dir() / "command-center.html"))))
+        out = html_path(view.spec)
         out.parent.mkdir(parents=True, exist_ok=True)
         write_if_changed(out, render_html(view))
         print(out)
