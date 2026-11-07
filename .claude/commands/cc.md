@@ -4,8 +4,8 @@ allowed-tools: Bash(python3 /opt/claude-code-hooks-mastery/scripts/command_cente
 ---
 
 Run `python3 /opt/claude-code-hooks-mastery/scripts/command_center.py $ARGUMENTS` and show its output as is, in a
-code block. Then, in one line, name anything listed under "Stalled", "Blocked on owner", "Inbox" or WAITING ON YOU in
-Sessions (if any).
+code block. Then, in one line, name what is under "Needs you" (deploy requests, WAITING ON YOU sessions, holds, blocked
+prompts, decisions), if anything.
 
 - `deploy-ready` and `deploy-plan`: show the output as is. `deploy-ready` is the answer to a peer's "is a deploy safe?".
 - `deploy-run` is the one path that restarts anything. First run `deploy-plan` and show it. Then quote the owner's OK

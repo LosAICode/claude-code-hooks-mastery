@@ -23,7 +23,7 @@ def test_sections_run_from_what_needs_you_to_the_totals(tree, capsys):
     add(tree, "Zeta", "R", "running", session_id="gone0000-1111")
     pq.add("zeta/K", "note", None)
     out = view(capsys)
-    order = ["Inbox:", "Stalled", "Blocked on owner", "Top 5", "Next up", "Modules"]
+    order = ["\nNeeds you (", "\nSessions\n", "\nWork queue\n", "Stalled", "Top 5", "Next up", "\nModules"]  # CC18 Do 2
     at = [out.index(s) for s in order]
     assert at == sorted(at), order
 
@@ -31,20 +31,22 @@ def test_sections_run_from_what_needs_you_to_the_totals(tree, capsys):
 def test_header_says_what_needs_you_first_and_drops_zeros(tree, capsys):
     add(tree, "Zeta", "K", "blocked")
     pq.add("zeta/K", "note", None)
-    head = view(capsys).splitlines()[0]
+    head = view(capsys).splitlines()[1]  # CC18 Do 2: line 2 counts the Needs you items
     assert "Needs you: 1 deploy request · 1 blocked" in head
     assert "waiting" not in head and "stalled" not in head
 
 
 def test_header_says_so_when_nothing_needs_you(tree, capsys):
-    head = view(capsys).splitlines()[0]
+    head = view(capsys).splitlines()[1]  # CC18 Do 2
     assert "Nothing needs you" in head and "blocked" not in head
 
 
 def test_the_now_and_deploy_lines_sit_right_under_the_header(tree, capsys, monkeypatch):
     monkeypatch.setattr(cc, "deploy_line", lambda v: "Deploy: OK")
     lines = view(capsys).splitlines()
-    assert lines[1].startswith("Now: ") and lines[2] == "Deploy: OK" and lines[3] == ""
+    # CC18 Do 2/8: Needs you, Sessions and Work queue lines, then Deploy
+    assert lines[2].startswith("Sessions: ") and lines[3].startswith("Work queue: ")
+    assert lines[4] == "Deploy: OK" and lines[5] == ""
 
 
 def test_finished_modules_collapse_into_one_line(tree, capsys):
@@ -60,7 +62,7 @@ def test_finished_modules_collapse_into_one_line(tree, capsys):
 def test_a_stale_branch_counts_as_stalled_in_the_header(tree, capsys, monkeypatch):
     add(tree, "Zeta", "B", "on-branch")
     monkeypatch.setattr(cc, "stale_branches", lambda v: [("zeta", v.prompts[0], "abc1234", 4 * 86400)])
-    head = view(capsys).splitlines()[0]
+    head = view(capsys).splitlines()[3]  # CC18 Do 8: stalled is session work: the Work queue line
     assert "1 stalled" in head
 
 
@@ -80,7 +82,7 @@ def test_the_generic_wait_text_is_dropped_but_a_real_reason_stays():
 
 def test_a_long_blocked_reason_is_cut_in_the_view_and_whole_in_inbox(tree, capsys):
     add(tree, "Zeta", "K", "blocked", needs_owner='"' + "why " * 60 + 'end"')
-    line = next(ln for ln in view(capsys).splitlines() if ln.startswith("  zeta") and "why why" in ln)
+    line = next(ln for ln in view(capsys).splitlines() if "zeta/K" in ln and "why why" in ln)  # CC18: a Needs you row
     assert line.endswith("…") and "end" not in line
     capsys.readouterr()
     run("inbox")

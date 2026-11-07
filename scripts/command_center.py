@@ -3,7 +3,7 @@
 
 Reads the prompt files (frontmatter status) and the session tracker files, and joins them.
 
-    python3 scripts/command_center.py                     # summary per module + running / stalled / blocked / next
+    python3 scripts/command_center.py                     # Needs you, Sessions, Work queue, Modules (120 columns)
     python3 scripts/command_center.py --module funnels    # every prompt of one module
     python3 scripts/command_center.py --all               # every prompt of every module
     python3 scripts/command_center.py --json
@@ -21,7 +21,7 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py sbx-path [module/ID]                # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy
     python3 scripts/command_center.py park <worktree> [--archive]         # commits + edits + stray files -> archive, then remove
     python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
-    python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, oldest first
+    python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, by kind, oldest first
     python3 scripts/command_center.py deploy-plan [--module M] [--json]  # guards, migrations, restart order, proofs (prints only)
     python3 scripts/command_center.py deploy-ready [--module M] [--json] # is a deploy safe now (reads only; exit 1 = WAIT)
     python3 scripts/command_center.py deploy-run --owner-ok "<quote>" [--only STEP] [--dry-run]  # the restarts, proven
@@ -31,7 +31,7 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py hold <module/ID> --owner "<quote>" [--no-commit]  # deploy-ready WAITs, deploy-run refuses
     python3 scripts/command_center.py unhold <module/ID> [--no-commit]
     python3 scripts/command_center.py request <module/ID> [--note TEXT]   # a peer asks for a deploy, then messages /cc
-    python3 scripts/command_center.py requests [--all] [--json]           # the deploy requests (--all: done ones too)
+    python3 scripts/command_center.py requests [--all] [--json] [--close-stale]  # deploy requests (--all: done too)
     python3 scripts/command_center.py deploy-ready --answer <request id>  # records the verdict on that request
 
 Config: the ``prompts`` block of the session tracker config (see docs/command-center.md).
@@ -57,8 +57,8 @@ import prompt_issues as pi  # noqa: E402
 from session_tracker import attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
 
 BEGIN, END = "<!-- status:begin -->", "<!-- status:end -->"
-COLUMNS = [("order", 5), ("id", 6), ("status", 16), ("needs owner", 18), ("session", 16), ("commit", 10),
-           ("issue", 9), ("updated", 10), ("title", 40)]
+# CC18 Do 10: 114 columns + 6 single-space gaps = 120; the owner's ask, commits and notes go on a second line
+COLUMNS = [("#", 4), ("id", 6), ("status", 16), ("session", 15), ("updated", 10), ("issue", 5), ("title", 58)]
 TABLE_HEADER = "| # | Prompt | Status | Owner | Commit | Issue | Updated | Notes |\n|---|---|---|---|---|---|---|---|\n"
 BOARD_HEADER = "| Module | Done | Progress | Running | Pending | Blocked |\n|---|---|---|---|---|---|\n"
 
@@ -79,6 +79,37 @@ def age(seconds: float) -> str:
 
 def fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+WIDTH = 120  # CC18: the owner's terminal
+
+
+def wrap(line: str, width: int = WIDTH) -> list[str]:
+    """``line`` as lines of at most ``width``: an overflow continues on a line indented 4 past the first, cut at a
+    word (mid-word only when one word is wider than the room)."""
+    if len(line) <= width:
+        return [line]
+    lead = len(line) - len(line.lstrip(" "))
+    pad = " " * min(lead + 4, width // 3)
+    out, rest, floor = [], line, lead
+    while len(rest) > width:
+        cut = rest.rfind(" ", floor + 1, width + 1)
+        if cut <= floor:
+            cut = width
+        out.append(rest[:cut].rstrip())
+        rest, floor = pad + rest[cut:].lstrip(), len(pad)
+    return out + [rest]
+
+
+def wrap_text(text: str, width: int = WIDTH) -> str:
+    return "\n".join(part for line in text.split("\n") for part in wrap(line, width))
+
+
+def col_widths(view: Any) -> tuple[int, int]:
+    """CC18 Do 1: (module column, ``module/ID`` column) sized to the longest key: at least 14, the ref at most 28."""
+    mods = [str(p.module) for p in view.prompts] or [""]
+    refs = [f"{p.module}/{p.id or p.name}" for p in view.prompts] or [""]
+    return max(14, max(map(len, mods)) + 1), min(28, max(map(len, refs)) + 1)
 
 
 def meta_str(p: pc.Prompt, key: str) -> str:
@@ -122,9 +153,15 @@ class View:
 # --- terminal ----------------------------------------------------------------------------------------
 
 
-def module_line(m: dict[str, Any]) -> str:
+def bar(done: int, total: int, cells: int = 10) -> str:
+    """CC18 Do 11: ``[██████░░░░]``, a cell per tenth, rounded half up."""
+    full = min(cells, int(done * cells / total + 0.5)) if total else 0
+    return "[" + "█" * full + "░" * (cells - full) + "]"
+
+
+def module_line(m: dict[str, Any], mod_w: int = 14) -> str:
     c = m["counts"]
-    parts = [f"{m['finished']}/{m['total']} done"]
+    parts = [f"{bar(m['finished'], m['total'])} {m['finished']}/{m['total']} done"]
     if c.get("on-main"):
         parts.append(f"{c['on-main']} on main (held)")
     if c.get("on-branch"):
@@ -141,11 +178,11 @@ def module_line(m: dict[str, Any]) -> str:
         parts.append(f"{c['blocked']} blocked")
     if c.get("stalled"):
         parts.append(f"{c['stalled']} stalled")
-    return f"{m['module']:<14}" + " · ".join(parts)
+    return f"{m['module']:<{mod_w}}" + " · ".join(parts)
 
 
-def _row(module: str, p: pc.Prompt, tail: str) -> str:
-    return f"  {module:<14}{(p.id or ''):<7}{fit(p.title or p.name, 36):<36}  {tail}".rstrip()
+def _row(module: str, p: pc.Prompt, tail: str, mod_w: int = 14) -> str:
+    return f"  {module:<{mod_w}}{(p.id or ''):<7}{fit(p.title or p.name, 36):<36}  {tail}".rstrip()
 
 
 def session_rows(view: View) -> list[dict[str, Any]]:
@@ -166,10 +203,12 @@ def session_rows(view: View) -> list[dict[str, Any]]:
         p = by_rel[own] if any(r["sid"] == sid for r in view.runs.get(own, [])) else prompt_of.get(sid)
         state = pc.session_display_state(s, view.now)
         seen = pc._parse_iso(s.get("last_seen")) or view.now
+        reason = str(s.get("waiting_reason") or "").strip()
         row: dict[str, Any] = {
             "sid": sid, "sid8": sid[:8], "state": state, "age_s": max(0, int(view.now - seen)),
-            "waiting_on": (s.get("waiting_reason") or s.get("last_tool")) if state == "WAITING ON YOU" else None,
-            "prompt": None, "unclaimed": None, "branch": s.get("branch"), "worktree": s.get("worktree"),
+            # CC18 Do 6: the generic text says no more than WAITING ON YOU; the row shows `on: <last_tool>` instead
+            "waiting_on": reason if state == "WAITING ON YOU" and reason and reason != GENERIC_WAIT else None,
+            "last_tool": s.get("last_tool"), "prompt": None, "unclaimed": None, "branch": s.get("branch"), "worktree": s.get("worktree"),
             "last_commit": s.get("last_commit"), "task": s.get("task")}
         if p:
             row["prompt"] = {"module": p.module, "id": p.id, "rel": p.rel, "title": p.title or p.name,
@@ -209,9 +248,17 @@ def session_what(r: dict[str, Any]) -> str:
 GENERIC_WAIT = "Claude is waiting for your input"  # says no more than the row's WAITING ON YOU
 
 
+def doing(r: dict[str, Any]) -> str:
+    """What a WAITING session was doing: its last tool without the ``Tool: `` prefix, cut at 60 (CC18 Do 6)."""
+    tool = str(r.get("last_tool") or "").strip()
+    return fit(re.sub(r"^[\w.-]+:\s+", "", tool), 60) if tool else ""
+
+
 def session_line(r: dict[str, Any]) -> str:
     where = r.get("branch") or os.path.basename(str(r.get("worktree") or "")) or ""
-    extras = [f"waits on: {r['waiting_on']}" if r.get("waiting_on") and r["waiting_on"] != GENERIC_WAIT else "", f"@{where}" if where else "",
+    real = r.get("waiting_on") and r["waiting_on"] != GENERIC_WAIT
+    on = doing(r) if r.get("state") == "WAITING ON YOU" and not real else ""
+    extras = [f"waits on: {r['waiting_on']}" if real else (f"on: {on}" if on else ""), f"@{where}" if where else "",
               f"last {str(r['last_commit']).split()[0]}" if str(r.get("last_commit") or "").strip() else ""]
     return f"  {r['sid8']}  {r['state']} {age(r['age_s'])}  {session_what(r)}" + "".join(f" · {x}" for x in extras if x)
 
@@ -247,88 +294,306 @@ def idle_branches(view: View) -> list[tuple[str, pc.Prompt, str, int]]:
     return sorted(out, key=lambda x: -x[3])
 
 
-def header_lines(view: View, sessions: dict[str, int], stalled: int, blocked: int) -> list[str]:
-    """CC17: what needs the owner first, then what is moving; a count of zero says nothing."""
+def _since(p: pc.Prompt) -> float | None:
+    """When the prompt last moved: its ``updated:``, else the file's mtime."""
+    since = pc._parse_iso(p.meta.get("updated"))
+    if since is None:
+        try:
+            since = p.path.stat().st_mtime
+        except OSError:
+            pass
+    return since
+
+
+def ref_of(p: pc.Prompt) -> str:
+    return f"{p.module}/{p.id or p.name}"
+
+
+def stale_requests(view: View) -> dict[str, str]:
+    """CC18 Do 5: {request id: prompt status} for each open or answered request whose prompt is now deployed or done
+    (answered by the status; only ``close_stale`` or ``deploy-run`` closes it)."""
     import prompt_requests as pq
 
-    asks = sum(r.get("state") == "open" for r in pq.load())
-    needs = [f"{sessions['waiting']} waiting" if sessions["waiting"] else "",
-             f"{asks} deploy request{'s' if asks != 1 else ''}" if asks else "",
-             f"{blocked} blocked" if blocked else "", f"{stalled} stalled" if stalled else ""]
-    needs = [x for x in needs if x]
+    status = {ref_of(p).lower(): str(p.meta.get("status") or p.status) for p in view.prompts}
+    out = {}
+    for r in pq.load():
+        st = status.get(str(r.get("prompt") or "").lower())
+        if r.get("state") in ("open", "answered") and st in ("deployed", "done"):
+            out[r["id"]] = st
+    return out
+
+
+def open_requests(view: View) -> list[dict[str, Any]]:
+    """The deploy requests still waiting on the owner: open and not stale, oldest first."""
+    import prompt_requests as pq
+
+    stale = stale_requests(view)
+    return [r for r in pq.load() if r.get("state") == "open" and r["id"] not in stale]
+
+
+def close_stale(view: View) -> list[dict[str, Any]]:
+    """``requests --close-stale`` and ``deploy-check --apply``: every stale request → done, ``deploy: "by status"``."""
+    import prompt_requests as pq
+
+    stale = stale_requests(view)
+    if not stale:
+        return []
+    done = pq.update(lambda r: r["id"] in stale and r.get("state") in ("open", "answered"),
+                     {"state": "done", "deploy": "by status", "done_at": _iso(time.time())})
+    if done:
+        print("stale deploy requests closed (prompt deployed or done): "
+              + ", ".join(f"{r['id']} ({r.get('prompt')})" for r in done))
+    return done
+
+
+def live_sid(view: View, p: pc.Prompt, live: set[str]) -> str | None:
+    """The live session holding the prompt (sid8), if any."""
+    for r in view.runs_of(p):
+        if r.get("live"):
+            return str(r["sid8"])
+    sid = str(p.meta.get("session_id") or "")
+    return sid[:8] if sid and sid in live else None
+
+
+DECISIONS_SHOWN = 10  # the view lists this many decisions; `inbox` lists every one
+
+
+def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """CC18 Do 2: what only the owner can move, in order: open deploy requests, WAITING sessions, owner holds, blocked
+    prompts, decisions (an open prompt's ``needs_owner`` of kind decision, not yet answered). A prompt shows once."""
+    import prompt_ready as pr
+
+    rows = session_rows(view) if rows is None else rows
+    live = pc.live_session_ids(view.sessions, view.now)
+    items: list[dict[str, Any]] = []
+
+    def add(kind: str, ref: str, detail: str, action: str, since: float | None, rel: str | None = None) -> None:
+        items.append({"kind": kind, "ref": ref, "rel": rel, "detail": detail, "action": action,
+                      "age_s": int(view.now - since) if since is not None else None})
+
+    for r in open_requests(view):
+        note = str(r.get("note") or "")
+        since = pc._parse_iso(r.get("ts"))
+        cut = fit(note, 100) + (" (`requests` has it whole)" if len(note) > 100 else "")
+        detail = " · ".join(x for x in (str(r.get("session") or "-")[:8],
+                                        f"{age(view.now - since)} ago" if since is not None else "", cut) if x)
+        add("deploy request", str(r.get("prompt")), detail, f"deploy-ready --answer {r['id']}", since)
+    for r in rows:
+        if r["state"] != "WAITING ON YOU":
+            continue
+        q = r["prompt"]
+        ref = f"{q['module']}/{q['id'] or q['rel'].rsplit('/', 1)[-1]}" if q else "(no prompt)"
+        what = f"waits on: {r['waiting_on']}" if r.get("waiting_on") else (f"on: {doing(r)}" if doing(r) else "waits for your answer")
+        add("waiting", ref, f"{r['sid8']} · {what}", f"answer in session {r['sid8']}", view.now - r["age_s"],
+            q["rel"] if q else None)
+    open_ps = [p for p in view.prompts if p.status not in pc.CLOSED]
+    seen: set[str] = set()
+    for p in open_ps:
+        quote = pr.hold_quote(p.meta)
+        if quote is not None:
+            seen.add(p.rel)
+            add("held", ref_of(p), f'held by the owner ("{quote}")', f"unhold {ref_of(p)}", _since(p), p.rel)
+    for m in view.modules:
+        for p in m["blocked"]:
+            if p.rel in seen:
+                continue
+            seen.add(p.rel)
+            sid = live_sid(view, p, live)
+            add("blocked", ref_of(p), owner_ask(p) or meta_str(p, "notes") or "no reason given",
+                f"answer in session {sid}" if sid else f"run {p.rel} (after your OK)", _since(p), p.rel)
+    decisions = []
+    for p in open_ps:
+        ask = owner_ask(p)
+        if p.rel in seen or not ask or ANSWERED.match(ask) or ask_kind(ask) != "decision":
+            continue
+        st, sid = view.status_of(p), live_sid(view, p, live)
+        since = _since(p)
+        decisions.append((st == "deployed", -(view.now - since if since is not None else 0), {
+            "kind": "decision", "ref": ref_of(p), "rel": p.rel, "detail": (f"({st}) " if st != "pending" else "") + ask,
+            "action": f"answer in session {sid}" if sid else f'set {ref_of(p)} --needs-owner "answered: <your words>"',
+            "age_s": int(view.now - since) if since is not None else None}))
+    items += [d for _, _, d in sorted(decisions, key=lambda x: x[:2])]
+    return items
+
+
+def needs_you_lines(items: list[dict[str, Any]], ref_w: int) -> list[str]:
+    """The numbered Needs you block: one line per item, then its action (``→ …``)."""
+    if not items:
+        return []
+    out = ["", f"Needs you ({len(items)})"]
+    shown = hidden = 0
+    for n, it in enumerate(items, 1):
+        if it["kind"] == "decision":
+            shown += 1
+            if shown > DECISIONS_SHOWN:
+                hidden += 1
+                continue
+        label = it["kind"] + (f" {age(it['age_s'])}" if it["kind"] in ("waiting", "decision") and it["age_s"] is not None else "")
+        head = f"  {n:>2}  {label:<15} {it['ref']:<{ref_w}} "
+        detail = it["detail"] if it["kind"] == "deploy request" else fit(it["detail"], max(20, WIDTH - len(head)))
+        out += [head + detail, f"       → {it['action']}"]  # a request note is cut at 100 already; it wraps
+    if hidden:
+        out.append(f"  + {hidden} more decision{'s' if hidden != 1 else ''}: `inbox` lists every one")
+    return out
+
+
+def _next(view: View) -> dict[str, list[dict[str, Any]]]:
+    """``next_prompts`` (first per module), with the unit map when one loads."""
+    import prompt_deploy as pd
+    import prompt_plan as pp
+
+    try:
+        umap = pd.load_map(view.spec)
+    except (OSError, ValueError):
+        umap = None
+    return pp.next_prompts(view, umap, False)
+
+
+def work_queue(view: View, startable: int | None = None) -> dict[str, int]:
+    """CC18 Do 8: what sessions do: running, stalled (incl. on-branch 3 d+), parked, proofs owed, startable."""
+    import prompt_plan as pp
+
+    return {"running": sum(len(m["running"]) for m in view.modules),
+            "stalled": sum(len(m["stalled"]) for m in view.modules) + len(stale_branches(view)),
+            "parked": len(parked(view)), "proofs_owed": len(pp.proofs(view.prompts)),
+            "startable": len(_next(view)["start"]) if startable is None else startable}
+
+
+def _counted(pairs: list[tuple[int, str, str]]) -> str:
+    return " · ".join(f"{n} {one if n == 1 else many}" for n, one, many in pairs if n)
+
+
+def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, int], queue: dict[str, int]) -> list[str]:
+    """CC18: the stamp; what needs the owner (exactly the Needs you items, by kind); the sessions; the work queue.
+    A count of zero says nothing."""
+    k = {kind: sum(it["kind"] == kind for it in items) for kind in ("deploy request", "waiting", "held", "blocked", "decision")}
+    needs = _counted([(k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
+                      (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
+                      (k["decision"], "decision", "decisions")])
+    live = _counted([(sessions["live"], "live", "live"), (sessions["working"], "working", "working"),
+                     (sessions["idle"], "idle", "idle"), (sessions["no_prompt"], "without a prompt", "without a prompt")])
+    work = _counted([(queue["running"], "running", "running"), (queue["stalled"], "stalled", "stalled"),
+                     (queue["parked"], "parked", "parked"), (queue["proofs_owed"], "proof owed", "proofs owed"),
+                     (queue["startable"], "startable", "startable")])
     stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    running = sum(len(m["running"]) for m in view.modules)
-    moving = [f"{running} running" if running else "", f"{sessions['live']} live" if sessions["live"] else "",
-              f"{sessions['working']} working" if sessions["working"] else "", f"{sessions['idle']} idle" if sessions["idle"] else "",
-              f"{sessions['no_prompt']} without a prompt" if sessions["no_prompt"] else ""]
-    return [f"Command center · {stamp} · " + ("Needs you: " + " · ".join(needs) if needs else "Nothing needs you"),
-            "Now: " + (" · ".join(x for x in moving if x) or "nothing running")]
+    return [f"Command center · {stamp}", f"Needs you: {needs}" if needs else "Nothing needs you",
+            f"Sessions: {live or 'none live'}", f"Work queue: {work or 'empty'}"]
 
 
 def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
     import prompt_plan as pp
     import prompt_requests as pq
 
-    return pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_ask, module)
+    # a request for a deployed prompt still lifts it here (CC16; `top_prompts` drops one answered OK): only the
+    # Needs you count leaves stale requests out (CC18 Do 5)
+    return pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_only_ask, module)
 
 
-def top_line(r: dict[str, Any]) -> str:
+def top_line(r: dict[str, Any], ref_w: int = 21) -> str:
     ref = r["module"] + "/" + (r["id"] or r["name"])
-    return (f"{r['rank']:>3}  {fit(ref, 20):<21}{pc.MARKS.get(r['status'], '?')} {r['status']:<10}"
-            f"{fit(r['title'], 44):<45}{fit(r['why'], 70)}")
+    head = f"{r['rank']:>3}  {fit(ref, ref_w - 1):<{ref_w}}{pc.MARKS.get(r['status'], '?')} {r['status']:<10}"
+    return head + f"{fit(r['title'] or r['name'], 36):<37}" + fit(r["why"], max(30, WIDTH - 2 - len(head) - 37))
+
+
+def stalled_action(view: View, p: pc.Prompt, on_branch: bool = False) -> str:
+    """CC18 Do 7: what a session does with a stalled row."""
+    import prompt_plan as pp
+
+    ref = ref_of(p)
+    wt = next((str(r["worktree"]) for r in view.runs_of(p) if r.get("worktree")), None)
+    if on_branch:
+        # only a linked worktree (its .git is a file) is ever named: a session that worked in the live tree records
+        # that tree, and `park` must never be pointed at it (live 11-06: "park /opt/neurogenserver --archive")
+        linked = wt if wt and os.path.isfile(os.path.join(wt, ".git")) else None
+        return f"land it (merge --no-ff) or park {linked or '<worktree>'} --archive"
+    ahead = bool(pc.commits_of(p.meta))
+    if not ahead and wt and os.path.isdir(wt):
+        count = pp._git(wt, "rev-list", "--count", f"{view.spec.get('main_branch') or 'main'}..HEAD")
+        ahead = bool(count and count.strip().isdigit() and int(count) > 0)
+    return f"claim {ref} --session <yours> to resume, or set {ref} on-branch" if ahead else f"set {ref} pending"
+
+
+def next_flag(p: pc.Prompt) -> str:
+    """The Next up tail: ⚑ for what the owner must answer, ``waits on …`` for a dependency note (CC18 Do 3)."""
+    ask = owner_ask(p)
+    if not ask:
+        return ""
+    kind = ask_kind(ask)
+    if kind == "dependency":
+        return f"⚑ {ask}" if ask.lower().startswith("waits on") else f"⚑ waits on: {ask}"
+    return f"⚑ proof: {ask}" if kind == "proof" else f"⚑ needs owner: {ask}"
+
+
+def work_queue_lines(view: View, mod_w: int, ref_w: int, rep: dict[str, Any] | None,
+                     queue: dict[str, int]) -> list[str]:
+    """The Work queue: Stalled (each with its action), Top 5, Next up, Parked, Proofs owed, Parked GB."""
+    mods = view.modules
+    blocks: list[list[str]] = []
+    stalled = [(m["module"], p, _last_run(view.runs_of(p), p), False) for m in mods for p in m["stalled"]]
+    stalled += [(mod, p, f"on-branch {secs // 86400}d, land or park · tip {tip}", True)
+                for mod, p, tip, secs in stale_branches(view)]
+    if stalled:
+        blocks.append([f"  Stalled ({len(stalled)}): running with its session gone, or on-branch 3 d+ with none"]
+                      + [x for mod, p, tail, branch in stalled
+                         for x in ("  " + _row(mod, p, tail, mod_w), f"         → {stalled_action(view, p, branch)}")])
+    top = _top_rows(view)
+    if top["top"]:
+        blocks.append([f"  Top 5 of {top['total']} open prompts (`/cc-top` for more)"]
+                      + ["  " + top_line(r, ref_w) for r in top["top"][:5]])
+    nxt = sorted(((m, owner_only_ask(m["next"])) for m in mods if m["next"]), key=lambda mo: bool(mo[1]))
+    if nxt:
+        blocks.append([f"  Next up ({queue['startable']} startable; `next` says why the rest wait)"]
+                      + ["  " + _row(m["module"], m["next"], next_flag(m["next"]), mod_w) for m, _ in nxt])
+    idle = parked(view)
+    if idle:
+        blocks.append(["  Parked (on-branch, no live session, unmoved 24 h+)"]
+                      + ["  " + _row(mod, p, f"tip {tip} · {age(secs)}", mod_w) for mod, p, tip, secs in idle])
+    if queue["proofs_owed"]:
+        n = queue["proofs_owed"]
+        blocks.append([f"  Proofs owed: {n} deployed prompt{'s' if n != 1 else ''} (`proofs`)"])
+    groups, total = parked_disk(rep) if rep else ([], 0)
+    if groups:
+        block = [f"  Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {PARKED_DISK_DAYS} d+; "
+                 "`park <path> --archive` = patch file, then remove)"]
+        for prompt, rows in groups:
+            block.append(f"    {os.path.basename(prompt) if prompt else '(no prompt names it)'}")
+            block += [f"      {r['age_days']:>5.0f} d  {(r['size'] or 0) / 1e9:5.2f} GB  {r['path']}"
+                      + (f" ({r['branch']}, {r['unmerged']} unmerged)" if r.get("branch") else f" ({r['unmerged']} unmerged)")
+                      for r in rows]
+        blocks.append(block)
+    out: list[str] = []
+    for i, block in enumerate(blocks):
+        out += ([""] if i else []) + block
+    return out
 
 
 def render_terminal(view: View) -> str:
     mods = view.modules
+    mod_w, ref_w = col_widths(view)
     rows = session_rows(view)
-    stale = stale_branches(view)
-    stalled_rows = ([(m["module"], p, _last_run(view.runs_of(p), p)) for m in mods for p in m["stalled"]]
-                    + [(mod, p, f"on-branch {secs // 86400}d, land or park · tip {tip}") for mod, p, tip, secs in stale])
-    blocked = blocked_rows(view, [(m["module"], p, meta_str(p, "needs_owner") or meta_str(p, "notes"))
-                                  for m in mods for p in m["blocked"]])
-    lines = header_lines(view, session_counts(rows), len(stalled_rows), len(blocked))
+    items = needs_you(view, rows)
+    queue = work_queue(view)
+    lines = header_lines(view, items, session_counts(rows), queue)
     rep = disk_report(view)
     deploy = deploy_line(view)
     if deploy:
         lines.append(deploy)
     if rep:
         lines.append(disk_header(rep, view.now))
+    lines += needs_you_lines(items, ref_w)
     if rows:
         lines += ["", "Sessions"] + [session_line(r) for r in rows]
-    lines += request_lines(view)
-    for title, section in (("Stalled (running with its session gone, or on-branch 3 d+ with none)", stalled_rows),
-                           ("Blocked on owner", blocked)):
-        if section:
-            lines += ["", title] + [_row(mod, p, fit(tail, 110)) for mod, p, tail in section]
-    top = _top_rows(view)
-    if top["top"]:
-        lines += ["", f"Top 5 of {top['total']} open prompts (`/cc-top` for more)"] + [top_line(r) for r in top["top"][:5]]
-    for title, section in (
-        ("Next up", [(m["module"], m["next"], f"⚑ needs owner: {owner}" if owner else "")
-                     for m, owner in sorted(((m, owner_ask(m["next"])) for m in mods if m["next"]),
-                                            key=lambda mo: bool(mo[1]))]),
-        ("Parked (on-branch, no live session, unmoved 24 h+)",
-         [(mod, p, f"tip {tip} · {age(secs)}") for mod, p, tip, secs in parked(view)]),
-    ):
-        if section:
-            lines += ["", title] + [_row(mod, p, tail) for mod, p, tail in section]
-    groups, total = parked_disk(rep) if rep else ([], 0)
-    if groups:
-        lines += ["", f"Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {PARKED_DISK_DAYS} d+; "
-                      "`park <path> --archive` = patch file, then remove)"]
-        for prompt, rows in groups:
-            lines.append(f"  {os.path.basename(prompt) if prompt else '(no prompt names it)'}")
-            lines += [f"    {r['age_days']:>5.0f} d  {(r['size'] or 0) / 1e9:5.2f} GB  {r['path']}"
-                      + (f" ({r['branch']}, {r['unmerged']} unmerged)" if r.get("branch") else f" ({r['unmerged']} unmerged)")
-                      for r in rows]
+    queue_lines = work_queue_lines(view, mod_w, ref_w, rep, queue)
+    if queue_lines:
+        lines += ["", "Work queue"] + queue_lines
     open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
     closed = [m for m in mods if m not in open_mods]
-    lines += ["", "Modules"] + [module_line(m) for m in open_mods]
+    lines += ["", "Modules"] + [module_line(m, mod_w) for m in open_mods]
     if closed:
         lines.append("Finished: " + " · ".join(f"{m['module']} {m['total']}" for m in closed))
     if not mods:
         lines.append("(no prompts found; check the prompts block of the tracker config)")
-    return "\n".join(lines)
+    return wrap_text("\n".join(lines))
 
 
 PARKED_DISK_DAYS = 7
@@ -372,41 +637,6 @@ def parked_disk(rep: dict[str, Any]) -> tuple[list[tuple[str | None, list[dict[s
     return groups, sum(r.get("size") or 0 for r in rows)
 
 
-def blocked_rows(view: View, rows: list[tuple[str, pc.Prompt, str]]) -> list[tuple[str, pc.Prompt, str]]:
-    """The blocked prompts, plus every open prompt the owner holds, each with the owner's words (CC10)."""
-    import prompt_ready as pr
-
-    rows = list(rows)
-    at = {p.rel: i for i, (_, p, _) in enumerate(rows)}
-    for p in view.prompts:
-        quote = pr.hold_quote(p.meta)
-        if quote is None or p.status in pc.CLOSED:
-            continue
-        tail = f'held by the owner ("{quote}")'
-        if p.rel in at:
-            mod, q, was = rows[at[p.rel]]
-            rows[at[p.rel]] = (mod, q, f"{tail} · {was}" if was else tail)
-        else:
-            rows.append((p.module, p, tail))
-    return rows
-
-
-def request_lines(view: View) -> list[str]:
-    """The view's Inbox: open deploy requests, oldest first (CC10)."""
-    import prompt_requests as pq
-
-    rows = [r for r in pq.load() if r.get("state") == "open"]
-    if not rows:
-        return []
-    out = ["", f"Inbox: deploy requests ({len(rows)} open, oldest first; `deploy-ready --answer <id>` answers one)"]
-    for r in rows:
-        since = pc._parse_iso(r.get("ts"))
-        waited = f"{age(view.now - since)} ago" if since is not None else "?"
-        out.append(f"  {r['id']}  {str(r.get('prompt')):<22}{str(r.get('session') or '-')[:8]} · {waited}"
-                   + (f" · {r['note']}" if r.get("note") else ""))
-    return out
-
-
 def deploy_line(view: View) -> str | None:
     """``Deploy: OK | WAIT (<first reason>) · last deploy <age>`` from the cheap checks only (freeze file, locks,
     merge state, memory): the view runs no psql and no systemctl. None without a unit map."""
@@ -432,6 +662,35 @@ def owner_ask(p: pc.Prompt) -> str:
     return "" if v.lower() in ("", "no", "none", "false", "-", "—") else v
 
 
+# CC18 Do 3: what a ``needs_owner`` text asks for. A question, a named decision, an owner action ("by you", "your
+# own") or any other "<x> OK" is a decision, checked first: "1 question + deploy OK" still needs the owner after the
+# deploy. Anything no rule names is a decision too (the safe default: it stays in front of the owner).
+_DECISION = re.compile(r"\?|\bdecisions?\b|\bquestions?\b|\bwhich\b|\bsign-?off\b|\bby you\b|\byour own\b"
+                       r"|\b(?!deploy\b|restart\b)\w+ OK\b", re.IGNORECASE)
+_DEPLOY_OK = re.compile(r"\b(?:deploy|restart)\s+OK\b|\bOK\b[^.;]{0,40}\b(?:restart|deploy)\b", re.IGNORECASE)
+_DEPENDENCY = re.compile(r"\bwaits?\s+on\b|\bafter\b[^.;]{0,60}\blands?\b|\bdeployed first\b"
+                         r"|\bonce\b[^.;]{0,60}\bis done\b", re.IGNORECASE)
+_PROOF = re.compile(r"\bproofs?\b|\bprov(?:e|en|ing)\b", re.IGNORECASE)
+ASK_KINDS = ("decision", "deploy-ok", "dependency", "proof")
+
+
+def ask_kind(text: str) -> str:
+    """``decision`` | ``deploy-ok`` | ``dependency`` | ``proof`` (only a decision or a deploy OK is the owner's)."""
+    if _DECISION.search(text):
+        return "decision"
+    if _DEPLOY_OK.search(text):
+        return "deploy-ok"
+    if _DEPENDENCY.search(text):
+        return "dependency"
+    return "proof" if _PROOF.search(text) else "decision"
+
+
+def owner_only_ask(p: pc.Prompt) -> str:
+    """``owner_ask`` without the dependency and proof notes (those are session work, not the owner's)."""
+    ask = owner_ask(p)
+    return ask if ask and ask_kind(ask) in ("decision", "deploy-ok") else ""
+
+
 def _last_run(runs: list[dict[str, Any]], p: pc.Prompt) -> str:
     if runs:
         r = runs[0]
@@ -441,18 +700,24 @@ def _last_run(runs: list[dict[str, Any]], p: pc.Prompt) -> str:
 
 def render_module(view: View, modules: list[dict[str, Any]], show_all: bool) -> str:
     out = []
+    mod_w = col_widths(view)[0]
     for m in modules:
-        out += [module_line(m), ""]
-        out.append("  ".join(name.ljust(w) for name, w in COLUMNS).rstrip())
+        out += [module_line(m, mod_w), ""]
+        out.append(" ".join(name.ljust(w) for name, w in COLUMNS).rstrip())
         for p, status in m["prompts"]:
             if status in pc.NOT_COUNTED and not show_all:
                 continue
-            cells = [p.order or "", p.id or "", status + progress_tail(p).replace("  ", " "), meta_str(p, "needs_owner"), run_cell(view.runs_of(p)),
-                     commit_cell(p), ", ".join(str(n) for n in pi.issues_of(p.meta)), meta_str(p, "updated")[:10],
-                     p.title or p.name]
-            out.append("  ".join(fit(c, w).ljust(w) for c, (_, w) in zip(cells, COLUMNS)).rstrip())
+            issues = ", ".join(str(n) for n in pi.issues_of(p.meta))
+            cells = [p.order or "", p.id or "", status + progress_tail(p).replace("  ", " "), run_cell(view.runs_of(p)),
+                     meta_str(p, "updated")[:10], issues, p.title or p.name]
+            out.append(" ".join(fit(c, w).ljust(w) for c, (_, w) in zip(cells, COLUMNS)).rstrip())
+            wide = issues if len(issues) > dict(COLUMNS)["issue"] else ""  # two issues: whole on the second line
+            more = [f"{label}{fit(text, 110)}" for label, text in (("⚑ owner: ", owner_ask(p)), ("commits: ", commit_cell(p)),
+                                                                  ("notes: ", meta_str(p, "notes")), ("issues: ", wide)) if text]
+            if more:
+                out.append("      " + " · ".join(more))
         out.append("")
-    return "\n".join(out).rstrip() + "\n"
+    return wrap_text("\n".join(out).rstrip()) + "\n"
 
 
 def render_json(view: View, with_prompts: bool = False) -> str:
@@ -479,6 +744,8 @@ def render_json(view: View, with_prompts: bool = False) -> str:
         "stale_branches": [{**brief(p), "tip": tip, "age_s": secs} for _, p, tip, secs in stale_branches(view)],
     }
     data["session_counts"] = session_counts(data["sessions"])
+    data["needs_you"] = needs_you(view, data["sessions"])  # CC18: new keys only; every CC17 key above stays
+    data["work_queue"] = work_queue(view)
     rep = disk_report(view)
     if rep:
         groups, total = parked_disk(rep)
@@ -1051,6 +1318,10 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
         if raw in ("on-main", "deployed", "done") and stale:
             out.append(f"{pi.label(p)}: {raw} but its notes still say \"{stale.group(0)}\" (stale notes? "
                        f"`set {p.module}/{p.id or p.name} {raw} --notes '<now>'`)")
+        ask = owner_ask(p)
+        if ask and p.status not in pc.CLOSED and ask_kind(ask) in ("dependency", "proof"):
+            out.append(f"{pi.label(p)}: needs_owner \"{fit(ask, 70)}\" is a {ask_kind(ask)}, not an owner ask; "
+                       "move it to notes")
         if raw == "deployed" and not pp.proof_row(p)["proof"]:
             out.append(f"{pi.label(p)}: deployed with no proof (no `proof:` line, no live bullet under Done when), "
                        "so `proofs` can't say how to close it")
@@ -1582,6 +1853,7 @@ def cmd_deploy_check(view: View, args: argparse.Namespace) -> int:
     rels = apply_live(view, results, args.no_commit)
     if rels:
         print("\n".join(tell_lines(view, rels)))
+    close_stale(View(view.cfg, view.now) if rels else view)  # CC18 Do 5: after the statuses it just set
     return 0
 
 
@@ -1596,14 +1868,18 @@ def apply_live(view: View, results: list[dict[str, Any]], no_commit: bool) -> li
     applied = []
     for e in ready:
         p = by_rel[e["rel"]]
+        ask = owner_ask(p)  # CC18 Do 4: a deploy-OK ask is answered by this deploy: clear it in the same commit
+        clear = ["needs_owner"] if ask and ask_kind(ask) == "deploy-ok" else []
         try:  # only if still on-main: never over a status another session set since the scan
-            pc.set_status(view.spec, p.rel, "deployed", expect={"status": ("on-main",)}, deployed=_iso(e["live_since"]))
+            pc.set_status(view.spec, p.rel, "deployed", clear=clear, expect={"status": ("on-main",)},
+                          deployed=_iso(e["live_since"]))
         except OSError as err:
             print(f"{p.module} {p.id or p.name}: left alone ({err})")
             continue
         applied.append(e)
         rels += [p.rel, *(pc.place(view.spec, p.rel, "deployed")[1] if view.spec.get("status_folders") else [])]
-        print(f"{p.module} {p.id or p.name}: on-main → deployed ({_hm(e['live_since'])})")
+        print(f"{p.module} {p.id or p.name}: on-main → deployed ({_hm(e['live_since'])})"
+              + (f"; needs_owner cleared (\"{fit(ask, 60)}\": answered by the deploy)" if clear else ""))
     ready = applied
     if not ready:
         return []
@@ -1728,21 +2004,25 @@ def board_owner_rows(view: View, text: str, module: str | None = None) -> list[d
     return list({(r["module"], r["id"], r["clause"]): r for r in out}.values())
 
 
+INBOX_GROUPS = (("decision", "Decisions"), ("deploy-ok", "Deploy OKs"), ("dependency", "Dependencies (session work: they wait on "
+                "another prompt)"), ("proof", "Proofs (session work)"))
+
+
 def cmd_inbox(view: View, args: argparse.Namespace) -> int:
+    """Every open owner ask, by kind (CC18 Do 3), oldest first in each; a deploy OK on a deployed prompt was answered
+    by that deploy and is listed last with the line that clears it."""
     asks = []
     for p in view.prompts:
         ask = owner_ask(p)
         if (not ask or ANSWERED.match(ask) or p.status in pc.CLOSED or (args.module and p.module != args.module)):
             continue
-        since = pc._parse_iso(p.meta.get("updated"))
-        if since is None:  # no updated: key yet, so since the file last changed
-            try:
-                since = p.path.stat().st_mtime
-            except OSError:
-                pass
-        asks.append({"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": view.status_of(p), "ask": ask,
-                     "cost": meta_str(p, "cost"), "updated": p.meta.get("updated"),
-                     "waited_s": int(view.now - since) if since else None, "paste": paste_for(p)})
+        since = _since(p)
+        status, kind = view.status_of(p), ask_kind(ask)
+        answered = kind == "deploy-ok" and status == "deployed"
+        asks.append({"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": status, "ask": ask,
+                     "kind": kind, "answered_by_deploy": answered, "cost": meta_str(p, "cost"), "updated": p.meta.get("updated"),
+                     "waited_s": int(view.now - since) if since else None,
+                     "paste": f'set {ref_of(p)} --needs-owner ""' if answered else paste_for(p)})
     asks.sort(key=lambda a: (-(a["waited_s"] or 0), a["rel"]))
     board: list[dict[str, Any]] = []
     rel = view.spec.get("status_board")
@@ -1754,15 +2034,26 @@ def cmd_inbox(view: View, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"now": _iso(view.now), "asks": asks, "board": board}, indent=1, default=str))
         return 0
-    lines = [f"Owner inbox · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(asks)} open asks, oldest first"]
-    for a in asks:
-        waited = f"waited {age(a['waited_s'])}" if a["waited_s"] is not None else "waited ?"
-        lines += ["", f"  {a['module']}/{a['id'] or a['name']}  {a['status']} · {waited}" + (f" · cost: {a['cost']}" if a["cost"] else ""),
-                  f"    asks: {a['ask']}", f"    {a['paste']}"]
+    ref_w = col_widths(view)[1]
+    lines = [f"Owner inbox · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(asks)} open asks "
+             "by kind, oldest first in each"]
+    groups = [(title, [a for a in asks if a["kind"] == kind and not a["answered_by_deploy"]]) for kind, title in INBOX_GROUPS]
+    groups.append(("Answered by the deploy (a deploy OK on a deployed prompt: paste the line to clear it)",
+                   [a for a in asks if a["answered_by_deploy"]]))
+    for title, rows in groups:
+        if not rows:
+            continue
+        head, _, rest = title.partition(" (")
+        lines += ["", f"{head} ({len(rows)})" + (f": {rest.rstrip(')')}" if rest else "")]
+        for a in rows:
+            waited = f"waited {age(a['waited_s'])}" if a["waited_s"] is not None else "waited ?"
+            ref = f"{a['module']}/{a['id'] or a['name']}"
+            lines += [f"  {ref:<{ref_w}} {a['status']} · {waited}" + (f" · cost: {a['cost']}" if a["cost"] else ""),
+                      f"    asks: {a['ask']}", f"    {a['paste']}"]
     if board:
         lines += ["", f"Status Board clauses naming the owner for a prompt with no needs_owner ({len(board)}, report only)"]
         lines += [f"  {b['module']} {b['id']} ({b['status']}): «{fit(b['clause'], 100)}»" for b in board]
-    print("\n".join(lines))
+    print(wrap_text("\n".join(lines)))
     return 0
 
 
@@ -2009,13 +2300,14 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"now": _iso(view.now), **got}, indent=1, default=str))
         return 0
+    ref_w = col_widths(view)[1]
     lines = [f"Can start now ({len(got['start'])}" + (", in parallel)" if args.parallel else ", first per module)")]
-    lines += [f"  {fit(r['module'] + '/' + (r['id'] or r['name']), 22):<23}{r['paste']}" for r in got["start"]] or ["  none"]
+    lines += [f"  {fit(r['module'] + '/' + (r['id'] or r['name']), ref_w - 1):<{ref_w}}{r['paste']}" for r in got["start"]] or ["  none"]
     lines += ["", f"Held back ({len(got['held'])})"]
-    lines += [f"  {fit(r['module'] + '/' + (r['id'] or r['name']), 22):<23}{r['why']}" for r in got["held"]] or ["  none"]
+    lines += [f"  {fit(r['module'] + '/' + (r['id'] or r['name']), ref_w - 1):<{ref_w}}{r['why']}" for r in got["held"]] or ["  none"]
     if umap is None:
         lines += ["", "no unit map: unit overlap not checked"]
-    print("\n".join(lines))
+    print(wrap_text("\n".join(lines)))
     return 0
 
 
@@ -2032,8 +2324,8 @@ def cmd_top(view: View, args: argparse.Namespace) -> int:
         return 0
     lines = [f"Top {len(rows)} of {got['total']} open prompts · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')}"
              + (f" · {got['running']} running not ranked" if got["running"] else "")]
-    lines += [top_line(r) for r in rows]
-    print("\n".join(lines if rows else lines + ["  none"]))
+    lines += [top_line(r, col_widths(view)[1]) for r in rows]
+    print(wrap_text("\n".join(lines if rows else lines + ["  none"])))
     return 0
 
 
@@ -2098,18 +2390,29 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
 def cmd_requests(view: View, args: argparse.Namespace) -> int:
     import prompt_requests as pq
 
+    if args.close_stale:
+        if not close_stale(view):
+            print("no stale deploy requests")
+        return 0
+    stale = stale_requests(view)
     rows = [r for r in pq.load() if args.all or r.get("state") not in pq.CLOSED]
     if args.json:
-        print(json.dumps({"now": _iso(view.now), "requests": rows}, indent=1, default=str))
+        print(json.dumps({"now": _iso(view.now), "requests": [{**r, "stale": r["id"] in stale} for r in rows]},
+                         indent=1, default=str))
         return 0
+    ref_w = max(col_widths(view)[1], max((len(str(r.get("prompt"))) + 1 for r in rows), default=0))
     lines = [f"Deploy requests · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(rows)}"
              + (" (all)" if args.all else " not done") + ", oldest first"]
     for r in rows:
-        tail = [x for x in (r.get("note"), r.get("verdict") and f"answered: {r['verdict']}",
+        tail = [x for x in (r["id"] in stale and f"stale (prompt {stale[r['id']]})",
+                            r.get("note"), r.get("verdict") and f"answered: {r['verdict']}",
                             r.get("deploy") and f"deploy {r['deploy']}") if x]
-        lines.append(f"  {r['id']}  {str(r.get('state')):<9}{str(r.get('prompt')):<22}{str(r.get('session') or '-')[:8]}"
+        lines.append(f"  {r['id']}  {str(r.get('state')):<9}{str(r.get('prompt')):<{ref_w}}{str(r.get('session') or '-')[:8]}"
                      f" · {r.get('ts')}" + "".join(f" · {x}" for x in tail))
-    print("\n".join(lines if rows else lines + ["  none"]))
+    n = sum(r["id"] in stale for r in rows)
+    if n:
+        lines += ["", f"{n} stale (the prompt is deployed or done): `requests --close-stale` closes them"]
+    print(wrap_text("\n".join(lines if rows else lines + ["  none"])))
     return 0
 
 
@@ -2249,6 +2552,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     rs = sub.add_parser("requests", help="the deploy requests: open, answered, held (--all: done too)")
     rs.add_argument("--all", action="store_true")
     rs.add_argument("--json", action="store_true")
+    rs.add_argument("--close-stale", action="store_true",
+                    help="close every open/answered request whose prompt is deployed or done (state done, deploy: by status)")
     pp = sub.add_parser("prompts", help="full paths of the prompts filed in Pending/ or Completed/; 1 if any is misfiled")
     pp.add_argument("folder", choices=("pending", "completed"))
     pp.add_argument("--module")

@@ -172,8 +172,10 @@ def busy(center):
 def test_one_sessions_list_every_live_session_waiting_first(busy, capsys):
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[0] == "Command center · 2026-10-30 16:00 · Needs you: 2 waiting · 1 blocked · 1 stalled"
-    assert out.splitlines()[1] == "Now: 2 running · 6 live · 3 working · 1 idle · 3 without a prompt"
+    # CC18 Do 2/8: the header is four lines; stalled counts in the Work queue line
+    assert out.splitlines()[:3] == ["Command center · 2026-10-30 16:00", "Needs you: 2 waiting · 1 blocked",
+                                    "Sessions: 6 live · 3 working · 1 idle · 3 without a prompt"]
+    assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
     assert "Running now" not in out and "Other live sessions" not in out
     block = out.split("\nSessions\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert [line.split()[0] for line in block] == ["f2f2f2f2", "c5588aac", "a6a6a6a6", "a4a4a4a4", "1d1e1d1e", "d60450f0"]
@@ -186,7 +188,8 @@ def test_one_sessions_list_every_live_session_waiting_first(busy, capsys):
     assert "idle" in rows["1d1e1d1e"] and "no prompt" in rows["1d1e1d1e"]
     assert "B4" in rows["d60450f0"] and "running" in rows["d60450f0"]
     assert "ended000" not in out
-    assert "1 active (a6a6a6a6, 1m)" in next(line for line in out.splitlines() if line.startswith("funnels"))
+    flat = out.replace("\n    ", " ")  # CC18 Do 9: a module line past 120 columns continues on an indented line
+    assert "1 active (a6a6a6a6, 1m)" in next(line for line in flat.splitlines() if line.startswith("funnels"))
 
 
 def test_sessions_in_json_and_html(busy, capsys):
@@ -209,7 +212,7 @@ def test_sessions_in_json_and_html(busy, capsys):
 def test_parked_lists_old_on_branch_prompts_nobody_holds(busy, capsys):
     assert run() == 0
     out = capsys.readouterr().out
-    parked = out.split("\nParked", 1)[1].split("\n\n", 1)[0]
+    parked = out.split("\n  Parked", 1)[1].split("\n\n", 1)[0]  # CC18: a Work queue sub-section
     assert "B14" in parked and "fedcba987" in parked and "2d" in parked
     assert "B13" not in parked, "a live session holds it"
     assert "B15" not in parked, "moved an hour ago"
