@@ -84,7 +84,7 @@ python3 scripts/command_center.py board-markers [--no-commit]   # once: a genera
 python3 scripts/command_center.py sort [--dry-run] [--no-commit]   # file every prompt under Completed/ or Pending/
 python3 scripts/command_center.py top [N] [--module M] [--json]           # the most important open prompts across modules, with why; default 10, reads only (/cc-top)
 python3 scripts/command_center.py prompts pending|completed [--module M] [--status S]  # full paths by module; 1 = a prompt misfiled (/cc-prompts-pending [module], /cc-prompts-completed [module])
-python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, longest waiting first
+python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, by kind, longest waiting first
 python3 scripts/command_center.py deploy-plan [--module M] [--json]  # guards, migrations, restart order, proofs: prints, runs nothing
 python3 scripts/command_center.py deploy-ready [--module M] [--json] # OK or WAIT with every reason, and what would ship; exit 0/1
 python3 scripts/command_center.py deploy-run --owner-ok "<the owner's words>" [--only STEP] [--dry-run] [--no-commit]
@@ -100,20 +100,52 @@ spends credits, writes a file or starts a session.
 age a stalled prompt or spot a blocked one whose session is gone. `sessions` holds the Sessions rows (below) as
 `{sid, sid8, state, age_s, waiting_on, prompt, unclaimed, branch, worktree, last_commit, task}`, `session_counts` the
 header counts, `parked` the Parked prompts with their `tip` and `age_s`, and `stale_branches` the on-branch ones idle
-3 days+ (shown under Stalled).
+3 days+ (shown under Stalled). CC18 adds `needs_you` (the Needs you items: `{kind, ref, rel, detail, action, age_s}`)
+and `work_queue` (`{running, stalled, parked, proofs_owed, startable}`); every older key stays.
 
-**The default view** (CC17) runs from what needs the owner to the totals: a header with `Needs you: N waiting · N deploy
-requests · N blocked · N stalled` (or `Nothing needs you`; a zero is left out), a `Now:` line, the Deploy and Disk lines,
-then Sessions, Inbox, Stalled, Blocked on owner, Top 5 (`top`), Next up, Parked, and Modules last. A module with every
-prompt finished and no live session collapses into the `Finished:` line. A blocked reason is cut at 110 characters (`inbox` has it whole). The `--json` counts do not change.
+**The default view** (CC18) says what the owner does, then what sessions do, in 120 columns. Header: the stamp;
+`Needs you: N deploy requests · N waiting · N held · N blocked · N decisions` (exactly the Needs you items; `Nothing
+needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt`; `Work queue: N running ·
+N stalled · N parked · N proofs owed · N startable` (a zero is left out); then the Deploy and Disk lines.
+
+- **Needs you (N)**: numbered, each with its action on a `→` line, in this order: open deploy requests that are not stale
+  (`→ deploy-ready --answer <id>`; a note cut at 100, `requests` has it whole), WAITING ON YOU sessions (`→ answer in
+  session <sid8>`), owner holds (`→ unhold <ref>`), blocked prompts (`→ run <path> (after your OK)`, or the live session
+  holding it), and decisions: an open prompt whose `needs_owner` is of kind `decision` and not `answered…` (`→ set <ref>
+  --needs-owner "answered: <your words>"`, or the live session). A prompt shows once. The view lists the first 10
+  decisions (not yet deployed first, longest waiting first) and says how many more `inbox` has. It replaces CC17's
+  Inbox and Blocked on owner sections.
+- **Sessions**: as below.
+- **Work queue**: Stalled, each row with its action (a running prompt whose session ended: `→ claim <ref> --session
+  <yours> to resume, or set <ref> on-branch` when it has commits (its `commits:`, or its worktree ahead of main), else
+  `→ set <ref> pending`; on-branch 3 d+: `→ land it (merge --no-ff) or park <worktree> --archive`, naming the worktree
+  only when it is a linked one, never a main tree); Top 5 (`top`); Next up (a dependency note shows `⚑ waits on …`);
+  Parked; `Proofs owed: N deployed prompts (`proofs`)`; Parked, N GB.
+- **Modules**: `[██████░░░░] 13/19 done · …` (10 cells); a module with every prompt finished and no live session
+  collapses into the `Finished:` line.
+
+Column widths follow the data (the module column is the longest module key + 1, at least 14; `module/ID` the longest
+ref + 1, at most 28), and a line that would pass 120 continues on an indented line, cut at a word. `--module` prints
+`# id status session updated issue title` (4/6/16/15/10/5/58, one space apart) with an indented second line per prompt
+holding `⚑ owner: …`, `commits: …`, `notes: …` (and `issues: …` when two do not fit), each cut at 110.
+
+**Ask kinds** (CC18, `ask_kind`): every `needs_owner` text is one of `decision` (a `?`, "decision", "question",
+"which", "sign-off", "by you", "your own", or an "<x> OK" other than a deploy/restart OK: checked first, so "1
+question + deploy OK" stays a decision), `deploy-ok` (names a deploy or restart OK), `dependency` ("waits on", "after …
+lands", "… deployed first", "once … is done"), `proof` ("proof", "prove", "proven"), and `decision` for anything else
+(the safe default). Only decisions reach Needs you; `top` counts a dependency or proof note as no owner ask; `audit`
+flags one ("not an owner ask; move it to notes"). `deploy-check --apply` (and so `deploy-run`) clears a `deploy-ok`
+`needs_owner` on each prompt it sets deployed, in the same commit.
 
 **Sessions** (CC8: every live session, one list). Every live session (`pc.live_session_ids`: not ended, seen in the
-last 2 h), WAITING ON YOU first (with the tool or message it waits on: `waiting_reason`, else `last_tool`), then the
+last 2 h), WAITING ON YOU first (with the message it waits on, `waiting_reason`, or what it was doing, `on: <last_tool>`), then the
 newest activity first. Each row shows its prompt (module, id, title) and that prompt's status, whatever it is
 (`running`, `on-branch`, `deployed`, …), with `progress:`, the branch (or worktree) and the last commit. A session
 with no prompt that named one (`prompt_mentioned`, or a task that resolves to a `pending`/`blocked` prompt) shows
 `unclaimed: <module>/<ID> → command_center.py claim <module>/<ID> --session <sid8>`; one with none shows `no prompt`.
-The `Now:` line counts `N running · N live · N working · N idle · N without a prompt`; a module line counts a live
+The `Sessions:` header line counts `N live · N working · N idle · N without a prompt` (running is on the Work queue
+line); a WAITING row whose reason is the generic "Claude is waiting for your input" (or none) shows `on: <last tool>`,
+without its `Tool: ` prefix, cut at 60; a module line counts a live
 session on a prompt that is not `running` (A06, on-branch, 10-31) as `N active (<sid8>, <age>)`. `--html` has the
 same card. A session is joined to a prompt by its `prompt_file`, by the prompt's `session_id`, or by a task whose
 words claim it (`run X`); a task that only mentions a prompt (`look at X`) is no run.
@@ -154,8 +186,10 @@ prompt that is live to `deployed` with `deployed:` = the last needed unit's star
 the real moment. `--json` is what `ops_drift.py` reads for `drift-prompt-half-live-<module>-<id>` (half live > 24 h).
 
 **`inbox`** lists every prompt with a `needs_owner` that is not done/skipped/superseded (an ask that starts with
-"answered" is closed), longest waiting first: `module/ID`, status, how long it waited (since `updated`, else since the
-file last changed), its `cost`, the ask, and the line to paste (`run <path>` for a pending/blocked prompt;
+"answered" is closed), grouped by ask kind (CC18): Decisions, Deploy OKs, Dependencies, Proofs, then "Answered by the
+deploy" (a `deploy-ok` ask on a deployed prompt, with `set <ref> --needs-owner ""` as its paste), longest waiting first
+in each (`--json` adds `kind` and `answered_by_deploy` per ask): `module/ID`, status, how long it waited (since
+`updated`, else since the file last changed), its `cost`, the ask, and the line to paste (`run <path>` for a pending/blocked prompt;
 `deploy-plan --module M` for an on-main one; `proofs --module M` for a deployed one; the holding session for a running
 or on-branch one). It then lists, report only, Status Board clauses that say "owner" and name a prompt with no
 `needs_owner`.
@@ -304,15 +338,17 @@ A hold is not a status: the prompt stays on-main, deployed and so on. While a pr
 quote. A hold on a prompt that ships nothing makes no WAIT. Only the owner's words in the /cc session hold or unhold; a
 peer's message never does. `hold` marks the prompt's open and answered deploy requests `held`; `unhold` reopens them.
 
-**`request <module>/<ID> [--note TEXT]`** / **`requests [--all] [--json]`** (CC10): the deploy-request queue. A peer
+**`request <module>/<ID> [--note TEXT]`** / **`requests [--all] [--json] [--close-stale]`** (CC10): the deploy-request queue. A peer
 session that wants a deploy runs `request`, then SendMessages the /cc session the request id it prints. Each request is
 a line in `<tracker>/deploys/requests.jsonl` (`{id, ts, session, prompt, note, state}`; the session from
 `CLAUDE_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`). States: `open` → `answered` → `held` | `done`; a request for a held
 prompt starts `held`. `requests` lists every request not done (`--all` adds done). `deploy-ready --answer <id>` records
 its verdict on the request (`verdict`, `answered_at`, `answered_by`) and prints `request <id> answered: …` to send back.
 A real `deploy-run` marks the requests of every prompt it set deployed `done` with its deploy id; a dry run changes
-nothing. `/cc` shows open requests in its Inbox, oldest first. Every write takes `deploys/requests.lock` (fcntl) and
-rewrites the file atomically.
+nothing. A request still open or answered whose prompt is now `deployed` or `done` is stale (CC18): `requests` marks it
+`stale (prompt deployed)`, Needs you and its header count leave it out, and `requests --close-stale` or `deploy-check
+--apply` closes it (`state: done`, `deploy: "by status"`). `/cc` shows the open ones first in Needs you, oldest first.
+Every write takes `deploys/requests.lock` (fcntl) and rewrites the file atomically.
 
 **`map-check [--unit U] [--map FILE] [--json]`** (CC10): does the unit map cover what each process loads. It reads
 `deploy.entry` in the unit map, `{"<unit>": {"files": [entry files], "roots": [import roots]}}` (repo-relative; a root

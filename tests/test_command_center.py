@@ -45,12 +45,14 @@ def run(*args):
 def test_terminal_summary(center, capsys):
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.startswith("Command center · 2026-10-30 16:00 · Needs you: 1 waiting · 1 blocked · 1 stalled\nNow: 2 running")
-    assert "funnels       1/5 done · 1 on main (held) · 1 running (d60450f0, 5m) · 1 pending · 1 blocked" in out
-    assert "history       0/2 done · 1 running (c5588aac, 41m) · 1 stalled" in out
+    # CC18 Do 2/8: the header is four lines; stalled counts in the Work queue line; module lines carry a bar
+    assert out.startswith("Command center · 2026-10-30 16:00\nNeeds you: 1 waiting · 1 blocked\nSessions: ")
+    assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
+    assert "funnels       [██░░░░░░░░] 1/5 done · 1 on main (held) · 1 running (d60450f0, 5m) · 1 pending · 1 blocked" in out
+    assert "history       [░░░░░░░░░░] 0/2 done · 1 running (c5588aac, 41m) · 1 stalled" in out
     assert "\nSessions\n" in out and "B4" in out and "d60450f0  working" in out
     assert "Stalled" in out and "H7" in out and "gone0000" in out
-    assert "Blocked on owner" in out and "B8" in out and "PSL = owner" in out
+    assert "Needs you (" in out and "B8" in out and "PSL = owner" in out  # CC18 Do 2: Blocked on owner → Needs you
     assert "Next up" in out and "B12-4" in out
 
 
@@ -58,11 +60,12 @@ def test_terminal_module_rows(center, capsys):
     assert run("--module", "funnels") == 0
     out = capsys.readouterr().out
     lines = [line for line in out.splitlines() if line.strip()]
-    assert lines[0].startswith("funnels       1/5 done")
-    assert any(line.startswith("order  id      status      ") for line in lines)
+    # CC18 Do 10/11: a bar on the module line; # id status session updated issue title, one space apart
+    assert lines[0].startswith("funnels       [██░░░░░░░░] 1/5 done")
+    assert any(line.startswith("#    id     status           ") for line in lines)
     rows = [line for line in lines if line.startswith(("9c", "9d", "7 ", "5 ", "B4"))]
-    assert any("9c     B12-3   on-main" in row for row in rows)
-    assert any("B4      running     " in row and "d60450f0" in row for row in rows)
+    assert any("9c   B12-3  on-main" in row for row in rows)
+    assert any("B4     running          " in row and "d60450f0" in row for row in rows)
     assert not any("H7" in line for line in lines)
 
 
@@ -383,8 +386,9 @@ def test_every_live_session_is_listed_even_when_its_prompt_is_past_running(cente
     ])
     assert run() == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[0].endswith("Needs you: 2 waiting · 1 blocked · 1 stalled")
-    assert out.splitlines()[1] == "Now: 2 running · 4 live · 2 working · 1 without a prompt"
+    assert out.splitlines()[1] == "Needs you: 2 waiting · 1 blocked"  # CC18 Do 2/8: stalled → the Work queue line
+    assert out.splitlines()[2] == "Sessions: 4 live · 2 working · 1 without a prompt"
+    assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
     rows = out.split("\nSessions\n", 1)[1].split("\n\n", 1)[0]
     assert "e1e1e1e1  working" in rows and "B11" in rows and "deployed" in rows
     assert "f2f2f2f2  WAITING ON YOU" in rows and "no prompt · look at the logs" in rows
