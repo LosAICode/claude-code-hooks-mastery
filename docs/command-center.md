@@ -67,7 +67,7 @@ python3 scripts/command_center.py --module M      # every prompt of one module (
 python3 scripts/command_center.py --all           # every module, including skipped and superseded
 python3 scripts/command_center.py --json          # for scripts (ops checks); --json --prompts adds every prompt with its frontmatter
 python3 scripts/command_center.py --board         # rewrite the status block of every module README + the root board; prints what changed
-python3 scripts/command_center.py --html          # write the HTML dashboard (prompts.html, default ~/.claude/session-tracker/command-center.html)
+python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
 python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT] [--needs-owner TEXT] [--proof TEXT]
                                   [--tests FILE|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text]]
                                   [--clear KEY]… [--comment] [--close] [--no-commit]
@@ -376,6 +376,25 @@ only the text between those markers: `**Prompts:** 🟢 9/12 done or deployed (�
 never written while the board has uncommitted edits (another session's lines would ride along in the pathspec commit);
 the command then says so and the next run catches up. `board-check` ignores the generated text.
 
+## `--html`: the page at parity with `/cc` (CC19, 2026-11-07)
+
+`--html` writes `prompts.html` (default `~/.claude/session-tracker/command-center.html`) and prints its path. The page
+is built from the same `view_sections(view)` as the terminal and `--json`, so the three never drift: header chips
+(Needs you / Sessions / Work queue / Deploy / Disk, the header lines word for word; a WAIT or ⚠ chip is outlined red),
+a numbered **Needs you** card (kind + age, ref, detail, and the line to paste in `<code>`; decisions capped at 10 with
+"+ N more decisions: `inbox` lists every one"), **Sessions**, a **Work queue** card (Stalled with its action, Top 5,
+Next up, Parked, Proofs owed, Parked GB), then one card per open module with its bar and a **Finished** card. No
+external asset; light and dark; one column under 520 px.
+
+**It refreshes itself** when `prompts.html` is set (without the key nothing writes the page but `--html`):
+- `set`, `claim`, `hold`/`unhold`, `request`, `deploy-check --apply` and `deploy-run` rewrite it from a fresh view
+  after they run (not with `--dry-run`). That costs one more view build (~5 s live). A failed rewrite prints
+  `command center page not rewritten: …` on stderr and never changes the command's exit code.
+- The Stop hook (`session_tracker.refresh_html_soon`, from `stop_gate`) starts one detached
+  `command_center.py --html` when the page is 60 s old or more. It bumps the file's mtime first, so parallel sessions'
+  Stops start one rewrite, and never waits for it. The page is never older than the last session turn (+ 60 s).
+- The open page reloads itself every 120 s (`<meta http-equiv=refresh>`); the subtitle carries the stamp.
+
 ## Clean-up, disk report, restart window, handovers (CC14, 2026-11-02)
 
 - **Done = proven live.** `set <ref> done` is refused unless the prompt is `deployed` (or `--no-deploy "<why>"` for
@@ -503,7 +522,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 |---|---|
 | `repo`, `root` | the project and the prompts folder inside it (required) |
 | `legacy_globs` | folders still holding prompts not yet moved in (also what `migrate` moves) |
-| `board`, `html` | the root board file; where `--html` writes |
+| `board`, `html` | the root board file; where `--html` writes (`html` set = the page rewrites itself, CC19) |
 | `claim_verbs`, `commit_claims`, `gate`, `message` | the claim and gate behaviour above |
 | `status_folders` | `true`: `set` files prompts under `Completed/` / `Pending/` (see Layout) |
 | `module_aliases` | file-name prefix or folder name → module (`Sock → security`, `Organization → org-roles`), case-insensitive |
