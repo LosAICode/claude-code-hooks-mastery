@@ -808,10 +808,29 @@ def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> Non
     prev = pc.mark_running(spec, rel, sid, live)
     data["prompt_claimed"] = prev is not None
     data["prompt_prev_status"] = prev
+    if prev is not None:  # CC24: before the commit, so a failed commit still warns
+        data["claim_notice"] = _claim_warning(spec, len(live) + 1)
     if prev is not None and spec.get("commit_claims", True):
         p = next((p for p in index if p.rel == rel), None)
         label = f"{p.module} {p.id or p.name}" if p else rel
         data["prompt_claim_commit"] = pc.commit_prompt_files(spec, [rel], f"docs(prompts): {label} running ({sid[:8]})")
+
+
+def _claim_warning(spec: dict[str, Any], running: int) -> str | None:
+    """CC24: the plan-room line a claim prints when the CC23 pace check warns (``scripts/usage_cache.py``, this
+    repo); None otherwise or on any error: a claim never fails over it."""
+    try:
+        import sys
+
+        scripts = str(Path(__file__).resolve().parents[3] / "scripts")
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import usage_cache
+
+        return usage_cache.claim_warning(spec, running)
+    except Exception as e:
+        log_error("claim_warning", e)
+        return None
 
 
 def attach_prompt(session_id: str, rel: str, prev: str | None) -> bool:
@@ -844,19 +863,23 @@ def release_prompt(session_id: str, rel: str) -> bool:
     return True
 
 
-def track(event: str, payload: dict[str, Any]) -> None:
-    """Record one hook event for its session. Never raises."""
+def track(event: str, payload: dict[str, Any]) -> str | None:
+    """Record one hook event for its session. Never raises. Returns the line a claim made by this event prints
+    (CC24's plan-room warning), else None; the hook prints it, and it is never stored."""
+    notice = None
     try:
         sid = payload.get("session_id")
         if not sid:
-            return
+            return None
         cfg = load_config()
         with _SessionLock(str(sid)):
             data = load_session(str(sid)) or _new_session(payload)
             apply_event(data, event, payload, cfg)
+            notice = data.pop("claim_notice", None)
             write_session(data)
     except Exception as e:
         log_error(f"track {event}", e)
+    return notice
 
 
 # --- restart gate (CC9) -------------------------------------------------------------------------
