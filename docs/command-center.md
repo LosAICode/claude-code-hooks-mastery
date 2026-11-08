@@ -466,6 +466,21 @@ external asset; light and dark; one column under 520 px.
   - **Crontab line** (installed with the owner's OK):
     `*/15 * * * * nice -n 10 /usr/bin/python3 /opt/claude-code-hooks-mastery/scripts/usage_cache.py refresh >> /var/log/neurogenserver/usage-cache.log 2>&1`.
     `usage_cache.py show` prints the line from the cache by hand.
+- **Weekly usage digest (CC25, 2026-11-07).** `python3 scripts/token_usage_report.py --week [2026-11-01] [--json]`
+  prints one plan week (no date = the current one; a date that is not the week's first day exits 2). Every call counts
+  on its **own timestamp** (local Sun 00:00 to the next Sun), so a session that started before the week counts only
+  its calls inside it; a call is counted once per `(message.id, requestId)` across all files; files under
+  `/subagents/` are helper agents. Context = input + cache read + cache creation. Lines: calls, avg and largest
+  context, % of calls over 300k / 400k, sessions past 300k of all (main + helper), helper share of cache reads, cache
+  reads per output token, output by model, then cost by model (each model on its own line, Fable 5.1 included),
+  $ per 1M output and plan % at `dollars_per_percent`. Cost comes from the CC23 cache, never re-priced; the cache
+  holds the current plan week only, so an older week prints `cost: not in the usage cache`. `--days N` keeps its
+  report, now counted per call too.
+  - **Hourly, linked.** With `usage.digest` set (live: `/var/lib/neurogen-ops/usage-digest.json`), the same */15
+    `refresh` rebuilds the digest when it is missing, from another week, or 55 min+ old (a scan takes ~35 s niced),
+    writes the JSON and its text beside it (`usage-digest.txt`). A failed digest is logged and never fails the cache.
+    `/cc --html` shows a **Usage this week** card from the JSON with a `file://` link to the text; the terminal `/cc`
+    and `--json` show nothing new.
 
 ## Worktrees never pile up (CC15, 2026-11-02)
 
@@ -585,7 +600,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `repos` | (CC11) other repos a prompt's `commits:` may name: `[{"name", "path", "live_at_merge", "branch"}]` (see Commits in a second repo) |
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
-| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line |
+| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |

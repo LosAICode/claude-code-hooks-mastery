@@ -5,6 +5,9 @@
 and measures MEMORY.md and ``~/.claude/projects``, then atomically replaces the cache (``prompts.usage.cache``).
 /cc, ``--html``, ``--json`` and the Stop hook only READ that cache (``load`` + ``plan_line`` + ``hygiene_parts``):
 none of them runs ccusage or walks a directory. ``usage_cache.py show`` prints the line from the cache.
+
+CC25: with ``prompts.usage.digest`` set (a JSON path), ``refresh`` also writes the week's digest
+(``token_usage_report.week_digest``) there and its text beside it (``.txt``), once an hour, not every 15 minutes.
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ DEFAULT_MEMORY_MD = "~/.claude/projects/-opt-claude-code-hooks-mastery/memory/ME
 DEFAULT_PROJECTS = "~/.claude/projects"
 STALE_S = 30 * 60
 PACE_WARN_POINTS = 10
+DIGEST_EVERY_S = 55 * 60  # cron runs */15: the digest is rebuilt on the first run an hour after the last one
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
@@ -121,7 +125,48 @@ def refresh(ucfg: dict[str, Any], now: float) -> int:
     path = Path(os.path.expanduser(str(ucfg.get("cache") or DEFAULT_CACHE)))
     write_atomic(path, cache)
     print(f"{cache['fetched']} usage_cache: week ${cache['week_cost']:,.0f} today ${cache['today_cost']:,.0f} -> {path}")
+    if ucfg.get("digest"):
+        try:
+            refresh_digest(ucfg, start, cache, now)
+        except Exception as e:  # the digest never fails the plan-room cache
+            print(f"usage_cache: digest failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
     return 0
+
+
+def digest_text_path(json_path: str) -> Path:
+    return Path(os.path.expanduser(json_path)).with_suffix(".txt")
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".usage-digest.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def refresh_digest(ucfg: dict[str, Any], start: datetime, cache: dict[str, Any], now: float) -> bool:
+    """CC25: rebuild the digest when it is missing, from another week, or ``DIGEST_EVERY_S`` old; True when written."""
+    path = Path(os.path.expanduser(str(ucfg["digest"])))
+    old = load(str(path))
+    made = _parse(str((old or {}).get("generated") or ""))
+    if old and made is not None and 0 <= now - made < DIGEST_EVERY_S \
+            and old.get("week_start") == start.strftime("%Y-%m-%d"):
+        return False
+    import token_usage_report as tur
+
+    d = tur.week_digest(ucfg, start, cache)
+    d["generated"] = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
+    write_atomic(path, d)
+    write_text_atomic(digest_text_path(str(path)), tur.render_digest(d) + "\n")
+    print(f"{d['generated']} usage_cache: digest {d['calls']:,} calls, avg {d['avg_context'] / 1e3:.0f}k -> {path}")
+    return True
 
 
 def load(path: str | None) -> dict[str, Any] | None:
