@@ -108,8 +108,11 @@ and `work_queue` (`{running, stalled, parked, proofs_owed, startable}`); every o
 needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt`; `Work queue: N running ·
 N stalled · N parked · N proofs owed · N startable` (a zero is left out); then the Deploy and Disk lines.
 
-- **Needs you (N)**: numbered, each with its action on a `→` line, in this order: open deploy requests that are not stale
-  (`→ deploy-ready --answer <id>`; a note cut at 100, `requests` has it whole), WAITING ON YOU sessions (`→ answer in
+- **Needs you (N)**: numbered, each with its action on a `→` line, in this order: (CC21) one `verify` item while main's
+  code has commits no `/verify` record covers (`run /verify: covers N commits (<sha9> <ID>, …)`, `→ run /verify, then
+  verify_record.py`; first, since it unblocks every queued restart; the header counts it as `verify to run`), open
+  deploy requests that are not stale (`→ deploy-ready --answer <id>`; a note cut at 100, `requests` has it whole),
+  WAITING ON YOU sessions (`→ answer in
   session <sid8>`), owner holds (`→ unhold <ref>`), blocked prompts (`→ run <path> (after your OK)`, or the live session
   holding it), and decisions: an open prompt whose `needs_owner` is of kind `decision` and not `answered…` (`→ set <ref>
   --needs-owner "answered: <your words>"`, or the live session). A prompt shows once. The view lists the first 10
@@ -244,7 +247,12 @@ the calling session and `docs(prompts):` status commits are skipped; CC11: so ar
 session, and a commit whose files need no unit, such as tests or docs: live 11-01 07:42 A03's request waited on its own
 one-file test commit); and (CC11, `main_line`, on by default) main's newest landing did not put a branch on its
 first-parent line (see `audit`'s main-line check); and (CC12, `verify`, on by default, only while `board_gate.repo`
-is set) a `/verify` record covers main's code, so the verify gate would let the restart through. One line per check (`OK  <name>` or
+is set) a `/verify` record covers main's code, so the verify gate would let the restart through. CC21: under that
+WAIT it lists the gap, oldest first: each commit on main's first-parent line after the newest record on main that
+changes `board_gate.code_paths` (a `--no-ff` merge by its first-parent diff), as `<sha9> <subject> (<module>/<ID>)`,
+the prompt whose `commits:` names it (or a commit the merge brought in), else `unclaimed`; the first 10, then `and N
+more`; `--json` has it as `verify_gap`. `request` prints the same list when its `--verify` is not `PASS`. The gap is
+empty whenever the gate passes (same net diff). One line per check (`OK  <name>` or
 `WAIT: <name>: <detail>`), the verdict `Deploy: OK` / `Deploy: WAIT (<n> reasons)`, then what would ship (prompts,
 units, migrations to apply, not proven tested). Exit 0 OK, 1 WAIT, 2 unit map unreadable.
 

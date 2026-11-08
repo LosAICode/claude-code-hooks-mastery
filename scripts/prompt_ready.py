@@ -252,6 +252,73 @@ def verify(cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
     return _check("verify", not why, why or "")
 
 
+def verify_gap(cfg: dict[str, Any] | None = None, prompts: list[Any] | None = None) -> list[dict[str, str]]:
+    """CC21: what the next /verify must cover, oldest first: each commit on the branch's first-parent line after the
+    newest verify record on it that changes ``board_gate.code_paths`` (a ``--no-ff`` merge by its first-parent diff),
+    as ``{sha, subject, prompt}``; ``prompt`` is ``<module>/<ID>`` of the prompt whose ``commits:`` names it (or, for
+    a merge, a commit it brought in), else ``unclaimed``. Empty while the gate is off, no record is on the branch
+    (the verify line says so), or the gate passes (the record's code matches the branch's: the same net diff)."""
+    import session_tracker as st
+
+    gate = (st.load_config() if cfg is None else cfg).get("board_gate")
+    repo = str(gate.get("repo") or "") if isinstance(gate, dict) else ""
+    if not repo:
+        return []
+    branch, paths = str(gate.get("branch") or "main"), list(gate.get("code_paths") or [])
+    try:
+        if st._unverified_code(repo, branch, paths, st.run_git) is None:
+            return []
+        rec = next((r["sha"] for r in st._verify_records()
+                    if st.run_git(repo, "merge-base", "--is-ancestor", r["sha"], branch, ok_codes=(0, 1, 128))[0] == 0),
+                   None)
+        if rec is None:
+            return []
+        _, out = st.run_git(repo, "rev-list", "--first-parent", "--reverse", f"{rec}..{branch}", "--", *paths)
+        shas = out.split()
+        if not shas:
+            return []
+        _, log = st.run_git(repo, "show", "-s", "--format=%H%x00%P%x00%s", *shas)
+    except st.GitError:
+        return []
+    info = {}
+    for line in log.splitlines():
+        sha, parents, subject = (line.split("\x00", 2) + ["", ""])[:3]
+        info[sha] = (parents.split(), subject)
+    listed = [(f"{p.module}/{p.id or p.name}", s) for p in prompts or [] for s in pc.commits_of(p.meta)]
+
+    def prompt_for(candidates: list[str]) -> str | None:
+        return next((ref for ref, short in listed if any(c.startswith(short) for c in candidates)), None)
+
+    rows = []
+    for sha in shas:
+        parents, subject = info.get(sha, ([], ""))
+        ref = prompt_for([sha])
+        if ref is None and len(parents) > 1:
+            try:
+                ref = prompt_for(st.run_git(repo, "rev-list", f"{sha}^1..{sha}")[1].split())
+            except st.GitError:
+                pass
+        rows.append({"sha": sha, "subject": subject, "prompt": ref or "unclaimed"})
+    return rows
+
+
+def gap_lines(gap: list[dict[str, str]], limit: int = 10, indent: str = "      ") -> list[str]:
+    """One line per gap commit (``<sha9> <subject> (<prompt>)``), the first ``limit``, then ``and N more``."""
+    lines = [f"{indent}{g['sha'][:9]} {g['subject'][:80]} ({g['prompt']})" for g in gap[:limit]]
+    return lines + ([f"{indent}and {len(gap) - limit} more"] if len(gap) > limit else [])
+
+
+def gap_summary(gap: list[dict[str, str]], limit: int = 3) -> str:
+    """``run /verify: covers 2 commits (3b8f9f5b7 B8, 37cefa09a A14)``: the Needs you line."""
+    parts = [f"{g['sha'][:9]} {g['prompt'].rsplit('/', 1)[-1]}" for g in gap[:limit]]
+    more = [f"and {len(gap) - limit} more"] if len(gap) > limit else []
+    return f"run /verify: covers {commits_word(len(gap))} ({', '.join(parts + more)})"
+
+
+def commits_word(n: int) -> str:
+    return f"{n} commit" + ("" if n == 1 else "s")
+
+
 def hold_quote(meta: dict[str, Any]) -> str | None:
     """The owner's words a prompt is held with (``hold: {owner, by, at}``, or a hand-written string), else None."""
     h = meta.get("hold")
