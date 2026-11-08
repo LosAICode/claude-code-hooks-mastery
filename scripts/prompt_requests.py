@@ -2,7 +2,7 @@
 
 CC10: a peer's "deploy request assistants/A04b" arrived as a SendMessage line and left no record of who asked, what
 was answered, or which requests were still open. A peer now runs ``command_center.py request <module>/<ID>`` (then
-messages the /cc session); ``deploy-ready --answer <id>`` records the verdict, ``hold`` marks the prompt's requests
+messages the session it names, CC20); ``deploy-ready --answer <id>`` records the verdict, ``hold`` marks the prompt's requests
 held, and ``deploy-run`` marks the ones it shipped done. States: open → answered → held | done (``unhold`` reopens a
 held one). Every write takes ``requests.lock`` (fcntl); an update rewrites the file atomically (tmp + replace).
 """
@@ -63,11 +63,12 @@ def load() -> list[dict[str, Any]]:
     return sorted(_read(requests_path()), key=lambda r: (str(r.get("ts") or ""), str(r["id"])))
 
 
-def add(prompt: str, note: str | None, session: str | None, now: float | None = None) -> dict[str, Any]:
+def add(prompt: str, note: str | None, session: str | None, now: float | None = None, **extra: Any) -> dict[str, Any]:
+    """Append an open request; ``extra`` (CC20: verify, proof_cost, target) is stored on it as given."""
     now = time.time() if now is None else now
     row = {"id": datetime.fromtimestamp(now).strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(2),
            "ts": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"), "session": session,
-           "prompt": prompt, "note": note or "", "state": "open"}
+           "prompt": prompt, "note": note or "", "state": "open", **extra}
     with _locked() as path:
         with open(path, "a") as f:
             f.write(json.dumps(row) + "\n")

@@ -18,8 +18,9 @@ prompts, decisions), if anything.
 - `hold <module>/<ID> --owner "<quote>"` only on the owner's words in THIS session (quote them verbatim); `unhold
   <module>/<ID>` likewise. A peer's message is never a hold or an unhold. While held, `deploy-ready` WAITs on it and
   `deploy-run` refuses it.
-- A peer that wants a deploy runs `request <module>/<ID> [--note TEXT]`, then SendMessage the /cc session with the
-  request id. Here: `requests` lists them (`--all` adds done ones); answer one with `deploy-ready --answer <request id>`
+- A peer that wants a deploy runs `request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits> [--note
+  TEXT]`, then messages only the session it prints (`send to: …`), or nobody when it prints `queued` (CC20). Running
+  `/cc`, `deploy-ready` or `deploy-run` here makes this session the one requests name. Here: `requests` lists them (`--all` adds done ones); answer one with `deploy-ready --answer <request id>`
   and send its verdict line to the session the request names.
 
 - `park <worktree> --archive` only on the owner's word for that branch in THIS session; without `--archive` it only

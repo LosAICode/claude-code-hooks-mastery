@@ -104,18 +104,18 @@ def test_view_lists_holds_under_needs_you(box, capsys):
 
 def test_request_appends_an_open_request_with_the_session(box, capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_SESSION_ID", PEER)
-    assert run("request", "agents/A1", "--note", "web only") == 0
+    assert run("request", "agents/A1", "--verify", "none", "--proof-cost", "0", "--note", "web only") == 0
     out = capsys.readouterr().out
     [r] = reqs(tmp_path)
     assert r["prompt"] == "agents/A1" and r["note"] == "web only" and r["state"] == "open"
     assert r["session"] == PEER and r["id"] and r["ts"]
-    assert r["id"] in out and "SendMessage" in out
-    assert run("request", "agents/NOPE") == 2 and len(reqs(tmp_path)) == 1
+    assert r["id"] in out and "queued: the owner reads /cc" in out  # CC20: no session holds /cc here
+    assert run("request", "agents/NOPE", "--verify", "none", "--proof-cost", "0") == 2 and len(reqs(tmp_path)) == 1
 
 
 def test_requests_lists_open_and_all_includes_closed(box, capsys, tmp_path):
-    run("request", "agents/A1")
-    run("request", "agents/A2", "--note", "celery too")
+    run("request", "agents/A1", "--verify", "none", "--proof-cost", "0")
+    run("request", "agents/A2", "--verify", "none", "--proof-cost", "0", "--note", "celery too")
     capsys.readouterr()
     first, second = reqs(tmp_path)
     pq.update(lambda r: r["id"] == first["id"], {"state": "done", "deploy": "x"})
@@ -130,8 +130,8 @@ def test_requests_lists_open_and_all_includes_closed(box, capsys, tmp_path):
 
 
 def test_deploy_ready_answer_records_the_verdict(box, capsys, tmp_path):
-    run("request", "agents/A1")
-    run("request", "agents/A2")
+    run("request", "agents/A1", "--verify", "none", "--proof-cost", "0")
+    run("request", "agents/A2", "--verify", "none", "--proof-cost", "0")
     capsys.readouterr()
     a, b = reqs(tmp_path)
     assert run("deploy-ready", "--answer", a["id"]) == 0
@@ -146,9 +146,9 @@ def test_deploy_ready_answer_records_the_verdict(box, capsys, tmp_path):
 
 
 def test_hold_marks_the_prompts_requests_held_and_unhold_reopens_them(box, capsys, tmp_path):
-    run("request", "agents/A1")
-    run("request", "agents/A2")
-    run("request", "agents/A1", "--note", "again")
+    run("request", "agents/A1", "--verify", "none", "--proof-cost", "0")
+    run("request", "agents/A2", "--verify", "none", "--proof-cost", "0")
+    run("request", "agents/A1", "--verify", "none", "--proof-cost", "0", "--note", "again")
     capsys.readouterr()
     a, b, c = reqs(tmp_path)
     run("deploy-ready", "--answer", c["id"])
@@ -162,7 +162,7 @@ def test_hold_marks_the_prompts_requests_held_and_unhold_reopens_them(box, capsy
 def test_deploy_run_marks_the_requests_it_shipped_done(box, capsys, tmp_path):
     write_prompt(box, "agents/Agents-A3-X.md", {"id": "A3", "status": "pending"})
     for ref in ("agents/A1", "agents/A2", "agents/A3"):
-        run("request", ref)
+        run("request", ref, "--verify", "none", "--proof-cost", "0")
     assert run("deploy-run", "--owner-ok", "go", "--dry-run") == 0
     assert all(r["state"] == "open" for r in reqs(tmp_path))  # a dry run closes nothing
     assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 0, capsys.readouterr()
@@ -174,9 +174,9 @@ def test_deploy_run_marks_the_requests_it_shipped_done(box, capsys, tmp_path):
 
 def test_view_inbox_shows_open_requests_oldest_first(box, capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_SESSION_ID", PEER)
-    run("--now", "2026-10-30T15:00:00", "request", "agents/A2", "--note", "first")
-    run("--now", "2026-10-30T15:30:00", "request", "agents/A1", "--note", "second")
-    run("--now", "2026-10-30T15:40:00", "request", "agents/A1", "--note", "closed")
+    run("--now", "2026-10-30T15:00:00", "request", "agents/A2", "--verify", "none", "--proof-cost", "0", "--note", "first")
+    run("--now", "2026-10-30T15:30:00", "request", "agents/A1", "--verify", "none", "--proof-cost", "0", "--note", "second")
+    run("--now", "2026-10-30T15:40:00", "request", "agents/A1", "--verify", "none", "--proof-cost", "0", "--note", "closed")
     pq.update(lambda r: r["note"] == "closed", {"state": "done"})
     capsys.readouterr()
     assert run() == 0
@@ -211,7 +211,7 @@ def test_cc_command_files_name_the_new_commands():
     assert a.split("---", 2)[2] == b.split("---", 2)[2]
     for word in ("hold", "unhold", "request", "requests", "--answer"):
         assert word in a
-    assert "then SendMessage the /cc session" in a
+    assert "then messages only the session it prints" in a  # CC20: never "the /cc session" in general
 
 
 # --- 5. the cross-prompt commit finding --------------------------------------------------------------------------
