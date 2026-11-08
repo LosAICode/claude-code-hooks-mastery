@@ -413,10 +413,19 @@ def cc_holder(view: View, exclude: str | None) -> dict[str, str] | None:
     return best[1] if best else None
 
 
-def close_stale(view: View) -> list[dict[str, Any]]:
-    """``requests --close-stale`` and ``deploy-check --apply``: every stale request → done, ``deploy: "by status"``."""
+def close_stale(view: View, ref: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+    """``requests --close-stale`` and ``deploy-check --apply``: every stale request → done, ``deploy: "by status"``.
+    CC22 Do 3: with ``ref`` (``set <ref> deployed|done|skipped|superseded``), that prompt's open and answered
+    requests → done, ``deploy: "by set <status>"``; a held one stays held (only the owner unholds)."""
     import prompt_requests as pq
 
+    if ref is not None:
+        done = pq.update(lambda r: str(r.get("prompt") or "").lower() == ref.lower()
+                         and r.get("state") in ("open", "answered"),
+                         {"state": "done", "deploy": f"by set {status}", "done_at": _iso(time.time())})
+        if done:
+            print("deploy requests closed by `set`: " + ", ".join(f"{r['id']} ({r.get('prompt')})" for r in done))
+        return done
     stale = stale_requests(view)
     if not stale:
         return []
@@ -440,6 +449,50 @@ def live_sid(view: View, p: pc.Prompt, live: set[str]) -> str | None:
 DECISIONS_SHOWN = 10  # the view lists this many decisions; `inbox` lists every one
 
 
+def short_unit(name: str, umap: dict[str, Any]) -> str:
+    """``neurogenserver-celery-beat`` → ``celery-beat`` when ``neurogenserver`` is itself a unit (a web member)."""
+    head, _, rest = name.partition("-")
+    units = {u for ms in (umap.get("groups") or {}).values() for u in ms}
+    return rest if rest and head in units else name
+
+
+def restart_plan_item(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """CC22 Do 2: the open requests as ONE Needs you item (the merged plan, its paste line, its proofs); None when
+    the unit map is missing or unreadable (the caller falls back to one row per request)."""
+    import prompt_deploy as pd
+    import prompt_plan as pp
+
+    try:
+        umap = pd.load_map(view.spec)
+        if umap is None:
+            return None
+        plan = pp.deploy_plan(view.prompts, umap, pd.history_for(view.spec), repo=str(view.spec["repo"]))
+    except (OSError, ValueError, KeyError):
+        return None
+    m = pp.merged_plan(reqs, plan)
+    n = len(reqs)
+    names = ", ".join(short_unit(u, umap) for u in m["units"]) or "nothing to restart"
+    detail = " · ".join(x for x in (
+        f"{n} request{'s' if n != 1 else ''} → {names}",
+        m["also_ships"] and "also ships: " + ", ".join(short_unit(u, umap) for u in m["also_ships"]),
+        m["no_restart"] and "no restart for " + ", ".join(m["no_restart"]),
+        *(f"guard first: {g['name']}" for g in m["guards"])) if x)
+    since = min((s for s in (pc._parse_iso(r.get("ts")) for r in reqs) if s is not None), default=None)
+
+    def asked(ref: str) -> str:  # who asked and what they need: `requests` has each note whole
+        mine = [r for r in reqs if str(r.get("prompt") or "") == ref]
+        who = ", ".join(dict.fromkeys(str(r.get("session") or "-")[:8] for r in mine))
+        notes = " / ".join(fit(str(r["note"]), 100) for r in mine if r.get("note"))
+        return f" · asked by {who}" + (f" · {notes}" if notes else "")
+
+    return {"kind": "restart plan", "ref": ", ".join(m["prompts"]), "rel": None, "detail": detail,
+            "action": 'deploy-run --owner-ok "<your words>"', "requests": m["requests"], "units": m["units"],
+            "proofs": [f"{x['prompt']}: {x['proof'] or '(no proof line)'}"
+                       + (f" · {_cost(x['proof_cost'])} cr" if _is_cost(x["proof_cost"]) else "") + asked(x["prompt"])
+                       for x in m["proofs"]],
+            "age_s": int(view.now - since) if since is not None else None}
+
+
 def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """CC18 Do 2: what only the owner can move, in order: open deploy requests, WAITING sessions, owner holds, blocked
     prompts, decisions (an open prompt's ``needs_owner`` of kind decision, not yet answered). A prompt shows once."""
@@ -457,7 +510,11 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
     if gap:  # CC21 Do 3: the one step that unblocks every queued restart, so it comes first
         add("verify", "main", pr.gap_summary(gap),
             'run /verify, then python3 /opt/claude-code-hooks-mastery/scripts/verify_record.py --summary "<verify result>"', None)
-    for r in open_requests(view):
+    reqs = open_requests(view)
+    merged = restart_plan_item(view, reqs) if reqs else None
+    if merged:
+        items.append(merged)
+    for r in [] if merged else reqs:
         note = str(r.get("note") or "")
         since = pc._parse_iso(r.get("ts"))
         cut = fit(note, 100) + (" (`requests` has it whole)" if len(note) > 100 else "")
@@ -517,9 +574,11 @@ def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None =
                 hidden += 1
                 continue
         label = it["kind"] + (f" {age(it['age_s'])}" if it["kind"] in ("waiting", "decision") and it["age_s"] is not None else "")
-        head = f"  {n:>2}  {label:<15} {it['ref']:<{ref_w}} "
-        detail = it["detail"] if it["kind"] == "deploy request" else fit(it["detail"], max(20, WIDTH - len(head)))
+        head = f"  {n:>2}  {label:<15} " + ("" if it["kind"] == "restart plan"  # its detail and proofs name each prompt
+                                             else f"{it['ref']:<{ref_w}} ")
+        detail = it["detail"] if it["kind"] in ("deploy request", "restart plan") else fit(it["detail"], max(20, WIDTH - len(head)))
         out += [head + detail, f"       → {it['action']}"]  # a request note is cut at 100 already; it wraps
+        out += [f"         proof: {x}" for x in it.get("proofs") or []]
     if hidden:
         out.append(f"  + {hidden} more decision{'s' if hidden != 1 else ''}: `inbox` lists every one")
     return out
@@ -555,8 +614,9 @@ def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, in
     """CC18: the stamp; what needs the owner (exactly the Needs you items, by kind); the sessions; the work queue.
     A count of zero says nothing."""
     k = {kind: sum(it["kind"] == kind for it in items)
-         for kind in ("verify", "deploy request", "waiting", "held", "blocked", "decision")}
+         for kind in ("verify", "restart plan", "deploy request", "waiting", "held", "blocked", "decision")}
     needs = _counted([(k["verify"], "verify to run", "verify to run"),
+                      (k["restart plan"], "restart plan", "restart plans"),
                       (k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
                       (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
                       (k["decision"], "decision", "decisions")])
@@ -1045,7 +1105,8 @@ def render_html(view: View) -> str:
         when = f" {age(it['age_s'])}" if it["kind"] in ("waiting", "decision") and it["age_s"] is not None else ""
         lis.append(f"<li value={n} data-ref='{e(it['ref'])}'><span class='kind kind-{e(it['kind'].replace(' ', '-'))}'>"
                    f"{e(it['kind'])}{e(when)}</span> <b>{e(it['ref'])}</b> <span class=muted>{e(it['detail'])}</span>"
-                   f"<code class=act>{e(it['action'])}</code></li>")
+                   f"<code class=act>{e(it['action'])}</code>"
+                   + "".join(f"<div class=muted>proof: {e(x)}</div>" for x in it.get("proofs") or []) + "</li>")
     more = (f"<p class=muted>+ {hidden} more decision{'s' if hidden != 1 else ''}: <code>inbox</code> lists every one</p>"
             if hidden else "")
     body = f"<ol class=ny>{''.join(lis)}</ol>{more}" if lis else "<p class=muted>Nothing needs you.</p>"
@@ -1192,6 +1253,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     print(f"{p.module} {p.id or p.name}: {p.status} → {args.status}")
     commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} → {args.status}",
                   args.no_commit)
+    if args.status in ("deployed", *pc.CLOSED):
+        close_stale(view, ref_of(p), args.status)
     if args.status in pc.CLOSED and not args.keep_worktree:
         cleanup_after(view, p)
     if args.comment or args.close:

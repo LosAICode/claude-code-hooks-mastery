@@ -119,7 +119,7 @@ def test_needs_you_puts_run_verify_first(gap, capsys):
     assert items[0]["kind"] == "verify" and items[0]["ref"] == "main"
     assert items[0]["detail"].startswith("run /verify: covers 1 commit (") and gap["code"][:9] in items[0]["detail"]
     assert "verify_record.py" in items[0]["action"]
-    assert items[1]["kind"] == "deploy request"
+    assert items[1]["kind"] == "restart plan"  # CC22: the queued requests merge into one plan, after verify
 
 
 def test_no_verify_item_when_main_is_covered(gap):
