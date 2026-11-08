@@ -344,6 +344,26 @@ def deploy_matches(command: str, patterns: list[str]) -> list[str]:
 # --- track ----------------------------------------------------------------------------------------
 
 
+_CC_PROMPT = re.compile(r"^\s*(?:/(?:cc|command-center)(?=\s|$)|<command-name>/?(?:cc|command-center)</command-name>)")
+CC_SUBCOMMANDS = ("deploy-ready", "deploy-run")  # with /cc: what marks the session that holds the Command Center
+
+
+def runs_cc(command: str) -> bool:
+    """CC20: the command EXECUTES ``command_center.py deploy-ready|deploy-run`` (a bare view or ``set`` never counts:
+    module sessions run those too)."""
+    for seg in _segments(command):
+        for run in _executed(seg):
+            at = next((i for i, w in enumerate(run[:3]) if os.path.basename(w) == "command_center.py"), None)
+            if at is None:
+                continue
+            rest, i = run[at + 1:], 0
+            while i < len(rest) and rest[i].startswith("-"):
+                i += 2 if rest[i] == "--now" else 1
+            if i < len(rest) and rest[i] in CC_SUBCOMMANDS:
+                return True
+    return False
+
+
 def _new_session(payload: dict[str, Any]) -> dict[str, Any]:
     cwd = str(payload.get("cwd") or os.getcwd())
     return {
@@ -411,6 +431,8 @@ def _on_bash(data: dict[str, Any], payload: dict[str, Any], cfg: dict[str, Any],
         except Exception as e:
             log_error("credit_prompt", e)
 
+    if runs_cc(command):
+        data["cc_at"] = now_iso()  # CC20
     hits = deploy_matches(command, list(cfg.get("deploy_patterns") or []))
     if hits:
         data["deploys"] = (data.get("deploys") or [])[-(MAX_DEPLOYS - 1):] + [
@@ -714,6 +736,8 @@ def apply_event(
         if data.get("branch") is None:
             _refresh_branch(data, git)
     elif event == "UserPromptSubmit":
+        if _CC_PROMPT.match(str(payload.get("prompt") or "")):
+            data["cc_at"] = now_iso()  # CC20: this session holds /cc (deploy requests name it)
         if not data.get("task"):
             data["task"] = task_from_prompt(str(payload.get("prompt") or ""))
         if not data.get("prompt_file"):  # any message claims while the session holds none (CC8), never re-points
@@ -841,8 +865,10 @@ DEFAULT_RESTART_PATTERNS = [r"scripts/restart_web\.sh", r"systemctl\s+(?:try-)?(
 WEB_UNITS = ["neurogenserver", "neurogenserver-web@5027", "neurogenserver-web@5028"]
 RESTART_BLOCK_REASON = (
     "BLOCKED: restarts are coordinated by the Command Center. Queue a request: run `python3 "
-    "/opt/claude-code-hooks-mastery/scripts/command_center.py request <module>/<ID>` (it prints the request id), then "
-    "SendMessage the /cc session `deploy request <module>/<ID> <request id>`; it answers with `deploy-ready`. "
+    "/opt/claude-code-hooks-mastery/scripts/command_center.py request <module>/<ID> --verify PASS|none|diff-only "
+    "--proof-cost <credits>` (it prints the request id and `send to: <session>`), then SendMessage that session "
+    "`deploy request <module>/<ID> <request id>` (it answers with `deploy-ready`), or send nothing when it prints "
+    "`queued`. "
     "(Outage: a unit that is down can always be restarted; override: NEUROGEN_DEPLOY_OVERRIDE=\"<reason>\", logged.)"
 )
 _DEPLOY_ID = re.compile(r"^[\w.-]+$")

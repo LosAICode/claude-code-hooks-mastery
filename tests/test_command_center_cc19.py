@@ -157,7 +157,7 @@ def test_no_prompts_html_key_means_no_page_written(tree, capsys):
 def test_a_request_and_a_hold_rewrite_the_page(tree, tmp_path, capsys):
     out = set_html(tmp_path / "cc.html")
     add(tree, "Zeta", "Q", "on-main")
-    out_of(capsys, "request", "zeta/Q", "--note", "web x3")
+    out_of(capsys, "request", "zeta/Q", "--verify", "none", "--proof-cost", "0", "--note", "web x3")
     assert "zeta/Q" in html.unescape(out.read_text())
     out.unlink()
     out_of(capsys, "hold", "zeta/Q", "--owner", "not today")

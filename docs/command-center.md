@@ -338,10 +338,20 @@ A hold is not a status: the prompt stays on-main, deployed and so on. While a pr
 quote. A hold on a prompt that ships nothing makes no WAIT. Only the owner's words in the /cc session hold or unhold; a
 peer's message never does. `hold` marks the prompt's open and answered deploy requests `held`; `unhold` reopens them.
 
-**`request <module>/<ID> [--note TEXT]`** / **`requests [--all] [--json] [--close-stale]`** (CC10): the deploy-request queue. A peer
-session that wants a deploy runs `request`, then SendMessages the /cc session the request id it prints. Each request is
-a line in `<tracker>/deploys/requests.jsonl` (`{id, ts, session, prompt, note, state}`; the session from
-`CLAUDE_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`). States: `open` → `answered` → `held` | `done`; a request for a held
+**`request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits> [--note TEXT]`** / **`requests [--all] [--json]
+[--close-stale]`** (CC10, CC20): the deploy-request queue. A peer session that wants a deploy runs `request`; both
+`--verify` (what `/verify` covered of what ships) and `--proof-cost` (the live proof's credits, `0` allowed) are
+required (exit 2 without them). It prints `send to: <name> (session <sid8>)`: SendMessage that session `deploy request
+<module>/<ID> <request id>`, and nobody else. With no such session it prints `queued: the owner reads /cc`: send nothing
+(CC20: on 11-07 four requests went to a session opened only to run `prompts pending`). The target is the newest live
+session to run `/cc` (or `/command-center`), `deploy-ready` or `deploy-run`: the session tracker stamps `cc_at` on
+it (a bare view or `set` never does), the requester itself is skipped, and it must be alive in
+`~/.claude/sessions/<pid>.json` (`CLAUDE_SESSIONS_DIR`), whose `name` is the SendMessage address. Each request is
+a line in `<tracker>/deploys/requests.jsonl` (`{id, ts, session, prompt, note, state, verify, proof_cost, target}`; the
+session from `CLAUDE_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`). Its row in Needs you and `requests` reads `verify PASS ·
+proof 0.05 cr`; under the Needs you heading (terminal and page) and in `deploy-ready` the queued requests' total reads
+`proofs: 4, 0.05 credits in all` (`, N without a cost` for requests from before CC20). `deploy-ready --answer <id>` also
+prints that request's verify and proof cost. States: `open` → `answered` → `held` | `done`; a request for a held
 prompt starts `held`. `requests` lists every request not done (`--all` adds done). `deploy-ready --answer <id>` records
 its verdict on the request (`verdict`, `answered_at`, `answered_by`) and prints `request <id> answered: …` to send back.
 A real `deploy-run` marks the requests of every prompt it set deployed `done` with its deploy id; a dry run changes
@@ -487,9 +497,10 @@ branches, on-branch work nobody landed.
   is the coordinator; when the restart's own segment sets `NEUROGEN_DEPLOY_RUN=<id>` and `deploys/<id>.json` has no
   `end`; when it sets `NEUROGEN_DEPLOY_OVERRIDE="<reason>"` (appended to `deploys/overrides.jsonl`); or when every unit
   it names is down (an outage restart is never stopped; `restart_web.sh` names the three web units). An error reading
-  `systemctl is-active` lets it through (logged). Otherwise (CC11 wording): "Queue a request: run
-  `command_center.py request <module>/<ID>` (it prints the request id), then SendMessage the /cc session
-  `deploy request <module>/<ID> <request id>`; it answers with `deploy-ready`."
+  `systemctl is-active` lets it through (logged). Otherwise (CC20 wording): "Queue a request: run
+  `command_center.py request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits>` (it prints the request
+  id and `send to: <session>`), then SendMessage that session `deploy request <module>/<ID> <request id>` (it answers
+  with `deploy-ready`), or send nothing when it prints `queued`."
 - **Verify gate** (owner 11-01, on whenever `board_gate.repo` is set). The same restarts, plus
   `command_center.py deploy-run` without `--dry-run` (it restarts units from Python, out of the hook's sight), are
   stopped while a `board_gate.code_paths` file changed on `board_gate.branch` since the newest record in

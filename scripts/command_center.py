@@ -30,7 +30,8 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py migrate [--module M] [--dry-run] [--force]
     python3 scripts/command_center.py hold <module/ID> --owner "<quote>" [--no-commit]  # deploy-ready WAITs, deploy-run refuses
     python3 scripts/command_center.py unhold <module/ID> [--no-commit]
-    python3 scripts/command_center.py request <module/ID> [--note TEXT]   # a peer asks for a deploy, then messages /cc
+    python3 scripts/command_center.py request <module/ID> --verify PASS|none|diff-only --proof-cost N [--note TEXT]
+                                                                         # a peer asks for a deploy; message who it names
     python3 scripts/command_center.py requests [--all] [--json] [--close-stale]  # deploy requests (--all: done too)
     python3 scripts/command_center.py deploy-ready --answer <request id>  # records the verdict on that request
 
@@ -331,6 +332,87 @@ def open_requests(view: View) -> list[dict[str, Any]]:
     return [r for r in pq.load() if r.get("state") == "open" and r["id"] not in stale]
 
 
+def _cost(c: Any) -> str:
+    return f"{round(float(c), 4):g}"
+
+
+def _is_cost(c: Any) -> bool:
+    return isinstance(c, (int, float)) and not isinstance(c, bool)
+
+
+def request_facts(r: dict[str, Any]) -> str:
+    """CC20: ``verify PASS · proof 0.05 cr`` (what the owner needs before an OK); a request from before CC20 says so."""
+    v = r.get("verify")
+    c = r.get("proof_cost")
+    return " · ".join((f"verify {v}" if v else "verify not given",
+                       f"proof {_cost(c)} cr" if _is_cost(c) else "proof cost not given"))
+
+
+def proof_total(rows: list[dict[str, Any]]) -> str | None:
+    """CC20 Do 3: ``proofs: 4, 0.05 credits in all`` over the queued requests (None when there are none)."""
+    if not rows:
+        return None
+    costs = [r.get("proof_cost") for r in rows]
+    known = [float(c) for c in costs if _is_cost(c)]
+    missing = len(costs) - len(known)
+    return (f"proofs: {len(rows)}, {_cost(sum(known))} credits in all"
+            + (f", {missing} without a cost" if missing else ""))
+
+
+def request_lines(queued: list[dict[str, Any]], req: dict[str, Any] | None) -> list[str]:
+    """deploy-ready: the answered request's facts, then the total over the queued ones."""
+    out = [f"request {req['id']} ({req.get('prompt')}): {request_facts(req)}"] if req else []
+    total = proof_total(queued)
+    return out + ([total] if total else [])
+
+
+def sessions_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_SESSIONS_DIR") or Path.home() / ".claude" / "sessions")
+
+
+def _pid_alive(pid: Any) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+    return True
+
+
+def session_names() -> dict[str, str]:
+    """{session id: the name SendMessage addresses it by} for each Claude Code session whose process is alive."""
+    out: dict[str, str] = {}
+    try:
+        files = list(sessions_dir().glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("sessionId") and d.get("name") and _pid_alive(d.get("pid")):
+            out[str(d["sessionId"])] = str(d["name"])
+    return out
+
+
+def cc_holder(view: View, exclude: str | None) -> dict[str, str] | None:
+    """CC20 Do 1: the live session that holds /cc: the newest to run /cc, ``deploy-ready`` or ``deploy-run``
+    (``cc_at``, set by the session tracker), alive and addressable, never the requester. None: nobody holds it."""
+    live = pc.live_session_ids(view.sessions, view.now)
+    names = session_names()
+    best = None
+    for s in view.sessions:
+        sid = str(s.get("session_id") or "")
+        at = pc._parse_iso(s.get("cc_at"))
+        if not sid or at is None or sid not in live or sid == exclude or sid not in names:
+            continue
+        if best is None or at > best[0]:
+            best = (at, {"session": sid, "name": names[sid]})
+    return best[1] if best else None
+
+
 def close_stale(view: View) -> list[dict[str, Any]]:
     """``requests --close-stale`` and ``deploy-check --apply``: every stale request → done, ``deploy: "by status"``."""
     import prompt_requests as pq
@@ -376,7 +458,8 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
         since = pc._parse_iso(r.get("ts"))
         cut = fit(note, 100) + (" (`requests` has it whole)" if len(note) > 100 else "")
         detail = " · ".join(x for x in (str(r.get("session") or "-")[:8],
-                                        f"{age(view.now - since)} ago" if since is not None else "", cut) if x)
+                                        f"{age(view.now - since)} ago" if since is not None else "",
+                                        request_facts(r), cut) if x)
         add("deploy request", str(r.get("prompt")), detail, f"deploy-ready --answer {r['id']}", since)
     for r in rows:
         if r["state"] != "WAITING ON YOU":
@@ -416,11 +499,12 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
     return items
 
 
-def needs_you_lines(items: list[dict[str, Any]], ref_w: int) -> list[str]:
-    """The numbered Needs you block: one line per item, then its action (``→ …``)."""
+def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None = None) -> list[str]:
+    """The numbered Needs you block: one line per item, then its action (``→ …``); ``total`` (CC20: the queued
+    requests' proof cost) under the heading."""
     if not items:
         return []
-    out = ["", f"Needs you ({len(items)})"]
+    out = ["", f"Needs you ({len(items)})"] + ([f"  {total}"] if total else [])
     shown = hidden = 0
     for n, it in enumerate(items, 1):
         if it["kind"] == "decision":
@@ -547,6 +631,7 @@ def view_sections(view: View) -> dict[str, Any]:
         "header": {"lines": header_lines(view, items, counts, queue), "deploy": deploy_line(view),
                    "disk": disk_header(rep, view.now) if rep else None},
         "needs_you": items,
+        "proof_total": proof_total(open_requests(view)),
         "sessions": rows,
         "session_counts": counts,
         "work_queue": {
@@ -601,7 +686,7 @@ def render_terminal(view: View) -> str:
     mod_w, ref_w = col_widths(view)
     lines = list(s["header"]["lines"])
     lines += [x for x in (s["header"]["deploy"], s["header"]["disk"]) if x]
-    lines += needs_you_lines(s["needs_you"], ref_w)
+    lines += needs_you_lines(s["needs_you"], ref_w, s["proof_total"])
     if s["sessions"]:
         lines += ["", "Sessions"] + [session_line(r) for r in s["sessions"]]
     queue_lines = work_queue_lines(s, mod_w, ref_w)
@@ -958,7 +1043,8 @@ def render_html(view: View) -> str:
     more = (f"<p class=muted>+ {hidden} more decision{'s' if hidden != 1 else ''}: <code>inbox</code> lists every one</p>"
             if hidden else "")
     body = f"<ol class=ny>{''.join(lis)}</ol>{more}" if lis else "<p class=muted>Nothing needs you.</p>"
-    cards.append(f"<section class='card needs wide'><h2>Needs you <small>{len(items)}</small></h2>{body}</section>")
+    total = f"<p class=muted>{e(s['proof_total'])}</p>" if s["proof_total"] else ""
+    cards.append(f"<section class='card needs wide'><h2>Needs you <small>{len(items)}</small></h2>{total}{body}</section>")
 
     if s["sessions"]:
         cards.append(_h_card("Sessions", _h_table([
@@ -2281,6 +2367,10 @@ def cmd_deploy_ready(view: View, args: argparse.Namespace) -> int:
     lines += _ready_lines(checks)
     lines += ship_lines(plan, umap, prod, query)
     lines += ["", "Units: " + (", ".join(st["unit"] for st in plan["steps"]) or "none to restart")]
+    req = next((r for r in pq.load() if r["id"] == args.answer), None) if args.answer else None
+    facts = request_lines(open_requests(view), req)
+    if facts:
+        lines += [""] + facts
     if answer:
         lines += ["", f"request {answer['id']} answered: {answer['verdict']}"
                   + (f" · tell {str(answer.get('session'))[:8]}" if answer.get("session") else "")]
@@ -2464,6 +2554,16 @@ def cmd_hold(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def _credits(text: str) -> float:
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of credits") from None
+    if v < 0 or v != v or v == float("inf"):
+        raise argparse.ArgumentTypeError("a proof cost is 0 or more credits")
+    return v
+
+
 def cmd_request(view: View, args: argparse.Namespace) -> int:
     import prompt_ready as pr
     import prompt_requests as pq
@@ -2473,13 +2573,20 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
     except LookupError as e:
         print(e, file=sys.stderr)
         return 2
-    row = pq.add(f"{p.module}/{p.id or p.name}", args.note, pr.own_session(), view.now)
+    me = pr.own_session()
+    target = cc_holder(view, me)
+    row = pq.add(f"{p.module}/{p.id or p.name}", args.note, me, view.now,
+                 verify=args.verify, proof_cost=args.proof_cost, target=target)
     quote = pr.hold_quote(p.meta)
     if quote is not None:
         row = pq.update(lambda r: r["id"] == row["id"], {"state": "held"})[0]
-    print(f"request {row['id']}: {row['prompt']} ({p.status}) {row['state']}"
+    print(f"request {row['id']}: {row['prompt']} ({p.status}) {row['state']} · {request_facts(row)}"
           + (f'; held by the owner ("{quote}")' if quote is not None else ""))
-    print(f'Now SendMessage the /cc session: "deploy request {row["id"]} ({row["prompt"]})"')
+    if target:  # CC20 Do 1: one target, never whichever session happens to be open
+        print(f"send to: {target['name']} (session {target['session'][:8]})")
+        print(f'SendMessage it: "deploy request {row["prompt"]} {row["id"]}"')
+    else:
+        print("queued: the owner reads /cc (no live session holds it; send nothing)")
     return 0
 
 
@@ -2501,7 +2608,7 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
              + (" (all)" if args.all else " not done") + ", oldest first"]
     for r in rows:
         tail = [x for x in (r["id"] in stale and f"stale (prompt {stale[r['id']]})",
-                            r.get("note"), r.get("verdict") and f"answered: {r['verdict']}",
+                            request_facts(r), r.get("note"), r.get("verdict") and f"answered: {r['verdict']}",
                             r.get("deploy") and f"deploy {r['deploy']}") if x]
         lines.append(f"  {r['id']}  {str(r.get('state')):<9}{str(r.get('prompt')):<{ref_w}}{str(r.get('session') or '-')[:8]}"
                      f" · {r.get('ts')}" + "".join(f" · {x}" for x in tail))
@@ -2642,9 +2749,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     uh = sub.add_parser("unhold", help="remove the owner's hold (only on the owner's word)")
     uh.add_argument("ref", help="module/ID, ID or file name")
     uh.add_argument("--no-commit", action="store_true")
-    rq = sub.add_parser("request", help="ask the /cc session for a deploy of a prompt (then SendMessage it)")
+    rq = sub.add_parser("request", help="ask the /cc session for a deploy of a prompt (then message the session it names)")
     rq.add_argument("ref", help="module/ID, ID or file name")
     rq.add_argument("--note", help="what you need (units, timing)")
+    rq.add_argument("--verify", required=True, choices=("PASS", "none", "diff-only"),
+                    help="/verify on what ships: PASS, none, or diff-only (CC20)")
+    rq.add_argument("--proof-cost", required=True, type=_credits, metavar="CREDITS",
+                    help="what the live proof costs in credits (0 allowed) (CC20)")
     rs = sub.add_parser("requests", help="the deploy requests: open, answered, held (--all: done too)")
     rs.add_argument("--all", action="store_true")
     rs.add_argument("--json", action="store_true")
