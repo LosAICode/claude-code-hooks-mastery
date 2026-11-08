@@ -453,6 +453,10 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
         items.append({"kind": kind, "ref": ref, "rel": rel, "detail": detail, "action": action,
                       "age_s": int(view.now - since) if since is not None else None})
 
+    gap = _verify_gap(view)
+    if gap:  # CC21 Do 3: the one step that unblocks every queued restart, so it comes first
+        add("verify", "main", pr.gap_summary(gap),
+            'run /verify, then python3 /opt/claude-code-hooks-mastery/scripts/verify_record.py --summary "<verify result>"', None)
     for r in open_requests(view):
         note = str(r.get("note") or "")
         since = pc._parse_iso(r.get("ts"))
@@ -550,8 +554,10 @@ def _counted(pairs: list[tuple[int, str, str]]) -> str:
 def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, int], queue: dict[str, int]) -> list[str]:
     """CC18: the stamp; what needs the owner (exactly the Needs you items, by kind); the sessions; the work queue.
     A count of zero says nothing."""
-    k = {kind: sum(it["kind"] == kind for it in items) for kind in ("deploy request", "waiting", "held", "blocked", "decision")}
-    needs = _counted([(k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
+    k = {kind: sum(it["kind"] == kind for it in items)
+         for kind in ("verify", "deploy request", "waiting", "held", "blocked", "decision")}
+    needs = _counted([(k["verify"], "verify to run", "verify to run"),
+                      (k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
                       (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
                       (k["decision"], "decision", "decisions")])
     live = _counted([(sessions["live"], "live", "live"), (sessions["working"], "working", "working"),
@@ -2332,13 +2338,27 @@ def cmd_deploy_plan(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
-def _ready_lines(checks: list[dict[str, Any]]) -> list[str]:
+def _ready_lines(checks: list[dict[str, Any]], gap: list[dict[str, str]] | None = None) -> list[str]:
+    """One line per check; under a verify WAIT, CC21's gap: the commits the next /verify must cover."""
     import prompt_ready as pr
 
     ok, waits = pr.verdict(checks)
-    lines = [f"OK  {c['name']}" + (f" ({c['detail']})" if c["detail"] else "") if c["ok"] else
-             f"WAIT: {c['name']}" + (f": {c['detail']}" if c["detail"] else "") for c in checks]
+    lines = []
+    for c in checks:
+        lines.append(f"OK  {c['name']}" + (f" ({c['detail']})" if c["detail"] else "") if c["ok"] else
+                     f"WAIT: {c['name']}" + (f": {c['detail']}" if c["detail"] else ""))
+        if c["name"] == "verify" and not c["ok"] and gap:
+            lines += pr.gap_lines(gap)
     return lines + ["", "Deploy: OK" if ok else f"Deploy: WAIT ({len(waits)} reasons)"]
+
+
+def _verify_gap(view: View, checks: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
+    """CC21: the verify gap, read only when the verify check (if given) WAITs."""
+    import prompt_ready as pr
+
+    if checks is not None and all(c["ok"] for c in checks if c["name"] == "verify"):
+        return []
+    return pr.verify_gap(view.cfg, view.prompts)
 
 
 def cmd_deploy_ready(view: View, args: argparse.Namespace) -> int:
@@ -2356,15 +2376,16 @@ def cmd_deploy_ready(view: View, args: argparse.Namespace) -> int:
     asker = next((r.get("session") for r in pq.load() if r["id"] == args.answer), None) if args.answer else None
     checks = pr.ready(view, umap, plan, prod, also=[str(asker)] if asker else None)
     ok, waits = pr.verdict(checks)
+    gap = _verify_gap(view, checks)
     answer = answer_request(view, args.answer, "OK" if ok else "WAIT: " + "; ".join(waits)) if args.answer else None
     if args.json:
         print(json.dumps({"now": _iso(view.now), "verdict": "OK" if ok else "WAIT", "waits": waits, "checks": checks,
-                          "prod_revision": ", ".join(prod or []) or None, "plan": plan,
+                          "verify_gap": gap, "prod_revision": ", ".join(prod or []) or None, "plan": plan,
                           **({"answered": answer} if answer else {})}, indent=1, default=str))
         return 0 if ok else 1
     lines = [f"Deploy ready? · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(plan['prompts'])} prompts "
              "to ship · reads only", ""]
-    lines += _ready_lines(checks)
+    lines += _ready_lines(checks, gap)
     lines += ship_lines(plan, umap, prod, query)
     lines += ["", "Units: " + (", ".join(st["unit"] for st in plan["steps"]) or "none to restart")]
     req = next((r for r in pq.load() if r["id"] == args.answer), None) if args.answer else None
@@ -2587,6 +2608,10 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
         print(f'SendMessage it: "deploy request {row["prompt"]} {row["id"]}"')
     else:
         print("queued: the owner reads /cc (no live session holds it; send nothing)")
+    gap = _verify_gap(view) if args.verify != "PASS" else []
+    if gap:  # CC21 Do 2: what the /verify this request lacks has to cover
+        print(f"verify gap: {pr.commits_word(len(gap))} on main {'needs' if len(gap) == 1 else 'need'} /verify:")
+        print("\n".join(pr.gap_lines(gap, indent="  ")))
     return 0
 
 
