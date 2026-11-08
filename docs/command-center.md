@@ -106,7 +106,8 @@ and `work_queue` (`{running, stalled, parked, proofs_owed, startable}`); every o
 **The default view** (CC18) says what the owner does, then what sessions do, in 120 columns. Header: the stamp;
 `Needs you: 1 restart plan · N deploy requests · N waiting · N held · N blocked · N decisions` (exactly the Needs you items; `Nothing
 needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt`; `Work queue: N running ·
-N stalled · N parked · N proofs owed · N startable` (a zero is left out); then the Deploy and Disk lines.
+N stalled · N parked · N proofs owed · N startable` (a zero is left out); then the Deploy, Plan week (CC23) and Disk
+lines.
 
 - **Needs you (N)**: numbered, each with its action on a `→` line, in this order: (CC21) one `verify` item while main's
   code has commits no `/verify` record covers (`run /verify: covers N commits (<sha9> <ID>, …)`, `→ run /verify, then
@@ -447,6 +448,24 @@ external asset; light and dark; one column under 520 px.
   `/var/tmp` + `/tmp` (report only, entries over 50 MB) and writes `disk_report.json`. `/cc` then shows a disk header
   (`Disk · / 74% · /tmp 96% ⚠ · report 11-03 04:30`; ⚠ at / >= 85 %, /tmp >= 90 %) and **Parked, N GB**: worktrees with
   unmerged commits untouched 7 days+, by prompt, oldest first.
+- **Plan week and hygiene (CC23, 2026-11-07).** `scripts/usage_cache.py refresh` (cron, every 15 min) runs
+  `ccusage daily --since <this plan week's Sunday> --breakdown --json`, measures MEMORY.md and `~/.claude/projects`,
+  and atomically replaces `/var/lib/neurogen-ops/usage-cache.json` (daily cost by model, today's cost, `fetched`).
+  `/cc`, `--html`, `--json` and the Stop hook only read that file; none runs ccusage or walks a directory.
+  - `Plan week: $1,816 ≈ 85% used, ~$320 left · today $363`: used % = week cost ÷ `dollars_per_percent`; "left" is
+    rounded to $10. **Pace warning**: ` ⚠ ahead of pace (week 36% gone)` when used % runs more than 10 points ahead of
+    the share of the Sun–Sat week gone (a fast Tuesday warns; Friday at 70% does not). Past 100%: `~$0 left, over by
+    $N`. A cache older than 30 min, or from last plan week, adds `(stale: usage refresher did not run)`; no cache yet
+    reads `Plan week: no usage cache yet (stale: …)`.
+  - **Hygiene, in the Disk line**: `· MEMORY.md 18 KB ⚠ (cap 10 KB) · projects 3.9 GB` (⚠ over `memory_md_cap_kb`;
+    session logs are kept 365 days since 11-07, `cleanupPeriodDays`, so the projects size only grows).
+  - `--json` carries `usage` (week_cost, pct, left, today_cost, week_gone_pct, ahead, stale, fetched, hygiene).
+  - **Calibration**: `dollars_per_percent: 21.4` was measured 11-07 from two weeks of ccusage cost against the owner's
+    plan meter (usage report artifact MLfjfhzeL2vGtHfpfm7oYv). When the line and the meter drift more than 3 points,
+    re-measure: (ccusage cost of a finished week) ÷ (the meter's % for that week), and set it in the config.
+  - **Crontab line** (installed with the owner's OK):
+    `*/15 * * * * nice -n 10 /usr/bin/python3 /opt/claude-code-hooks-mastery/scripts/usage_cache.py refresh >> /var/log/neurogenserver/usage-cache.log 2>&1`.
+    `usage_cache.py show` prints the line from the cache by hand.
 
 ## Worktrees never pile up (CC15, 2026-11-02)
 
@@ -566,6 +585,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `repos` | (CC11) other repos a prompt's `commits:` may name: `[{"name", "path", "live_at_merge", "branch"}]` (see Commits in a second repo) |
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
+| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |

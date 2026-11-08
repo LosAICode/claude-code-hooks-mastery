@@ -46,6 +46,12 @@
     },
     "message": "`{prompt}` is still `running`. Set its final status: `python3 {script} set {ref} done|deployed|on-main|on-branch|blocked --commit <sha> --notes '<one line>'` (it commits the prompt, its module README and the board with a pathspec).",
     "worktree_root": "/var/lib/project-worktrees",
-    "archive_dir": "/var/lib/project-ops/archive"
+    "archive_dir": "/var/lib/project-ops/archive",
+    "usage": {
+      "_comment": "CC23: the /cc Plan week line + hygiene, read from the cache usage_cache.py refresh writes (cron */15). dollars_per_percent is a calibration: measured 11-07 from two weeks of ccusage cost vs the owner's plan meter; re-measure when they drift >3 points.",
+      "cache": "/var/lib/neurogen-ops/usage-cache.json", "dollars_per_percent": 21.4, "week_starts": "sunday",
+      "memory_md": "~/.claude/projects/-opt-claude-code-hooks-mastery/memory/MEMORY.md", "projects_dir": "~/.claude/projects",
+      "memory_md_cap_kb": 10, "ccusage": "/root/.bun/bin/ccusage"
+    }
   }
 }
