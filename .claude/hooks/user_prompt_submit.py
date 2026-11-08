@@ -160,7 +160,7 @@ def main():
         
         # Read JSON input from stdin
         input_data = json.loads(sys.stdin.read())
-        track("UserPromptSubmit", input_data)
+        notice = track("UserPromptSubmit", input_data)
         
         # Extract session_id and prompt
         session_id = input_data.get('session_id', 'unknown')
@@ -181,9 +181,9 @@ def main():
                 print(f"Prompt blocked: {reason}", file=sys.stderr)
                 sys.exit(2)
         
-        # Add context information (optional)
-        # You can print additional context that will be added to the prompt
-        # Example: print(f"Current time: {datetime.now()}")
+        # CC24: a claim's plan-room warning; stdout at exit 0 is added to the session's context. Never refuses.
+        if notice:
+            print(notice)
         
         # Success - prompt will be processed
         sys.exit(0)

@@ -8,6 +8,10 @@ none of them runs ccusage or walks a directory. ``usage_cache.py show`` prints t
 
 CC25: with ``prompts.usage.digest`` set (a JSON path), ``refresh`` also writes the week's digest
 (``token_usage_report.week_digest``) there and its text beside it (``.txt``), once an hour, not every 15 minutes.
+
+CC24: ``refresh`` also writes ``sessions``: per live tracker session, its latest call's context and model, its cost
+today (its subagents included) and the code paths it edited this turn (``session_usage``). /cc shows them on the
+Sessions rows; a claim prints ``pace_warning`` when the pace check warns.
 """
 from __future__ import annotations
 
@@ -22,6 +26,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
+
+import token_usage_report as tur  # noqa: E402  (scripts/; stdlib only, imports this module lazily)
 
 DEFAULT_CACHE = "/var/lib/neurogen-ops/usage-cache.json"
 DEFAULT_CCUSAGE = "/root/.bun/bin/ccusage"
@@ -122,6 +128,12 @@ def refresh(ucfg: dict[str, Any], now: float) -> int:
              "days": days,
              "hygiene": hygiene(str(ucfg.get("memory_md") or DEFAULT_MEMORY_MD),
                                 str(ucfg.get("projects_dir") or DEFAULT_PROJECTS))}
+    try:  # CC24: a failing session scan never fails the plan-room cache
+        today_models = next((d["models"] for d in days if d["date"] == today), {})
+        cache["sessions"] = session_usage(Path(os.path.expanduser(str(ucfg.get("projects_dir") or DEFAULT_PROJECTS))),
+                                          live_sessions(now), today_models, now)
+    except Exception as e:
+        print(f"usage_cache: session scan failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
     path = Path(os.path.expanduser(str(ucfg.get("cache") or DEFAULT_CACHE)))
     write_atomic(path, cache)
     print(f"{cache['fetched']} usage_cache: week ${cache['week_cost']:,.0f} today ${cache['today_cost']:,.0f} -> {path}")
@@ -167,6 +179,155 @@ def refresh_digest(ucfg: dict[str, Any], start: datetime, cache: dict[str, Any],
     write_text_atomic(digest_text_path(str(path)), tur.render_digest(d) + "\n")
     print(f"{d['generated']} usage_cache: digest {d['calls']:,} calls, avg {d['avg_context'] / 1e3:.0f}k -> {path}")
     return True
+
+
+# --- CC24: each live session's context, model and cost today (refresher only; /cc reads the cache) ---------------
+
+PAST_CONTEXT = tur.LONG_CONTEXT  # 300k, the existing rule (CLAUDE.md §7): hand off past it; no second threshold
+DOC_SUFFIXES = (".md", ".markdown", ".rst", ".txt")
+EDIT_TOOLS = ("Edit", "MultiEdit", "Write", "NotebookEdit")
+# Anthropic prices every model in the same ratios to its input rate: cache read 0.1x, 5-min cache write 1.25x,
+# 1-hour cache write 2x, output 5x. So a model's ccusage cost for the day splits across sessions by these units.
+UNIT_WEIGHTS = {"input_tokens": 1.0, "cache_read_input_tokens": 0.1, "output_tokens": 5.0}
+
+
+def call_context(usage: dict[str, Any]) -> int:
+    return sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens",
+                                                 "cache_creation_input_tokens"))
+
+
+def call_units(usage: dict[str, Any]) -> float:
+    """One call in input-token units (see UNIT_WEIGHTS); a cache write without its 5m/1h split counts as 5-min."""
+    split = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+    one_h = int(split.get("ephemeral_1h_input_tokens") or 0)
+    write = int(usage.get("cache_creation_input_tokens") or 0)
+    return sum(w * int(usage.get(k) or 0) for k, w in UNIT_WEIGHTS.items()) + 2.0 * one_h + 1.25 * max(0, write - one_h)
+
+
+def _human_turn(entry: dict[str, Any]) -> bool:
+    """A message the person sent (a prompt, a slash command), not a tool result handed back to the model."""
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
+        return False
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return True
+    return isinstance(content, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+
+
+def read_transcript(path: Path, window: tuple[float, float], seen: set[tuple[Any, Any]]) -> dict[str, Any]:
+    """One pass over a transcript: ``units`` by model for the calls inside ``window`` (a call repeated in ``seen``
+    counts once), ``last`` = the latest call's context and model, ``code_edits`` = the non-doc paths an
+    Edit/Write/NotebookEdit touched since the last human turn."""
+    units: dict[str, float] = {}
+    last: dict[str, Any] | None = None
+    edits: list[str] = []
+    with path.open(errors="ignore") as fh:
+        for line in fh:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            if _human_turn(entry):
+                edits = []
+                continue
+            msg = entry.get("message")
+            if entry.get("type") != "assistant" or not isinstance(msg, dict):
+                continue
+            model = str(msg.get("model") or "?")
+            usage = msg.get("usage")
+            if isinstance(usage, dict) and model != "<synthetic>":
+                last = {"ctx": call_context(usage), "model": model}
+                key = (msg.get("id"), entry.get("requestId"))
+                when = tur.call_time(entry)
+                if key not in seen and when is not None and window[0] <= when < window[1]:
+                    seen.add(key)
+                    units[model] = units.get(model, 0.0) + call_units(usage)
+            for b in msg.get("content") if isinstance(msg.get("content"), list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in EDIT_TOOLS:
+                    p = str((b.get("input") or {}).get("file_path") or (b.get("input") or {}).get("notebook_path") or "")
+                    if p and not p.lower().endswith(DOC_SUFFIXES) and p not in edits:
+                        edits.append(p)
+    return {"units": units, "last": last, "code_edits": edits}
+
+
+def _owner(path: Path) -> str:
+    """``<dir>/<sid>.jsonl`` → sid; ``<dir>/<sid>/subagents/<agent>.jsonl`` → its parent's sid."""
+    return path.parent.parent.name if path.parent.name == "subagents" else path.stem
+
+
+def session_usage(projects: Path, live: set[str], models_today: dict[str, float], now: float) -> dict[str, Any]:
+    """Per live session: ``last`` (context + model of its latest call), ``cost_today`` (its share, subagents included,
+    of each model's ccusage cost today, split by call units across every session that called that model today) and
+    ``code_edits``. A file untouched since local midnight holds no call today and is read only for a live session."""
+    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    window = (midnight, midnight + 86400)
+    seen: set[tuple[Any, Any]] = set()
+    units: dict[str, dict[str, float]] = {}
+    facts: dict[str, dict[str, Any]] = {}
+    files = sorted(projects.glob("*/*.jsonl")) + sorted(projects.glob("*/*/subagents/*.jsonl"))
+    for p in files:
+        owner, main = _owner(p), p.parent.name != "subagents"
+        try:
+            fresh = p.stat().st_mtime >= midnight
+        except OSError:
+            continue
+        if not fresh and not (main and owner in live):
+            continue
+        try:
+            f = read_transcript(p, window, seen)
+        except OSError:
+            continue
+        for m, u in f["units"].items():
+            units.setdefault(owner, {})[m] = units.get(owner, {}).get(m, 0.0) + u
+        if main and owner in live:
+            facts[owner] = f
+    totals: dict[str, float] = {}
+    for per in units.values():
+        for m, u in per.items():
+            totals[m] = totals.get(m, 0.0) + u
+    out = {}
+    for sid in sorted(live):
+        cost = sum(float(models_today.get(m) or 0) * u / totals[m] for m, u in units.get(sid, {}).items() if totals[m])
+        f = facts.get(sid) or {}
+        out[sid] = {"last": f.get("last"), "cost_today": round(cost, 2), "code_edits": list(f.get("code_edits") or [])[:5]}
+    return out
+
+
+def live_sessions(now: float) -> set[str]:
+    """The tracker's live sessions (``pc.live_session_ids``), as /cc counts them."""
+    import prompt_center as pc
+    from session_tracker import tracker_dir
+
+    d = tracker_dir()
+    return set(pc.live_session_ids(pc.load_sessions(d) if d.is_dir() else [], now))
+
+
+def _now() -> float:
+    return datetime.now().timestamp()
+
+
+def pace_warning(cache: dict[str, Any] | None, ucfg: dict[str, Any], now: float, running: int) -> str | None:
+    """CC24: ``plan room: 72% used on Thursday, 4 sessions running: consider waiting`` when the CC23 pace check
+    warns (the plan line's ⚠ ahead of pace), else None. A claim prints it and goes on; it never refuses."""
+    s = summary(cache, ucfg, now)
+    if not s["ahead"]:
+        return None
+    day = datetime.fromtimestamp(now).strftime("%A")
+    return (f"plan room: {s['pct']:.0f}% used on {day}, {running} session{'s' if running != 1 else ''} running: "
+            "consider waiting")
+
+
+def claim_warning(spec: dict[str, Any] | None, running: int, now: float | None = None) -> str | None:
+    """The pace warning for a claim, from the prompts config's ``usage`` block; None without one, and never raises."""
+    ucfg = (spec or {}).get("usage")
+    if not isinstance(ucfg, dict):
+        return None
+    try:
+        return pace_warning(load(str(ucfg.get("cache") or DEFAULT_CACHE)), ucfg, _now() if now is None else now, running)
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def load(path: str | None) -> dict[str, Any] | None:

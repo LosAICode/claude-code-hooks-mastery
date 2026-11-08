@@ -98,14 +98,16 @@ spends credits, writes a file or starts a session.
 
 `--json` lists `running`, `stalled` and `blocked` prompts with `updated`, `session_id` and `session_live`, so a check can
 age a stalled prompt or spot a blocked one whose session is gone. `sessions` holds the Sessions rows (below) as
-`{sid, sid8, state, age_s, waiting_on, prompt, unclaimed, branch, worktree, last_commit, task}`, `session_counts` the
+`{sid, sid8, state, age_s, waiting_on, prompt, unclaimed, branch, worktree, last_commit, task, usage}` (CC24: `usage`
+= `{ctx, model, cost_today, code_edits}` from the usage cache, or null), `session_counts` the
 header counts, `parked` the Parked prompts with their `tip` and `age_s`, and `stale_branches` the on-branch ones idle
 3 days+ (shown under Stalled). CC18 adds `needs_you` (the Needs you items: `{kind, ref, rel, detail, action, age_s}`)
 and `work_queue` (`{running, stalled, parked, proofs_owed, startable}`); every older key stays.
 
 **The default view** (CC18) says what the owner does, then what sessions do, in 120 columns. Header: the stamp;
 `Needs you: 1 restart plan · N deploy requests · N waiting · N held · N blocked · N decisions` (exactly the Needs you items; `Nothing
-needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt`; `Work queue: N running ·
+needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt · today $N` (CC24: today's
+cost from the usage cache, the Plan week line's number); `Work queue: N running ·
 N stalled · N parked · N proofs owed · N startable` (a zero is left out); then the Deploy, Plan week (CC23) and Disk
 lines.
 
@@ -148,6 +150,16 @@ newest activity first. Each row shows its prompt (module, id, title) and that pr
 (`running`, `on-branch`, `deployed`, …), with `progress:`, the branch (or worktree) and the last commit. A session
 with no prompt that named one (`prompt_mentioned`, or a task that resolves to a `pending`/`blocked` prompt) shows
 `unclaimed: <module>/<ID> → command_center.py claim <module>/<ID> --session <sid8>`; one with none shows `no prompt`.
+**Cost, context, model (CC24, 2026-11-08).** Each row adds `ctx 182k · opus · $74` (the session's latest call's
+context = input + cache read + cache write, its model, its cost today with its subagents) and two flags: `⚠ past
+300k: hand off and start fresh` (the existing 300k rule, no second threshold) and `⚠ Fable editing code` (a Fable
+session with an Edit/MultiEdit/Write/NotebookEdit on a path not ending .md/.markdown/.rst/.txt since its last human
+turn; owner rule 10-31). All of it comes from the usage cache's `sessions` block, written by `usage_cache.py refresh`
+(cron */15): /cc never reads a transcript. **Cost today** = for each model, ccusage's cost for that model today, split
+across every session that called it today by call units (input 1, cache read 0.1, 5-min cache write 1.25, 1-hour
+write 2, output 5: the ratios every model's price list shares), so the live rows plus the ended sessions add up to
+the header's `today $N`; a call repeated across files (`message.id` + `requestId`) counts once. A cache from another
+day keeps ctx and model and drops the cost. A session newer than the last refresh shows nothing yet.
 The `Sessions:` header line counts `N live · N working · N idle · N without a prompt` (running is on the Work queue
 line); a WAITING row whose reason is the generic "Claude is waiting for your input" (or none) shows `on: <last tool>`,
 without its `Tool: ` prefix, cut at 60; a module line counts a live
@@ -174,6 +186,12 @@ prompts that need nothing from the owner come first, the others are marked `⚑ 
 `claim` attaches a session that is live in the tracker (full id or a unique prefix) to a prompt: it writes `running` and
 `session_id`, records the claim in the session's tracker file so its Stop gate applies, and commits. It refuses a gone
 session, a prompt another live session holds, and anything past `blocked` (a prompt never moves backwards).
+**Plan room on a claim (CC24; owner 11-07: warn, never refuse).** When the CC23 pace check warns (the Plan week
+line's `⚠ ahead of pace`: used % more than 10 points past the share of the week gone), a claim, by `claim` (or a
+takeover) or by a `run` message through the UserPromptSubmit hook, prints `plan room: 72% used on Thursday, 4
+sessions running: consider waiting` (sessions = live in the tracker, the claimer included) and claims anyway. There
+is no flag to bypass it, because nothing is blocked. The hook prints it on stdout, so the session reads it as
+context; without a `usage` config, or on any error, nothing is printed.
 
 **`deploy-check`** answers "is it live?" per unit. For each `on-main` and `deployed` prompt it reads every commit in
 `commits:` (and the older `commit:`); it is live only when all of them are. It finds where each landed on main (the first first-parent commit that contains it: a branch commit lands at

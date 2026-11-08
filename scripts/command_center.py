@@ -255,11 +255,39 @@ def doing(r: dict[str, Any]) -> str:
     return fit(re.sub(r"^[\w.-]+:\s+", "", tool), 60) if tool else ""
 
 
+def model_short(model: str) -> str:
+    """``claude-opus-5-5`` → ``opus``; anything else as it is."""
+    m = re.match(r"claude-([a-z]+)", str(model or ""))
+    return m.group(1) if m else str(model or "")
+
+
+def usage_parts(u: dict[str, Any] | None) -> list[str]:
+    """CC24: ``ctx 182k``, ``opus``, ``$74`` from the usage cache's row, then the flags: past 300k of context (the
+    existing hand-off rule), and a Fable session that touched code (an Edit/Write on a non-doc path) this turn."""
+    import usage_cache as uc
+
+    if not u:
+        return []
+    parts, ctx, model = [], u.get("ctx"), str(u.get("model") or "")
+    if isinstance(ctx, int):
+        parts.append(f"ctx {ctx / 1000:.0f}k")
+    if model:
+        parts.append(model_short(model))
+    if isinstance(u.get("cost_today"), (int, float)):
+        parts.append(f"${u['cost_today']:,.0f}")
+    if isinstance(ctx, int) and ctx > uc.PAST_CONTEXT:
+        parts.append("⚠ past 300k: hand off and start fresh")
+    if "fable" in model.lower() and u.get("code_edits"):
+        parts.append("⚠ Fable editing code")
+    return parts
+
+
 def session_line(r: dict[str, Any]) -> str:
     where = r.get("branch") or os.path.basename(str(r.get("worktree") or "")) or ""
     real = r.get("waiting_on") and r["waiting_on"] != GENERIC_WAIT
     on = doing(r) if r.get("state") == "WAITING ON YOU" and not real else ""
-    extras = [f"waits on: {r['waiting_on']}" if real else (f"on: {on}" if on else ""), f"@{where}" if where else "",
+    extras = [*usage_parts(r.get("usage")),
+              f"waits on: {r['waiting_on']}" if real else (f"on: {on}" if on else ""), f"@{where}" if where else "",
               f"last {str(r['last_commit']).split()[0]}" if str(r.get("last_commit") or "").strip() else ""]
     return f"  {r['sid8']}  {r['state']} {age(r['age_s'])}  {session_what(r)}" + "".join(f" · {x}" for x in extras if x)
 
@@ -610,7 +638,8 @@ def _counted(pairs: list[tuple[int, str, str]]) -> str:
     return " · ".join(f"{n} {one if n == 1 else many}" for n, one, many in pairs if n)
 
 
-def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, int], queue: dict[str, int]) -> list[str]:
+def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, int], queue: dict[str, int],
+                 today_cost: float | None = None) -> list[str]:
     """CC18: the stamp; what needs the owner (exactly the Needs you items, by kind); the sessions; the work queue.
     A count of zero says nothing."""
     k = {kind: sum(it["kind"] == kind for it in items)
@@ -626,8 +655,9 @@ def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, in
                      (queue["parked"], "parked", "parked"), (queue["proofs_owed"], "proof owed", "proofs owed"),
                      (queue["startable"], "startable", "startable")])
     stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
+    today = f" · today ${today_cost:,.0f}" if isinstance(today_cost, (int, float)) else ""  # CC24, from the cache
     return [f"Command center · {stamp}", f"Needs you: {needs}" if needs else "Nothing needs you",
-            f"Sessions: {live or 'none live'}", f"Work queue: {work or 'empty'}"]
+            f"Sessions: {live or 'none live'}{today}", f"Work queue: {work or 'empty'}"]
 
 
 def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
@@ -683,6 +713,9 @@ def view_sections(view: View) -> dict[str, Any]:
     counts = session_counts(rows)
     rep = disk_report(view)
     usage = usage_view(view)
+    for r in rows:  # CC24: context, model and cost today, as the refresher measured them
+        r["usage"] = ((usage or {}).get("sessions") or {}).get(r["sid"])
+    today_cost = ((usage or {}).get("summary") or {}).get("today_cost")
     mods = view.modules
     stalled = [{"module": m["module"], "prompt": p, "tail": _last_run(view.runs_of(p), p), "on_branch": False}
                for m in mods for p in m["stalled"]]
@@ -696,7 +729,7 @@ def view_sections(view: View) -> dict[str, Any]:
     open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
     hyg = usage["hygiene"] if usage else []
     return {
-        "header": {"lines": header_lines(view, items, counts, queue), "deploy": deploy_line(view),
+        "header": {"lines": header_lines(view, items, counts, queue, today_cost), "deploy": deploy_line(view),
                    "plan": usage["line"] if usage else None,
                    "disk": disk_header(rep, view.now, hyg) if rep else ("Disk · " + " · ".join(hyg) if hyg else None)},
         "needs_you": items,
@@ -802,11 +835,30 @@ def usage_view(view: View) -> dict[str, Any] | None:
                "summary": uc.summary(cache, ucfg, view.now)}
     except (TypeError, ValueError, AttributeError):  # a bad config value or a hand-edited cache never breaks /cc
         return {"line": "Plan week: unreadable usage cache or prompts.usage config ⚠", "hygiene": [], "summary": None}
+    out["sessions"] = session_usage_rows(cache, view.now)
     if ucfg.get("digest"):  # CC25: the hourly digest, for the --html card only
         d = uc.load(str(ucfg["digest"]))
         if d:
             out["digest"] = d
             out["digest_text"] = str(uc.digest_text_path(str(ucfg["digest"])))
+    return out
+
+
+def session_usage_rows(cache: dict[str, Any] | None, now: float) -> dict[str, dict[str, Any]]:
+    """CC24: the cache's per-session rows, flat (``ctx``, ``model``, ``cost_today``, ``code_edits``). A cache from
+    another day keeps the context and model but drops the cost, which was yesterday's."""
+    rows = (cache or {}).get("sessions")
+    if not isinstance(rows, dict):
+        return {}
+    same_day = (cache or {}).get("today") == datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    out = {}
+    for sid, s in rows.items():
+        if not isinstance(s, dict):
+            continue
+        last = s.get("last") if isinstance(s.get("last"), dict) else {}
+        out[str(sid)] = {"ctx": last.get("ctx"), "model": last.get("model"),
+                         "cost_today": s.get("cost_today") if same_day else None,
+                         "code_edits": list(s.get("code_edits") or [])}
     return out
 
 
@@ -1173,7 +1225,8 @@ def render_html(view: View) -> str:
     if s["sessions"]:
         cards.append(_h_card("Sessions", _h_table([
             f"<tr><td><code>{e(r['sid8'])}</code></td><td class=s>{e(r['state'])} {e(age(r['age_s']))}</td>"
-            f"<td>{e(session_what(r))}</td><td>{e(r.get('waiting_on') or (doing(r) if r['state'] == 'WAITING ON YOU' else ''))}</td>"
+            f"<td>{e(session_what(r))}</td><td>{e(' · '.join(usage_parts(r.get('usage'))))}</td>"
+            f"<td>{e(r.get('waiting_on') or (doing(r) if r['state'] == 'WAITING ON YOU' else ''))}</td>"
             f"<td>{e(r.get('branch') or '')}</td><td><code>{e(str(r.get('last_commit') or '').split(' ')[0])}</code></td></tr>"
             for r in s["sessions"]]), "waiting on you first", "wide"))
 
@@ -1504,7 +1557,10 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
         return 2
     sid = sids[0]
     if p.status in pc.TAKEOVER:
-        return take_over(view, p, sid, live, args.no_commit)
+        rc = take_over(view, p, sid, live, args.no_commit)
+        if rc == 0:
+            warn_plan_room(view, len(live))
+        return rc
     prev = pc.mark_running(view.spec, p.rel, sid, live - {sid})
     if prev is None:
         holder = str(p.meta.get("session_id") or "")[:8]
@@ -1517,7 +1573,17 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
     print(f"{p.module} {p.id or p.name}: {prev} → running ({sid[:8]})")
     commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} running ({sid[:8]}, by hand)",
                   args.no_commit)
+    warn_plan_room(view, len(live))
     return 0
+
+
+def warn_plan_room(view: View, running: int) -> None:
+    """CC24 (owner 11-07): a claim warns when plan room runs ahead of pace, and never refuses."""
+    import usage_cache as uc
+
+    line = uc.claim_warning(view.spec, running, view.now)
+    if line:
+        print(line)
 
 
 def take_over(view: View, p: pc.Prompt, sid: str, live: set[str], no_commit: bool) -> int:
