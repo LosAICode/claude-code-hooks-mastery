@@ -104,14 +104,15 @@ header counts, `parked` the Parked prompts with their `tip` and `age_s`, and `st
 and `work_queue` (`{running, stalled, parked, proofs_owed, startable}`); every older key stays.
 
 **The default view** (CC18) says what the owner does, then what sessions do, in 120 columns. Header: the stamp;
-`Needs you: N deploy requests · N waiting · N held · N blocked · N decisions` (exactly the Needs you items; `Nothing
+`Needs you: 1 restart plan · N deploy requests · N waiting · N held · N blocked · N decisions` (exactly the Needs you items; `Nothing
 needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt`; `Work queue: N running ·
 N stalled · N parked · N proofs owed · N startable` (a zero is left out); then the Deploy and Disk lines.
 
 - **Needs you (N)**: numbered, each with its action on a `→` line, in this order: (CC21) one `verify` item while main's
   code has commits no `/verify` record covers (`run /verify: covers N commits (<sha9> <ID>, …)`, `→ run /verify, then
-  verify_record.py`; first, since it unblocks every queued restart; the header counts it as `verify to run`), open
-  deploy requests that are not stale (`→ deploy-ready --answer <id>`; a note cut at 100, `requests` has it whole),
+  verify_record.py`; first, since it unblocks every queued restart; the header counts it as `verify to run`), the open
+  deploy requests that are not stale, as ONE **restart plan** item (CC22; see `request` below), or, with no readable
+  unit map, one row per request (`→ deploy-ready --answer <id>`; a note cut at 100, `requests` has it whole),
   WAITING ON YOU sessions (`→ answer in
   session <sid8>`), owner holds (`→ unhold <ref>`), blocked prompts (`→ run <path> (after your OK)`, or the live session
   holding it), and decisions: an open prompt whose `needs_owner` is of kind `decision` and not `answered…` (`→ set <ref>
@@ -366,6 +367,19 @@ A real `deploy-run` marks the requests of every prompt it set deployed `done` wi
 nothing. A request still open or answered whose prompt is now `deployed` or `done` is stale (CC18): `requests` marks it
 `stale (prompt deployed)`, Needs you and its header count leave it out, and `requests --close-stale` or `deploy-check
 --apply` closes it (`state: done`, `deploy: "by status"`). `/cc` shows the open ones first in Needs you, oldest first.
+
+**One restart plan, and `set` closes its requests (CC22, 2026-11-07).** On 11-07 four requests showed as four rows while
+one plan covered them all. Needs you now shows the open requests as one item, `restart plan`, built by
+`prompt_plan.merged_plan(requests, deploy_plan(...))`: `4 requests → web, celery, celery-beat` (each unit once, in the
+map's `deploy.order`, web first; a unit name loses the prefix that is itself a web unit, `neurogenserver-`), then
+`also ships: …` (steps `deploy-run` restarts for on-main prompts nobody requested: it ships all of main), `no restart
+for …` (a requested prompt with nothing waiting) and `guard first: …` (a step's guard, the `-voice` live-calls line).
+Its action is `deploy-run --owner-ok "<your words>"`; under it one `proof:` line per prompt (its `proof:`, the newest
+request's proof cost, who asked and each note). The header counts it as `1 restart plan`; `--json` and the page carry
+the same item (`requests`, `units`, `proofs` keys). `requests` still lists each request; `deploy-ready --answer <id>`
+still answers one. `set <ref> deployed|done|skipped|superseded` closes that prompt's open and answered requests
+(`state: done`, `deploy: "by set <status>"`) and prints ``deploy requests closed by `set`: <id> (<ref>)``; a held
+request stays held. `requests --close-stale` stays for strays.
 Every write takes `deploys/requests.lock` (fcntl) and rewrites the file atomically.
 
 **`map-check [--unit U] [--map FILE] [--json]`** (CC10): does the unit map cover what each process loads. It reads

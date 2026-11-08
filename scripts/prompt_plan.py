@@ -224,6 +224,43 @@ def deploy_plan(prompts: list[pc.Prompt], umap: dict[str, Any], history: pd.Hist
                                      "`systemctl restart`, no guards or proofs (docs/command-center.md)"}
 
 
+def _ref(e: dict[str, Any]) -> str:
+    return f"{e['module']}/{e['id'] or e['name']}".lower()
+
+
+def merged_plan(requests: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str, Any]:
+    """CC22 Do 1: the queued requests as ONE restart plan, from ``deploy_plan``'s steps (already in the map's restart
+    order, web first): ``units`` = the steps a requested prompt waits on, each once; ``prompts`` = the requested refs
+    (once each, in request order); ``proofs`` = one per prompt; ``proof_cost`` = the sum of each prompt's newest
+    request ``proof_cost`` (``proof_cost_missing``: prompts with none); ``guards`` = the guards of those steps (the
+    voice step's live-calls line); ``also_ships`` = steps deploy-run restarts for prompts nobody requested (it ships
+    all of main); ``no_restart`` = requested prompts with nothing waiting."""
+    by_ref = {_ref(e): e for e in plan["prompts"]}
+    proofs_by = {_ref(r): r for r in plan["proofs"]}
+    newest: dict[str, dict[str, Any]] = {}
+    for r in requests:
+        ref = str(r.get("prompt") or "")
+        newest.pop(ref, None)
+        newest[ref] = r  # re-insert: the order is the first request's, the cost the newest one's
+    refs = list(dict.fromkeys(str(r.get("prompt") or "") for r in requests))
+    want = {u for ref in refs for u in (by_ref.get(ref.lower()) or {}).get("waits") or []}
+    steps = [st for st in plan["steps"] if any(u in want for u in st["units"])]
+    costs = [newest[ref].get("proof_cost") for ref in refs]
+    known = [float(c) for c in costs if isinstance(c, (int, float)) and not isinstance(c, bool)]
+    return {
+        "units": [st["unit"] for st in steps],
+        "prompts": refs,
+        "requests": [str(r["id"]) for r in requests],
+        "proofs": [{"prompt": ref, "proof": (proofs_by.get(ref.lower()) or {}).get("proof") or "",
+                    "proof_cost": newest[ref].get("proof_cost")} for ref in refs],
+        "proof_cost": sum(known),
+        "proof_cost_missing": len(costs) - len(known),
+        "guards": [g for st in steps for g in st["guards"]],
+        "also_ships": [st["unit"] for st in plan["steps"] if st not in steps],
+        "no_restart": [ref for ref in refs if not (by_ref.get(ref.lower()) or {}).get("waits")],
+    }
+
+
 def untested_why(p: pc.Prompt, e: dict[str, Any], history: pd.History) -> str | None:
     """Why the prompt's ``tests:`` does not prove what ships, or None. ``none: <why>`` is a docs/config landing."""
     tests = str(p.meta.get("tests") or "").strip()

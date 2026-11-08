@@ -4,7 +4,7 @@ allowed-tools: Bash(python3 /opt/claude-code-hooks-mastery/scripts/command_cente
 ---
 
 Run `python3 /opt/claude-code-hooks-mastery/scripts/command_center.py $ARGUMENTS` and show its output as is, in a
-code block. Then, in one line, name what is under "Needs you" (deploy requests, WAITING ON YOU sessions, holds, blocked
+code block. Then, in one line, name what is under "Needs you" (the restart plan the deploy requests merge into: its units and proofs, WAITING ON YOU sessions, holds, blocked
 prompts, decisions), if anything.
 
 - `deploy-ready` and `deploy-plan`: show the output as is. `deploy-ready` is the answer to a peer's "is a deploy safe?".
