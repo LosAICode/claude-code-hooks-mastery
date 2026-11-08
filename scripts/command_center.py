@@ -682,6 +682,7 @@ def view_sections(view: View) -> dict[str, Any]:
     queue = work_queue(view)
     counts = session_counts(rows)
     rep = disk_report(view)
+    usage = usage_view(view)
     mods = view.modules
     stalled = [{"module": m["module"], "prompt": p, "tail": _last_run(view.runs_of(p), p), "on_branch": False}
                for m in mods for p in m["stalled"]]
@@ -693,9 +694,11 @@ def view_sections(view: View) -> dict[str, Any]:
     nxt = sorted(((m, owner_only_ask(m["next"])) for m in mods if m["next"]), key=lambda mo: bool(mo[1]))
     groups, total = parked_disk(rep) if rep else ([], 0)
     open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
+    hyg = usage["hygiene"] if usage else []
     return {
         "header": {"lines": header_lines(view, items, counts, queue), "deploy": deploy_line(view),
-                   "disk": disk_header(rep, view.now) if rep else None},
+                   "plan": usage["line"] if usage else None,
+                   "disk": disk_header(rep, view.now, hyg) if rep else ("Disk · " + " · ".join(hyg) if hyg else None)},
         "needs_you": items,
         "proof_total": proof_total(open_requests(view)),
         "sessions": rows,
@@ -707,6 +710,7 @@ def view_sections(view: View) -> dict[str, Any]:
             "proofs_owed": queue["proofs_owed"], "disk": {"groups": groups, "total": total}},
         "modules": {"open": open_mods, "finished": [m for m in mods if m not in open_mods]},
         "disk_report": rep,
+        "usage": usage,
     }
 
 
@@ -751,7 +755,7 @@ def render_terminal(view: View) -> str:
     s = view_sections(view)
     mod_w, ref_w = col_widths(view)
     lines = list(s["header"]["lines"])
-    lines += [x for x in (s["header"]["deploy"], s["header"]["disk"]) if x]
+    lines += [x for x in (s["header"]["deploy"], s["header"]["plan"], s["header"]["disk"]) if x]
     lines += needs_you_lines(s["needs_you"], ref_w, s["proof_total"])
     if s["sessions"]:
         lines += ["", "Sessions"] + [session_line(r) for r in s["sessions"]]
@@ -784,8 +788,25 @@ def disk_report(view: View) -> dict[str, Any] | None:
     return rep if isinstance(rep, dict) else None
 
 
-def disk_header(rep: dict[str, Any], now: float) -> str:
-    """``Disk · / 74% · /tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /tmp >= 90 %; a report older than 36 h says so)."""
+def usage_view(view: View) -> dict[str, Any] | None:
+    """CC23: the plan-room line and the hygiene parts from the usage cache (``prompts.usage``), or None without the
+    key. Reads the cache only: ccusage and the size walk run in ``usage_cache.py refresh`` (cron)."""
+    import usage_cache as uc
+
+    ucfg = view.spec.get("usage")
+    if not isinstance(ucfg, dict):
+        return None
+    cache = uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE))
+    try:
+        return {"line": uc.plan_line(cache, ucfg, view.now), "hygiene": uc.hygiene_parts(cache, ucfg),
+                "summary": uc.summary(cache, ucfg, view.now)}
+    except (TypeError, ValueError, AttributeError):  # a bad config value or a hand-edited cache never breaks /cc
+        return {"line": "Plan week: unreadable usage cache or prompts.usage config ⚠", "hygiene": [], "summary": None}
+
+
+def disk_header(rep: dict[str, Any], now: float, extra: list[str] | None = None) -> str:
+    """``Disk · / 74% · /tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /tmp >= 90 %; a report older than 36 h says so),
+    then CC23's hygiene parts (MEMORY.md, ~/.claude/projects) from the usage cache."""
     parts = []
     for mount, warn in DISK_WARN.items():
         d = (rep.get("df") or {}).get(mount)
@@ -794,7 +815,7 @@ def disk_header(rep: dict[str, Any], now: float) -> str:
     when = pc._parse_iso(str(rep.get("generated") or ""))
     stamp = datetime.fromtimestamp(when).strftime("%m-%d %H:%M") if when else "?"
     stale = " (stale: the 04:30 clean-up did not run)" if when and now - when > 36 * 3600 else ""
-    return "Disk · " + " · ".join(parts) + f" · report {stamp}{stale}"
+    return "Disk · " + " · ".join(parts) + f" · report {stamp}{stale}" + "".join(f" · {x}" for x in extra or [])
 
 
 def parked_disk(rep: dict[str, Any]) -> tuple[list[tuple[str | None, list[dict[str, Any]]]], int]:
@@ -923,6 +944,8 @@ def render_json(view: View, with_prompts: bool = False) -> str:
         groups, total = s["work_queue"]["disk"]["groups"], s["work_queue"]["disk"]["total"]
         data["disk"] = {"df": rep.get("df"), "generated": rep.get("generated"), "parked_bytes": total,
                         "parked": [r for _, rows in groups for r in rows]}
+    if s["usage"] and s["usage"]["summary"]:
+        data["usage"] = s["usage"]["summary"]  # CC23
     if with_prompts:
         data["prompts"] = [{"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "title": p.title,
                             "status": p.status, "effective": view.status_of(p), "legacy": bool(p.legacy),
@@ -1091,7 +1114,7 @@ def render_html(view: View) -> str:
     s = view_sections(view)
     hdr = s["header"]
     stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    chip_lines = hdr["lines"][1:] + [x for x in (hdr["deploy"], hdr["disk"]) if x]
+    chip_lines = hdr["lines"][1:] + [x for x in (hdr["deploy"], hdr["plan"], hdr["disk"]) if x]
     chips = "".join(f"<span class='chip{' warn' if ('WAIT' in x or '⚠' in x) else ''}'>{e(x)}</span>" for x in chip_lines)
     cards: list[str] = []
 
