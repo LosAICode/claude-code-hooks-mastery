@@ -798,10 +798,16 @@ def usage_view(view: View) -> dict[str, Any] | None:
         return None
     cache = uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE))
     try:
-        return {"line": uc.plan_line(cache, ucfg, view.now), "hygiene": uc.hygiene_parts(cache, ucfg),
-                "summary": uc.summary(cache, ucfg, view.now)}
+        out = {"line": uc.plan_line(cache, ucfg, view.now), "hygiene": uc.hygiene_parts(cache, ucfg),
+               "summary": uc.summary(cache, ucfg, view.now)}
     except (TypeError, ValueError, AttributeError):  # a bad config value or a hand-edited cache never breaks /cc
         return {"line": "Plan week: unreadable usage cache or prompts.usage config ⚠", "hygiene": [], "summary": None}
+    if ucfg.get("digest"):  # CC25: the hourly digest, for the --html card only
+        d = uc.load(str(ucfg["digest"]))
+        if d:
+            out["digest"] = d
+            out["digest_text"] = str(uc.digest_text_path(str(ucfg["digest"])))
+    return out
 
 
 def disk_header(rep: dict[str, Any], now: float, extra: list[str] | None = None) -> str:
@@ -1098,6 +1104,34 @@ def _h_prompt(p: pc.Prompt, module: str | None = None) -> str:
     return (f"{e(module) + ' ' if module else ''}<b>{e(p.id or '')}</b> {e(p.title or p.name)}")
 
 
+def usage_card(usage: dict[str, Any] | None) -> str:
+    """CC25: "Usage this week" from the hourly digest (``prompts.usage.digest``), with a link to its full text;
+    "" without a digest. A hand-edited digest that does not format is left out, never breaks the page."""
+    d = (usage or {}).get("digest")
+    if not isinstance(d, dict):
+        return ""
+    e = html.escape
+    try:
+        rows = [("calls", f"{d['calls']:,}"),
+                ("context per call", f"avg {d['avg_context'] / 1e3:.0f}k · largest {d['max_context'] / 1e3:.0f}k"),
+                ("calls over 300k / 400k", f"{d['pct_calls_over_300k']:.1f}% / {d['pct_calls_over_400k']:.1f}%"),
+                ("sessions past 300k", f"{d['sessions_past_300k']} of {d['sessions']}"),
+                ("helper-agent share of cache reads", f"{d['helper_share_of_cache_reads']:.0f}%")]
+        if d.get("cost") is not None:
+            rows.append(("cost", f"${d['cost']:,.0f} ≈ {d['plan_pct']:.0f}% of the plan week"))
+            if d.get("dollars_per_1m_output") is not None:
+                rows.append(("$ per 1M output", f"${d['dollars_per_1m_output']:,.0f}"))
+            rows += [(m, f"${c:,.2f}") for m, c in (d.get("cost_by_model") or {}).items()]
+        else:
+            rows.append(("cost", "not in the usage cache"))
+        sub = f"week of {d['week_start']} · as of {d['generated']}"
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return ""
+    link = usage.get("digest_text")
+    more = f"<p><a href='file://{e(link)}'>full text</a> <code>{e(link)}</code></p>" if link else ""
+    return _h_card("Usage this week", _h_table([f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in rows]) + more, sub)
+
+
 def _h_card(title: str, body: str, sub: str = "", cls: str = "") -> str:
     small = f" <small>{html.escape(sub)}</small>" if sub else ""
     return f"<section class='card{(' ' + cls) if cls else ''}'><h2>{html.escape(title)}{small}</h2>{body}</section>"
@@ -1172,6 +1206,10 @@ def render_html(view: View) -> str:
                          for prompt, rows in q["disk"]["groups"] for r in rows]))
     if parts:
         cards.append(_h_card("Work queue", "".join(parts), cls="wide"))
+
+    card = usage_card(s["usage"])
+    if card:
+        cards.append(card)
 
     for m in s["modules"]["open"]:
         pct = int(round(100 * m["finished"] / m["total"])) if m["total"] else 0
