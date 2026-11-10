@@ -1,6 +1,7 @@
 """CC27 (2026-11-09): the night runs every test file on main, report-only, and traces each new failure to the merge
 that brought it. Pure: the decisions are functions, and the orchestration runs with fakes for git, the sandbox,
 the jail and the pure runner (nothing here starts a test, a worktree or a namespace)."""
+import inspect
 import json
 import re
 from datetime import datetime
@@ -310,5 +311,14 @@ def test_progress_lines_are_timestamped_and_flushed(monkeypatch):
     nt.say('sandbox: SUMMARY PASS=2')
     (msg,), kw = seen[0]
     assert re.match(r'^\d\d:\d\d:\d\d sandbox: SUMMARY PASS=2$', msg) and kw.get('flush') is True
-    import inspect
     assert inspect.signature(nt.Night).parameters['log'].default is nt.say  # not bare print
+
+
+def test_drop_trees_also_removes_tonights_test_temp_dir(tmp_path):
+    """The scratch night left /tmp/ngn-<date> behind (11-09)."""
+    n = nt.Night('scratch-x', repo=tmp_path, out_dir=tmp_path / 'o', report_dir=tmp_path / 'r', log=lambda m: None)
+    n.tmp = tmp_path / 'ngn-scratch-x'
+    (n.tmp / 'sub').mkdir(parents=True)
+    (n.tmp / 'sub' / 'f.txt').write_text('x')
+    n.drop_trees()
+    assert not n.tmp.exists()

@@ -7,6 +7,7 @@ morning. It never gates a deploy, merges nothing, and touches no prompt: it writ
 turns each new failure into a fix prompt.
 
     python3 scripts/nightly.py test [--date D] [--only FILE ...] [--deadline HH:MM] [--keep] [--dry-run]
+    # a scratch night (no baseline): add --ref BRANCH --since SHA --out-dir DIR --report-dir DIR
 
 Triggers: the root crontab at 21:00 and the owner's `/night-time` (both through scripts/night_launch.sh).
 
@@ -218,6 +219,7 @@ class Night:
         self.work = out_dir / date
         self.report = report_dir / f'{date}.md'
         self.trees: list[Path] = []
+        self.tmp = Path(f'/tmp/ngn-{date}')  # short: a long TMPDIR breaks the Redis socket path
         self.night: dict[str, Any] = {'date': date, 'status': 'running', 'started': start.isoformat(timespec='seconds'),
                                       'deadline': self.deadline.isoformat(timespec='minutes'), 'suites': {},
                                       'failures': [], 'reruns': [], 'unfinished': [], 'pid': os.getpid()}
@@ -254,6 +256,7 @@ class Night:
                 subprocess.run(['git', '-C', str(self.repo), 'worktree', 'remove', '--force', str(t)],
                                capture_output=True, check=False)
         subprocess.run(['git', '-C', str(self.repo), 'worktree', 'prune'], capture_output=True, check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)  # the tests' own temp files, tonight's only
 
     def disk_ok(self) -> bool:
         if shutil.disk_usage(SBX_ROOT).free / 1e9 >= MIN_FREE_GB:
@@ -306,9 +309,8 @@ class Night:
         lst = self.work / f'chunk-{idx}.list'
         out = self.work / f'chunk-{idx}.json'
         lst.write_text(''.join(f + '\n' for f in files))
-        tmp = Path(f'/tmp/ngn-{self.date}')
-        tmp.mkdir(exist_ok=True)
-        env = {**os.environ, **PURE_ENV, 'PYTHONPATH': str(root / 'tests'), 'TMPDIR': str(tmp)}
+        self.tmp.mkdir(exist_ok=True)
+        env = {**os.environ, **PURE_ENV, 'PYTHONPATH': str(root / 'tests'), 'TMPDIR': str(self.tmp)}
         cmd = ['nice', '-n', '10', str(JAIL), '--', str(root / 'venv' / 'bin' / 'python'),
                str(root / 'scripts' / 'run_tests.py'), '--root', str(root), '--list', str(lst), '--out', str(out)]
         try:
