@@ -301,3 +301,14 @@ def test_the_last_finished_night_is_the_baseline(tmp_path, meminfo):
     f, = night['failures']
     assert night['last_night'] == '2026-11-07' and not f['new_tonight'] and f['since'] == '2026-11-06'
     assert night['verdict'] == 'failures-known'
+
+
+def test_progress_lines_are_timestamped_and_flushed(monkeypatch):
+    """The launcher sends stdout to the night's log; an unflushed print stays invisible until the night ends."""
+    seen = []
+    monkeypatch.setattr('builtins.print', lambda *a, **k: seen.append((a, k)))
+    nt.say('sandbox: SUMMARY PASS=2')
+    (msg,), kw = seen[0]
+    assert re.match(r'^\d\d:\d\d:\d\d sandbox: SUMMARY PASS=2$', msg) and kw.get('flush') is True
+    import inspect
+    assert inspect.signature(nt.Night).parameters['log'].default is nt.say  # not bare print

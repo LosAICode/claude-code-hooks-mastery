@@ -199,10 +199,15 @@ def render_report(night: dict) -> str:
 
 # --- the run ------------------------------------------------------------------------------------------------------
 
+def say(msg: str) -> None:
+    """A timestamped progress line, flushed at once: the night's log is read while it runs."""
+    print(f'{datetime.now():%H:%M:%S} {msg}', flush=True)
+
+
 class Night:
     def __init__(self, date: str, repo: Path = REPO, deadline: datetime | None = None, only: list[str] | None = None,
                  keep: bool = False, dry_run: bool = False, out_dir: Path = OUT_DIR, report_dir: Path = REPORT_DIR,
-                 now: Callable[[], datetime] = datetime.now, log: Callable[[str], None] = print, ref: str = 'main',
+                 now: Callable[[], datetime] = datetime.now, log: Callable[[str], None] = say, ref: str = 'main',
                  since: str | None = None):
         self.date, self.repo, self.only, self.keep, self.dry = date, repo, only, keep, dry_run
         self.ref, self.since = ref, since
@@ -393,6 +398,7 @@ class Night:
                                     for s in cands if s['merge'] == hit), None)
             if not hit and not f.get('trace_note'):
                 f['trace_note'] = 'no suspect merge flipped it'
+            self.log(f"trace {f['file']}: {hit[:9] if hit else f.get('trace_note')}")
             self.save()
 
     def selects(self, root: Path, sus: list[dict]) -> dict[str, set[str]]:
@@ -461,11 +467,13 @@ class Night:
             self.night['suites']['sandbox'] = {'summary': summary_line(sb), 'files': len(sb),
                                                'seconds': int(time.time() - t0)}
             self.save()
+            self.log(f"sandbox: {self.night['suites']['sandbox']['summary']}")
             t0 = time.time()
             pu = self.run_pure(root, lists['pure'] + lists['guarded'], 'p')
             self.night['suites']['pure'] = {'summary': summary_line(pu), 'files': len(pu),
                                             'seconds': int(time.time() - t0)}
             self.save()
+            self.log(f"pure: {self.night['suites']['pure']['summary']}")
             results = sb + pu
             again = [r for r in results if needs_rerun(r)]
             if again and self.left() > 900:
