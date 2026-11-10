@@ -150,6 +150,25 @@ def issue_of(subject: str) -> str | None:
     return m[-1] if m else None
 
 
+def prompt_of(subject: str) -> str | None:
+    """`Merge security-l20: … (L20, #916)` -> `L20`: the prompt id the house merge subjects end with."""
+    m = re.findall(r'\(([A-Za-z][\w.-]*), #\d+\)', subject)
+    return m[-1] if m else None
+
+
+def readers_views(night: dict) -> dict:
+    """The keys CC29's morning report reads (`prompt_morning.night_lines`): ``new_failures`` (tonight's new ones,
+    ``brought_by`` with its ``prompt``), ``known`` (files still failing) and ``rerun``. ``failures`` stays the record."""
+    fails = night.get('failures') or []
+    new = []
+    for f in fails:
+        if f.get('new_tonight'):
+            by = f.get('brought_by')
+            new.append({**f, 'brought_by': {**by, 'prompt': prompt_of(by.get('subject') or '')} if by else None})
+    return {'new_failures': new, 'known': [f['file'] for f in fails if not f.get('new_tonight')],
+            'rerun': list(night.get('reruns') or [])}
+
+
 def verdict_of(night: dict) -> str:
     if night.get('unfinished'):
         return 'unfinished'
@@ -503,6 +522,7 @@ class Night:
         self.night['status'] = 'dry-run' if self.night.get('dry_run') else 'finished'
         self.night['finished'] = self.now().isoformat(timespec='seconds')
         self.night['verdict'] = 'dry-run' if self.night.get('dry_run') else verdict_of(self.night)
+        self.night.update(readers_views(self.night))
         self.save()
         self.report.parent.mkdir(parents=True, exist_ok=True)
         self.report.write_text(render_report(self.night))

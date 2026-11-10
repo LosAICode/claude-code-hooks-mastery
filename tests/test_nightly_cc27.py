@@ -323,3 +323,24 @@ def test_drop_trees_also_removes_tonights_test_temp_dir(tmp_path):
     (n.tmp / 'sub' / 'f.txt').write_text('x')
     n.drop_trees()
     assert not n.tmp.exists()
+
+
+def test_the_morning_report_reads_a_real_night(tmp_path, meminfo):
+    """CC29's prompt_morning reads `new_failures[{file, nodes, brought_by{merge, prompt}}]`; the night writes it."""
+    import prompt_morning as pm
+    lists = {'pure': ['tests/test_p.py', 'tests/test_q.py'], 'guarded': [], 'full': []}
+    sus = [{'merge': 'm2' * 20, 'subject': 'Merge security-l20: x (L20, #916)', 'issue': '916'}]
+    out = tmp_path / 'out'
+    out.mkdir()
+    (out / '2026-11-08.json').write_text(json.dumps({'date': '2026-11-08', 'status': 'finished',
+                                                     'failures': [{'file': 'tests/test_q.py'}]}))
+    n = FakeNight(tmp_path, {'tests/test_p.py': ['NEW-FAILURES'], 'tests/test_q.py': ['NEW-FAILURES']}, lists,
+                  {'m2' * 20: True, 'm2' * 20 + '^1': False}, sus, {'m2' * 20: {'tests/test_p.py'}})
+    n.run()
+    night = json.loads((out / '2026-11-09.json').read_text())
+    assert [f['file'] for f in night['new_failures']] == ['tests/test_p.py'] and night['known'] == ['tests/test_q.py']
+    assert night['new_failures'][0]['brought_by']['prompt'] == 'L20'
+    lines = pm.night_lines(night)
+    assert lines[0].startswith('- Verdict **new-failures**')
+    assert lines[1] == '- NEW failure `tests/test_p.py` (1 node): brought by L20 (merge `m2m2m2m2m`)'
+    assert nt.prompt_of('Merge branch x') is None and nt.prompt_of('Merge a (CC29b, #985)') == 'CC29b'
