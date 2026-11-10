@@ -189,7 +189,8 @@ def _row(module: str, p: pc.Prompt, tail: str, mod_w: int = 14) -> str:
 def session_rows(view: View) -> list[dict[str, Any]]:
     """One row per live session, WAITING ON YOU first, then newest activity first (CC8: every live session is on the
     command center, whatever its prompt's status, or with a hint to claim one)."""
-    live = pc.live_session_ids(view.sessions, view.now)
+    alive = pc.alive_session_ids()
+    live = pc.live_session_ids(view.sessions, view.now, alive=alive)
     by_rel = {p.rel: p for p in view.prompts}
     prompt_of: dict[str, pc.Prompt] = {}
     for p in view.prompts:
@@ -202,7 +203,7 @@ def session_rows(view: View) -> list[dict[str, Any]]:
             continue
         own = str(s.get("prompt_file") or "")  # its claimed prompt first, when the join kept it
         p = by_rel[own] if any(r["sid"] == sid for r in view.runs.get(own, [])) else prompt_of.get(sid)
-        state = pc.session_display_state(s, view.now)
+        state = pc.session_display_state(s, view.now, alive=alive)
         seen = pc._parse_iso(s.get("last_seen")) or view.now
         reason = str(s.get("waiting_reason") or "").strip()
         row: dict[str, Any] = {
@@ -394,47 +395,36 @@ def request_lines(queued: list[dict[str, Any]], req: dict[str, Any] | None) -> l
     return out + ([total] if total else [])
 
 
-def sessions_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_SESSIONS_DIR") or Path.home() / ".claude" / "sessions")
-
-
-def _pid_alive(pid: Any) -> bool:
-    try:
-        os.kill(int(pid), 0)
-    except PermissionError:
-        return True
-    except (OSError, ValueError, TypeError, OverflowError):
-        return False
-    return True
-
-
 def session_names() -> dict[str, str]:
     """{session id: the name SendMessage addresses it by} for each Claude Code session whose process is alive."""
-    out: dict[str, str] = {}
-    try:
-        files = list(sessions_dir().glob("*.json"))
-    except OSError:
-        return out
-    for f in files:
-        try:
-            d = json.loads(f.read_text())
-        except (OSError, ValueError):
-            continue
-        if isinstance(d, dict) and d.get("sessionId") and d.get("name") and _pid_alive(d.get("pid")):
-            out[str(d["sessionId"])] = str(d["name"])
-    return out
+    return {str(d["sessionId"]): str(d["name"]) for d in pc.claude_sessions() if d.get("name")}
+
+
+def who(sid: str, names: dict[str, str], by_sid: dict[str, dict[str, Any]]) -> str:
+    """CC26 Do 1: a session as SendMessage addresses it: its Claude Code name, else the tracker's, else ``[sid8]``."""
+    return names.get(sid) or str((by_sid.get(sid) or {}).get("name") or "") or f"[{sid[:8]}]"
 
 
 def cc_holder(view: View, exclude: str | None) -> dict[str, str] | None:
     """CC20 Do 1: the live session that holds /cc: the newest to run /cc, ``deploy-ready`` or ``deploy-run``
-    (``cc_at``, set by the session tracker), alive and addressable, never the requester. None: nobody holds it."""
+    (``cc_at``, set by the session tracker), alive and addressable, never the requester. None: nobody holds it.
+    CC26 Do 4: ``prompts.deploy_coordinator`` (a session name), when set and live, holds it; the requester is
+    ``exclude`` and every session this process runs under (its pid an ancestor), not only the env var's."""
+    import prompt_ready as pr
+
     live = pc.live_session_ids(view.sessions, view.now)
     names = session_names()
+    mine = pr.own_session_ids() | ({exclude} if exclude else set())
+    coord = str(view.spec.get("deploy_coordinator") or "").strip()
+    if coord:
+        for sid, name in sorted(names.items()):
+            if name == coord and sid not in mine:
+                return {"session": sid, "name": name}
     best = None
     for s in view.sessions:
         sid = str(s.get("session_id") or "")
         at = pc._parse_iso(s.get("cc_at"))
-        if not sid or at is None or sid not in live or sid == exclude or sid not in names:
+        if not sid or at is None or sid not in live or sid in mine or sid not in names:
             continue
         if best is None or at > best[0]:
             best = (at, {"session": sid, "name": names[sid]})
@@ -740,11 +730,25 @@ def view_sections(view: View) -> dict[str, Any]:
             "counts": queue, "stalled": stalled, "top": top["top"][:5], "top_total": top["total"],
             "next": [{"module": m["module"], "prompt": m["next"], "flag": next_flag(m["next"])} for m, _ in nxt],
             "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
-            "proofs_owed": queue["proofs_owed"], "disk": {"groups": groups, "total": total}},
+            "proofs_owed": queue["proofs_owed"], "owed": owed_rows(view),
+            "disk": {"groups": groups, "total": total}},
         "modules": {"open": open_mods, "finished": [m for m in mods if m not in open_mods]},
         "disk_report": rep,
         "usage": usage,
     }
+
+
+def owed_rows(view: View) -> list[dict[str, Any]]:
+    """CC26 Do 2: each deployed prompt with ``proof_owed`` (its holder was gone at deploy), oldest first, age in days."""
+    import prompt_plan as pp
+
+    rows = []
+    for p in view.prompts:
+        at = pc._parse_iso(p.meta.get("proof_owed"))
+        if p.status == "deployed" and at is not None:
+            rows.append({"module": p.module, "prompt": p.id or p.name, "days": max(0, int((view.now - at) // 86400)),
+                         "proof": pp.proof_row(p)["proof"] or "(no proof: line)", "at": at})
+    return sorted(rows, key=lambda r: r["at"])
 
 
 def work_queue_lines(s: dict[str, Any], mod_w: int, ref_w: int) -> list[str]:
@@ -767,7 +771,9 @@ def work_queue_lines(s: dict[str, Any], mod_w: int, ref_w: int) -> list[str]:
                          for r in q["parked"]])
     if q["proofs_owed"]:
         n = q["proofs_owed"]
-        blocks.append([f"  Proofs owed: {n} deployed prompt{'s' if n != 1 else ''} (`proofs`)"])
+        blocks.append([f"  Proofs owed: {n} deployed prompt{'s' if n != 1 else ''} (`proofs`)"]
+                      + [f"    {r['module']}/{r['prompt']} · {r['days']} d · no live session · owes: {fit(r['proof'], 90)}"
+                         for r in q.get("owed") or []])
     groups, total = q["disk"]["groups"], q["disk"]["total"]
     if groups:
         block = [f"  Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {PARKED_DISK_DAYS} d+; "
@@ -1250,7 +1256,10 @@ def render_html(view: View) -> str:
             f"<td>{e(age(r['age_s']))}</td></tr>" for r in q["parked"]]))
     if q["proofs_owed"]:
         n = q["proofs_owed"]
-        parts.append(f"<h3>Proofs owed</h3><p>{n} deployed prompt{'s' if n != 1 else ''} (<code>proofs</code>)</p>")
+        parts.append(f"<h3>Proofs owed</h3><p>{n} deployed prompt{'s' if n != 1 else ''} (<code>proofs</code>)</p>"
+                     + (_h_table([f"<tr><td>{_h_prompt(r['prompt'], r['module'])}</td><td>{r['days']} d</td>"
+                                  f"<td>{e(r['proof'])}</td></tr>" for r in q.get("owed") or []])
+                        if q.get("owed") else ""))
     if q["disk"]["groups"]:
         parts.append(f"<h3>Parked, {q['disk']['total'] / 1e9:.1f} GB</h3><p class=muted>worktrees with unmerged commits, "
                      f"untouched {PARKED_DISK_DAYS} d+; <code>park &lt;path&gt; --archive</code></p>" + _h_table([
@@ -1348,6 +1357,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
               "(--tests <results file> or --no-tests \"<why>\"); deploy-plan lists it as not proven tested", file=sys.stderr)
     try:
         clear = list(args.clear or []) + (["needs_owner"] if args.needs_owner == "" else [])
+        if args.status in pc.CLOSED and p.meta.get("proof_owed"):
+            clear.append("proof_owed")  # CC26 Do 2: owed until done
         deployed = args.deployed or (f"none: {args.no_deploy}" if args.no_deploy and args.status == "done" else None)
         pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
                       notes=args.notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
@@ -2231,7 +2242,10 @@ def cmd_deploy_check(view: View, args: argparse.Namespace) -> int:
     rels = apply_live(view, results, args.no_commit)
     if rels:
         print("\n".join(tell_lines(view, rels)))
-    close_stale(View(view.cfg, view.now) if rels else view)  # CC18 Do 5: after the statuses it just set
+    fresh = View(view.cfg, view.now) if rels else view
+    if rels:
+        mark_proof_owed(fresh, rels, args.no_commit)
+    close_stale(fresh)  # CC18 Do 5: after the statuses it just set
     return 0
 
 
@@ -2271,15 +2285,43 @@ def apply_live(view: View, results: list[dict[str, Any]], no_commit: bool) -> li
 
 
 def _live_others(view: View) -> list[str]:
-    """Every live session but this one, as ``name (sid8)``."""
+    """Every live session but this one, by the name SendMessage reaches (CC26 Do 1)."""
     own = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     live = pc.live_session_ids(view.sessions, view.now)
     by_sid = {str(s["session_id"]): s for s in view.sessions}
-    return [f"{by_sid[s].get('name')} ({s[:8]})" if by_sid[s].get("name") else s[:8]
-            for s in sorted(live) if not (own and s.startswith(own[:8]))]
+    names = session_names()
+    return [who(s, names, by_sid) for s in sorted(live) if not (own and s.startswith(own[:8]))]
 
 
-def open_window(view: View, owner_ok: str, units: list[str], minutes: int = 15) -> str | None:
+WINDOW_MIN_M, WINDOW_PAD_M, STEP_DEFAULT_S, STEP_HISTORY = 15, 10, 180, 5
+
+
+def window_minutes(plan: dict[str, Any]) -> int:
+    """CC26 Do 7: the restart window fits the plan: each step's expected time (the longest of its unit's last
+    ``STEP_HISTORY`` recorded runs, else ``STEP_DEFAULT_S``) summed, + 10 min, at least 15."""
+    import prompt_run as prun
+
+    runs: dict[str, list[tuple[str, int]]] = {}
+    try:
+        files = sorted(prun.tracker_deploys().glob("2*.json"))
+    except OSError:
+        files = []
+    for f in files:
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        for st in (rec.get("steps") or []) if isinstance(rec, dict) else []:
+            if isinstance(st, dict) and isinstance(st.get("start"), int) and isinstance(st.get("end"), int):
+                runs.setdefault(str(st.get("unit")), []).append((f.name, st["end"] - st["start"]))
+    total = 0
+    for st in plan.get("steps") or []:
+        recent = [d for _, d in sorted(runs.get(str(st.get("unit")), []))[-STEP_HISTORY:]]
+        total += max(recent) if recent else STEP_DEFAULT_S
+    return max(WINDOW_MIN_M, -(-total // 60) + WINDOW_PAD_M)
+
+
+def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WINDOW_MIN_M) -> str | None:
     """CC14 Do 4: write the restart window (owner quote, units, expires) that the hooks' landing guard reads: no code
     commit or merge to main until it closes. Tell every live session. Returns its path (None: not written)."""
     path = str(view.spec.get("restart_window") or "")
@@ -2326,6 +2368,7 @@ def tell_lines(view: View, rels: list[str]) -> list[str]:
     live = pc.live_session_ids(view.sessions, view.now)
     by_sid = {str(s["session_id"]): s for s in view.sessions}
     by_rel = {p.rel: p for p in view.prompts}
+    names = session_names()
     out = []
     for rel in rels:
         p = by_rel.get(rel)
@@ -2334,13 +2377,35 @@ def tell_lines(view: View, rels: list[str]) -> list[str]:
         sid = str(p.meta.get("session_id") or "")
         owes = pp.proof_row(p)["proof"] or "(no proof: line)"
         ref = f"{p.module}/{p.id or p.name}"
-        if sid and sid in live:
-            name = by_sid[sid].get("name")
-            who = f"{name} ({sid[:8]})" if name else sid[:8]
-        else:
-            who = "(no live session)"
-        out.append(f"Tell: {who} · {ref} · owes: {owes}")
+        to = who(sid, names, by_sid) if sid and sid in live else "(no live session: proof_owed recorded)"
+        out.append(f"Tell: {to} · {ref} · owes: {owes}")
     return out
+
+
+def mark_proof_owed(view: View, rels: list[str], no_commit: bool) -> list[str]:
+    """CC26 Do 2: each of ``rels`` (the prompts a deploy just set deployed) whose holder is not live gets
+    ``proof_owed: <when it deployed>`` (once), so its proof is listed in /cc until ``set … done``, not printed once
+    and lost (L16, L19B 11-09). One commit; the rels it marked."""
+    live = pc.live_session_ids(view.sessions, view.now)
+    wanted = set(rels)
+    marked: list[str] = []
+    for p in view.prompts:
+        if p.rel not in wanted or p.status != "deployed" or p.meta.get("proof_owed") \
+                or str(p.meta.get("session_id") or "") in live:
+            continue
+        stages = p.meta.get("stages") if isinstance(p.meta.get("stages"), dict) else {}
+        when = next((str(v) for v in (p.meta.get("deployed"), stages.get("deployed"))
+                     if pc._parse_iso(v) is not None), _iso(view.now))
+        meta = pc.write_meta(Path(str(view.spec["repo"])) / p.rel, {"proof_owed": when},
+                             expect={"status": ("deployed",), "proof_owed": (None,)})
+        if meta is not None:
+            marked.append(p.rel)
+    if marked:
+        print("proof_owed recorded (no live session to tell): "
+              + ", ".join(f"{p.module}/{p.id or p.name}" for p in view.prompts if p.rel in marked))
+        mods = list(dict.fromkeys(p.module for p in view.prompts if p.rel in marked))
+        commit_change(view, mods, marked, f"docs(prompts): proof owed, no live session ({len(marked)})", no_commit)
+    return marked
 
 
 # --- planning: inbox, deploy-plan, proofs, next (read-only) ------------------------------------------------
@@ -2618,6 +2683,9 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     rerun = f"{me} deploy-run --owner-ok {json.dumps(owner_ok)}" + (f" --only {args.only}" if args.only else "")
     if args.dry_run:
         print("\n".join(["", *prun.dry_run_lines(plan, umap)]))
+        if plan["steps"]:
+            print(f"\nrestart window would be {window_minutes(plan)} min; would tell: "
+                  + (", ".join(_live_others(view)) or "nobody (no other live session)"))
         if todo:
             print(f"\nwould stop first: {len(todo)} migrations to apply by hand ({', '.join(m['file'] for m in todo)})")
         if not ok:
@@ -2635,7 +2703,7 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     if not plan["steps"]:
         print("\nnothing to restart: every needed unit already runs these commits")
         return _deploy_run_tail(view, args, umap, None)
-    window = open_window(view, owner_ok, plan["units"])
+    window = open_window(view, owner_ok, plan["units"], window_minutes(plan))
     code = 1
     try:
         print("")
@@ -2670,6 +2738,8 @@ def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict
     lines = tell_lines(view, rels)
     if lines:
         print("\n" + "\n".join(lines))
+    if rels:
+        mark_proof_owed(View(view.cfg, view.now), rels, args.no_commit)
     return 0
 
 

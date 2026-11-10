@@ -48,6 +48,35 @@ def own_session() -> str | None:
     return os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
 
 
+def _ancestors(pid: int, limit: int = 64) -> list[int]:
+    """``pid``'s parent, grandparent, … up to init (read from /proc; empty where there is none)."""
+    out: list[int] = []
+    while pid > 1 and len(out) < limit:
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        out.append(pid)
+    return out
+
+
+def own_session_ids() -> set[str]:
+    """CC26 Do 4: every session this process runs under: the env var's, and each Claude Code session whose pid is an
+    ancestor of this process (a ``request`` run without the env var named its own session as the holder)."""
+    up = set(_ancestors(os.getpid()))
+    mine = {str(d["sessionId"]) for d in pc.claude_sessions() if _int(d.get("pid")) in up}
+    own = own_session()
+    return mine | ({own} if own else set())
+
+
+def _int(v: Any) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def verdict(checks: list[dict[str, Any]]) -> tuple[bool, list[str]]:
     """(every check OK, the reasons to wait: ``<name>: <detail>``)."""
     waits = [f"{c['name']}: {c['detail']}" if c["detail"] else c["name"] for c in checks if not c["ok"]]

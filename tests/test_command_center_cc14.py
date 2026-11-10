@@ -326,8 +326,8 @@ def test_deploy_run_opens_the_window_for_its_restarts_and_closes_it(box, window,
     seen = json.loads((tmp_path / "state" / "window_seen").read_text())
     assert seen["owner_ok"] == "owner: ship A1" and "app" in seen["units"]
     assert not window.exists()
-    assert "Tell: assistants (dddd4444) · restart window open until" in out
-    assert "Tell: assistants (dddd4444) · deploy done" in out
+    assert "Tell: assistants · restart window open until" in out
+    assert "Tell: assistants · deploy done" in out
 
 
 def test_a_failed_deploy_run_still_closes_the_window(box, window, capsys, tmp_path):

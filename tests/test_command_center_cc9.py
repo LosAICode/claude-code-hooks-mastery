@@ -426,8 +426,8 @@ def test_deploy_run_restarts_proves_records_and_sets_deployed(box, capsys, tmp_p
     assert sorted(rec["deployed"]) == ["docs/Prompts/agents/Agents-A1-X.md", "docs/Prompts/agents/Agents-A2-X.md"]
     for rel in rec["deployed"]:
         assert pc.parse_frontmatter((box / rel).read_text())[0]["status"] == "deployed"
-    assert "Tell: a04b-lander (aaaa1111) · agents/A1 · owes: probe 320 sees 200" in out
-    assert "Tell: (no live session) · agents/A2" in out
+    assert "Tell: a04b-lander · agents/A1 · owes: probe 320 sees 200" in out
+    assert "Tell: (no live session: proof_owed recorded) · agents/A2" in out
     assert "web" in out and "started" in out
 
 
@@ -507,7 +507,7 @@ def test_deploy_check_apply_prints_tell_lines(box, capsys, tmp_path):
         (tmp_path / "state" / f"start-{u}").write_text(str(ts("2026-10-30T12:00:00")))
     assert run("deploy-check", "--apply", "--no-commit") == 0
     out = capsys.readouterr().out
-    assert "Tell: a04b-lander (aaaa1111) · agents/A1 · owes: probe 320 sees 200" in out and "A2" not in out.split("Tell", 1)[1]
+    assert "Tell: a04b-lander · agents/A1 · owes: probe 320 sees 200" in out and "A2" not in out.split("Tell", 1)[1]
 
 
 # --- 6. the /cc line --------------------------------------------------------------------------------------------
