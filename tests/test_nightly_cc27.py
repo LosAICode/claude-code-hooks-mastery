@@ -276,6 +276,7 @@ def test_dry_run_classifies_and_runs_nothing(tmp_path, meminfo):
     n = FakeNight(tmp_path, {}, lists, dry_run=True)
     night = n.run()
     assert night['dry_run'] and night['counts'] == {'pure': 1, 'guarded': 0, 'full': 1}
+    assert night['status'] == night['verdict'] == 'dry-run'  # never the baseline, never "done tonight"
     assert not [c for c in n.calls if c[0] in ('pure', 'sandbox')]
 
 

@@ -499,9 +499,10 @@ class Night:
     def finish(self) -> dict:
         if not self.keep:
             self.drop_trees()
-        self.night['status'] = 'finished'
+        # a dry run is never a night: not the baseline, and the launcher does not call tonight done
+        self.night['status'] = 'dry-run' if self.night.get('dry_run') else 'finished'
         self.night['finished'] = self.now().isoformat(timespec='seconds')
-        self.night['verdict'] = verdict_of(self.night)
+        self.night['verdict'] = 'dry-run' if self.night.get('dry_run') else verdict_of(self.night)
         self.save()
         self.report.parent.mkdir(parents=True, exist_ok=True)
         self.report.write_text(render_report(self.night))
