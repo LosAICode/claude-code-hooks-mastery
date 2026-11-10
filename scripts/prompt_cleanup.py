@@ -211,6 +211,62 @@ def plan(repos: list[str], shas: list[str], session_paths: set[str], module: str
     return rows
 
 
+def lock_held(path: str) -> bool:
+    """Whether a process holds ``flock`` on ``path`` now; opens read-only and never creates it (the test lock is
+    released at once, so a night starting this second still gets it)."""
+    import fcntl
+
+    try:
+        fh = open(path)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        fh.close()
+    return False
+
+
+NIGHT_PREFIXES = ("nightly-", "sbx-nightly-")
+
+
+def tidy_plan(repos: list[str], live_paths: set[str], refs: dict[str, str], busy: Iterable[str] | None = None,
+              sbx_root: str = SBX_ROOT, night_lock: str | None = None) -> list[dict]:
+    """CC29b Do 3, the morning tidy: every worktree of every repo (not just one prompt's), ``remove`` only when
+    ``keep_reason`` finds nothing to lose and no live session works in it; plus leftover ``sbx-nightly-*`` copies.
+    While the night runs (``night_lock`` held) its own trees and copies stay."""
+    busy = busy_paths() if busy is None else set(busy)
+    night = bool(night_lock) and lock_held(night_lock)
+    live = {p.rstrip("/") for p in live_paths if p}
+    rows, wt_paths = [], set()
+    for repo in repos:
+        for wt in worktrees(repo):
+            wt_paths.add(wt["path"])
+            if wt.get("main"):
+                continue
+            path = wt["path"].rstrip("/")
+            if night and os.path.basename(path).startswith(NIGHT_PREFIXES):
+                why = "the night runs (its lock is held)"
+            elif os.path.basename(path).startswith("sbx-") and not os.path.basename(path).startswith("sbx-nightly-"):
+                why = "a prompt's sandbox copy (its `set … done` removes it)"
+            elif any(lp == path or lp.startswith(path + "/") for lp in live):
+                why = "a live session works here"
+            else:
+                why = keep_reason(repo, wt, busy, refs)
+            rows.append({"kind": "worktree", "repo": str(repo), "path": wt["path"], "branch": wt.get("branch"),
+                         "action": "keep" if why else "remove", "why": why or "landed and clean, nobody works here"})
+    for path in sorted(glob.glob(os.path.join(sbx_root, "sbx-nightly-*"))):
+        if path in wt_paths or not os.path.isdir(path):
+            continue
+        why = ("the night runs (its lock is held)" if night
+               else "a process has its cwd or a file open in it" if in_use(path, busy) else None)
+        rows.append({"kind": "sandbox copy", "repo": None, "path": path, "branch": None,
+                     "action": "keep" if why else "remove", "why": why or "a night's leftover sandbox copy"})
+    return rows
+
+
 def size_of(path: str) -> int:
     out = subprocess.run(["du", "-xsb", path], capture_output=True, text=True).stdout.split()
     return int(out[0]) if out else 0

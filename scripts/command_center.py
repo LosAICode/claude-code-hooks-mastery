@@ -28,6 +28,8 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py proofs [--module M] [--json]       # deployed prompts and what proves them, free first
     python3 scripts/command_center.py next [--parallel] [--json]         # pending prompts that can start now, and why not the rest
     python3 scripts/command_center.py proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]  # today's generated proof sweep (CC29)
+    python3 scripts/command_center.py night-fixes [--date D|--night D] [--dry-run] [--no-issue] [--no-commit]  # fix prompts from the night (CC29b)
+    python3 scripts/command_center.py tidy [--dry-run] [--no-commit]  # sort, landed worktrees, night sbx copies, stale requests (CC29b)
     python3 scripts/command_center.py morning [--date D] [--write | --summary]  # the morning report / session-start text (CC29)
     python3 scripts/command_center.py migrate [--module M] [--dry-run] [--force]
     python3 scripts/command_center.py hold <module/ID> --owner "<quote>" [--no-commit]  # deploy-ready WAITs, deploy-run refuses
@@ -2896,7 +2898,8 @@ def cmd_morning(view: View, args: argparse.Namespace) -> int:
     if args.summary:
         print(pm.session_summary(view, top, date))
         return 0
-    text = pm.build_report(view, date, top, pm.load_nightly(date))
+    night_date, night = pm.night_for(date)
+    text = pm.build_report(view, date, top, night, fix_lines(view, night_date))
     if not args.write:
         print(text, end="")
         return 0
@@ -2905,6 +2908,101 @@ def cmd_morning(view: View, args: argparse.Namespace) -> int:
     out.write_text(text)
     print(f"wrote {out}")
     return 0
+
+
+def fix_lines(view: View, night_date: str) -> list[str]:
+    """CC29b: the report's line per fix prompt filed from that night."""
+    import prompt_morning as pm
+
+    out = []
+    for p in view.prompts:
+        words = str(p.meta.get("fix_for") or "").split()
+        if p.meta.get("kind") == pm.FIX_KIND and len(words) >= 2 and words[1] == night_date:
+            issues = pi.issues_of(p.meta)
+            out.append(f"- Fix prompt **{p.module}/{p.id}** ({p.status}) for `{pm.fix_file(p)}`"
+                       + (f", #{issues[0]}" if issues else "") + f": `run {Path(str(view.spec['repo'])) / p.rel}`")
+    return out
+
+
+def cmd_night_fixes(view: View, args: argparse.Namespace) -> int:
+    """CC29b Do 1: one fix prompt (+ its issue) per NEW failure of the finished night, in the module of the prompt
+    that brought it (else Ops); a test file that already has an open fix prompt is not filed twice."""
+    import prompt_morning as pm
+
+    if args.night:
+        night_date, night = args.night, pm.load_nightly(args.night)
+    else:
+        night_date, night = pm.night_for(args.date or pm.day_of(view.now))
+    if night is None:
+        print(f"no night results for {night_date}: nothing to file")
+        return 0
+    if not pm.is_real_night(night):
+        print(f"night {night_date} is {night.get('status') or 'not finished'}: only a finished night files fix prompts")
+        return 0
+    rows, skipped = pm.fix_rows(view, night, night_date)
+    for why in skipped:
+        print(f"skipped {why}")
+    if not rows:
+        print(f"night {night_date} ({night.get('verdict')}): no new failure to file")
+        return 0
+    if args.dry_run:
+        for r in rows:
+            print(pm.build_fix(r))
+        return 0
+    repo = Path(str(view.spec["repo"]))
+    rels, modules = [], []
+    for r in rows:
+        issue = "" if args.no_issue else _create_issue(
+            view, f"[{r['module'].title()}] {r['id']}: fix {r['file']} (new failure, night {night_date})",
+            f"Generated fix prompt `{r['rel']}` (CC29b): `{r['file']}` failed on main in the night of {night_date}"
+            + (f", brought by {r['brought_by'].get('prompt') or str(r['brought_by'].get('merge') or '?')[:9]}"
+               if r["brought_by"] else "")
+            + ".")
+        path = repo / r["rel"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(pm.build_fix(r, issue or None))
+        print(f"wrote {r['rel']}: {r['module']}/{r['id']} for {r['file']}" + (f", issue #{issue}" if issue else ", no issue"))
+        rels.append(r["rel"])
+        modules.append(r["module"])
+    if not args.no_commit:  # new files: a pathspec commit needs them in the index (these files only, never add -A)
+        subprocess.run(["git", "-C", str(repo), "add", "--", *rels], capture_output=True, timeout=20)
+    commit_change(view, sorted(set(modules)), rels,
+                  f"docs(prompts): {len(rows)} fix prompt{'s' if len(rows) != 1 else ''} from the night of {night_date}",
+                  args.no_commit)
+    return 0
+
+
+def cmd_tidy(view: View, args: argparse.Namespace) -> int:
+    """CC29b Do 3: ``sort``; remove landed, clean worktrees nobody uses (CC14's ``keep_reason``, plus: a live
+    session's worktree stays) and leftover night sandbox copies; close stale deploy requests. Every KEEP says why."""
+    import prompt_cleanup as pcl
+
+    sort_args = argparse.Namespace(dry_run=args.dry_run, no_commit=args.no_commit)
+    cmd_sort(view, sort_args)
+    repos = [str(view.spec["repo"])] + [str(r["path"]) for r in view.spec.get("repos") or [] if r.get("path")]
+    live = pc.live_session_ids(view.sessions, view.now)
+    live_paths = {str(s.get(k)).rstrip("/") for s in view.sessions if str(s.get("session_id")) in live
+                  for k in ("worktree", "last_cwd") if s.get(k)}
+    rows = pcl.tidy_plan(repos, live_paths, pcl.prompt_refs(view.prompts),
+                         sbx_root=str(view.spec.get("sbx_root") or pcl.SBX_ROOT), night_lock=NIGHT_LOCK)
+    for r in rows:
+        if r["action"] == "keep" or args.dry_run:
+            verb = "KEEP  " if r["action"] == "keep" else "WOULD REMOVE"
+            print(f"{verb} {r['kind']} {r['path']}" + (f" ({r['branch']})" if r.get("branch") else "") + f": {r['why']}")
+    if not args.dry_run:
+        freed = pcl.apply(rows)
+        for repo in repos:
+            pcl.git(repo, "worktree", "prune")
+        print(f"tidy freed {freed / 1e9:.2f} GB")
+        close_stale(view)
+    else:
+        stale = stale_requests(view)
+        if stale:
+            print("would close stale deploy requests: " + ", ".join(stale))
+    return 0
+
+
+NIGHT_LOCK = "/run/lock/neurogen-nightly.lock"
 
 
 # --- owner holds and deploy requests (CC10) ------------------------------------------------------------------
@@ -3145,6 +3243,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ps.add_argument("--dry-run", action="store_true", help="print the prompt, write nothing")
     ps.add_argument("--no-issue", action="store_true", help="create no GitHub issue")
     ps.add_argument("--no-commit", action="store_true")
+    nf = sub.add_parser("night-fixes", help="one fix prompt + issue per NEW failure of the finished night (CC29b)")
+    nf.add_argument("--date", help="the morning, YYYY-MM-DD (default today: reads the night before)")
+    nf.add_argument("--night", help="the night's own date (its JSON's name) instead of --date")
+    nf.add_argument("--dry-run", action="store_true", help="print the prompts, write nothing")
+    nf.add_argument("--no-issue", action="store_true", help="create no GitHub issue")
+    nf.add_argument("--no-commit", action="store_true")
+    td = sub.add_parser("tidy", help="sort; remove landed clean worktrees nobody uses and leftover night sbx copies; "
+                                     "close stale deploy requests (CC29b)")
+    td.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
+    td.add_argument("--no-commit", action="store_true")
     mo = sub.add_parser("morning", help="the morning report (prints; --write saves reports/morning/<date>.md)")
     mo.add_argument("--date", help="YYYY-MM-DD (default today)")
     mo.add_argument("--write", action="store_true")
@@ -3200,7 +3308,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
-REFRESHING = ("set", "claim", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep")
+REFRESHING = ("set", "claim", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "night-fixes",
+              "tidy")
 
 
 def refreshes(args: argparse.Namespace) -> bool:
@@ -3262,6 +3371,10 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_proof_sweep(view, args)
     if args.cmd == "morning":
         return cmd_morning(view, args)
+    if args.cmd == "night-fixes":
+        return cmd_night_fixes(view, args)
+    if args.cmd == "tidy":
+        return cmd_tidy(view, args)
     if args.cmd == "issues":
         return cmd_issues(view, args)
     if args.cmd == "audit":

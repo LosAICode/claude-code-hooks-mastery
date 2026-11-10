@@ -1,15 +1,16 @@
 """CC29 (2026-11-09): the morning: one generated proof-sweep prompt a day, the fix-task and sweep lanes of ``top``,
 the SessionStart summary and the morning report (``reports/morning/<date>.md``).
 
-Pure builders over a ``command_center.View``; ``command_center.py proof-sweep`` / ``morning`` write and commit.
-The night's results (CC27, ``/var/lib/neurogen-test/nightly/<date>.json``) are read when they exist; the fix prompts
-made from night failures carry ``fix_for:`` and rank first (CC29b writes them).
+Pure builders over a ``command_center.View``; ``command_center.py proof-sweep`` / ``morning`` / ``night-fixes`` write
+and commit. The night's results (CC27, ``/var/lib/neurogen-test/nightly/<evening>.json``) are read when they exist.
+CC29b (#985): each NEW failure of a finished night becomes one fix prompt (``fix_for:``, ranked first by ``top``), and
+the report's Deploys section reads CC28's window records and the deploy-run records of the last 24 h.
 """
 from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -200,9 +201,32 @@ def load_nightly(date: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def night_for(date: str) -> tuple[str, dict[str, Any] | None]:
+    """The night a report on ``date`` reads. A night is named for the evening it started (``nightly.night_date``), so
+    the morning of D reads D-1's; a night named D exists only once one started after noon on D (an evening report, or
+    a short night that ended before midnight), and then it is the newer one. (night date, JSON)."""
+    before = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    for d in (date, before):
+        got = load_nightly(d)
+        if got is not None:
+            return d, got
+    return before, None
+
+
+def is_real_night(night: dict[str, Any] | None) -> bool:
+    """Only a finished night counts (CC27: a dry run ends ``status: dry-run``; a running one is not over)."""
+    return bool(night) and night.get("status") == "finished" and not night.get("dry_run")
+
+
 def night_lines(night: dict[str, Any] | None) -> list[str]:
     if night is None:
         return ["- No night run recorded for this date (CC27's nightly suites not live yet, or it did not run)."]
+    status = str(night.get("status") or "")
+    if status == "dry-run" or night.get("dry_run"):
+        return [f"- Night {night.get('date') or '?'} was a dry run (`--dry-run`): no test ran, so it is no night."]
+    if status == "running":
+        return [f"- Night {night.get('date') or '?'} is still running (started {night.get('started') or '?'}); "
+                "its results land when it ends."]
     verdict = str(night.get("verdict") or "?")
     lines = [f"- Verdict **{verdict}** on main `{str(night.get('main_sha') or '?')[:9]}`"
              + (f", {night.get('started')} → {night.get('finished')}" if night.get("started") else "") + "."]
@@ -214,6 +238,215 @@ def night_lines(night: dict[str, Any] | None) -> list[str]:
         nodes = f.get("nodes") or []
         lines.append(f"- NEW failure `{f.get('file')}` ({len(nodes)} node{'s' if len(nodes) != 1 else ''}): {who}")
     return lines
+
+
+# --- CC29b Do 1: one fix prompt per NEW night failure -----------------------------------------------------
+
+FIX_KIND = "night-fix"
+
+
+def fix_file(p: pc.Prompt) -> str:
+    """The test file a fix prompt is for: the last word of ``fix_for: "nightly <date> <file>"`` minus any ``::node``."""
+    words = str(p.meta.get("fix_for") or "").split()
+    return words[-1].split("::", 1)[0] if words else ""
+
+
+def open_fix_files(view: Any) -> dict[str, str]:
+    """{test file: ``module/ID``} for each fix prompt nobody has closed (done, skipped, superseded)."""
+    return {fix_file(p): f"{p.module}/{p.id or p.name}" for p in view.prompts
+            if p.meta.get("fix_for") and p.status not in pc.CLOSED and fix_file(p)}
+
+
+def _prompt_module(view: Any, pid: str | None) -> str | None:
+    """The module of the prompt a merge subject names (``(L20, #916)`` → ``security``), when exactly one has that id."""
+    if not pid:
+        return None
+    hits = {p.module for p in view.prompts if (p.id or "").lower() == pid.lower()}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def fix_id(date: str, n: int) -> str:
+    """``NF<yyyymmdd><a|b|…>``: no trailing ``-NN`` (``scan()`` reads that as a dated twin of another prompt)."""
+    letters, k = "", n
+    while True:
+        letters = chr(ord("a") + k % 26) + letters
+        k = k // 26 - 1
+        if k < 0:
+            return "NF" + date.replace("-", "") + letters
+
+
+def _taken_ids(view: Any) -> set[str]:
+    return {(p.id or "").lower() for p in view.prompts}
+
+
+def fix_rows(view: Any, night: dict[str, Any] | None, night_date: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """(the fix prompts to write, the skipped files with why). One per ``new_failures[]`` entry of a finished night;
+    a file that already has an open fix prompt is not filed twice (also within one night)."""
+    if not is_real_night(night):
+        return [], []
+    have = open_fix_files(view)
+    taken = _taken_ids(view)
+    rows, skipped, n = [], [], 0
+    for f in night.get("new_failures") or []:  # type: ignore[union-attr]
+        if not isinstance(f, dict) or not f.get("file"):
+            continue
+        file = str(f["file"])
+        if file in have:
+            skipped.append(f"{file}: already has an open fix prompt ({have[file]})")
+            continue
+        while fix_id(night_date, n).lower() in taken:
+            n += 1
+        fid = fix_id(night_date, n)
+        taken.add(fid.lower())
+        by = f.get("brought_by") if isinstance(f.get("brought_by"), dict) else None
+        module = _prompt_module(view, (by or {}).get("prompt")) or "ops"
+        rows.append({"id": fid, "module": module, "file": file, "night": night_date, "failure": f, "brought_by": by,
+                     "main_sha": str(night.get("main_sha") or ""), "rel": fix_rel(view, module, fid, file)})
+        have[file] = f"{module}/{fid}"
+    return rows, skipped
+
+
+def fix_rel(view: Any, module: str, fid: str, file: str) -> str:
+    spec = view.spec
+    folder = pc.module_folder(spec, module) or pc.module_folder(spec, "ops")
+    repo = Path(str(spec["repo"]))
+    base = folder.relative_to(repo) if folder else Path(str(spec["root"])) / "Ops"
+    if spec.get("status_folders"):
+        base = base / pc.PENDING_FOLDER
+    stem = "".join(c if c.isalnum() else "-" for c in Path(file).stem).strip("-")[:48] or "test"
+    return str(base / f"{base.parent.name if spec.get('status_folders') else base.name}-{fid}-Fix-{stem}.md")
+
+
+def build_fix(row: dict[str, Any], issue: str | None = None) -> str:
+    f, by = row["failure"], row["brought_by"]
+    nodes = [str(x) for x in f.get("nodes") or []]
+    origin = by.get("prompt") if by else None
+    meta = {"module": row["module"], "id": row["id"], "kind": FIX_KIND, "status": "pending", "needs_owner": "no",
+            "cost": "session tokens only", "depends_on": [], "issue": issue or "",
+            "fix_for": f"nightly {row['night']} {row['file']}", "nodes": nodes[:20],
+            "brought_by": {k: str(v) for k, v in (by or {}).items() if v} or "",
+            "proof": f"{row['file']} passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt)"
+                     " and the next finished night does not list it"}
+    meta = {k: v for k, v in meta.items() if v != ""}
+    cause = (f"the first-parent merge `{str(by.get('merge') or '?')[:9]}` ({by.get('subject') or '?'})"
+             + (f", prompt {origin}" if origin else "") + (f", issue #{by['issue']}" if by.get("issue") else "")
+             if by else "not traced (no merge since the last green night made it fail)")
+    tail = str(f.get("tail") or "").strip()
+    trace = str(f.get("trace_note") or f.get("trace") or "").strip()
+    node_lines = "\n".join(f"- `{x}`" for x in nodes[:40]) or "- (no node ids recorded: the whole file failed)"
+    if len(nodes) > 40:
+        node_lines += f"\n- … and {len(nodes) - 40} more (the night's JSON has them all)"
+    body = f"""# {row['module'].title()} {row['id']}: fix `{row['file']}` (new failure, night {row['night']}) (generated)
+
+Paste: `run {row['rel']}`
+
+Generated by `command_center.py night-fixes` (CC29b) from the night of {row['night']} (main
+`{row['main_sha'][:9] or '?'}`, report `reports/nightly/{row['night']}.md`). The night runs the full suites on main,
+report-only; this file failed there and had passed the night before.
+
+## What failed
+- File `{row['file']}` ({f.get('kind') or '?'}), verdict {f.get('verdict') or '?'}.
+- Brought by: {cause}.
+{node_lines}
+""" + (f"\nTail:\n```\n{tail[-1500:]}\n```\n" if tail else "") + (f"\nTrace: {trace}\n" if trace else "") + f"""
+## Do
+1. Reproduce on main in a worktree (CLAUDE.md §2): a pure file through `scripts/run_tests.py --list`, a full-app file
+   through `scripts/run_sandboxed_tests.sh --root=<command_center.py sbx-path {row['module']}/{row['id']}>`. Never bare.
+   It may pass now: say so with the run's results and `set … done --no-deploy "<why>"` after checking the night's tail.
+2. Find the cause (the merge above is the first suspect; read its diff for this file's imports). Fix the code, not the
+   test, unless the test asserted the old behaviour on purpose (then say why in `--notes`).
+3. A test that fails first, then passes; `scripts/affected_tests.py --run` on the fix; land with `git merge --no-ff`.
+4. If the fix needs a restart: `command_center.py request` as usual.
+
+## Done when
+- `{row['file']}` passes on main (results file), and the next finished night does not list it as failing.
+- Handoff: memory, `reports/STATUS.md`, `command_center.py set {row['module']}/{row['id']} …`, a comment on the issue.
+"""
+    return pc.dump_frontmatter(meta) + body
+
+
+# --- CC29b Do 2: the deploy windows and deploy runs of the last 24 h -----------------------------------------
+
+
+def _deploy_dirs() -> tuple[Path, Path]:
+    import prompt_run as prun
+
+    base = prun.tracker_deploys()
+    return base, Path(os.environ.get("CC_WINDOW_RECORDS") or base / "windows")
+
+
+def _ts(v: Any) -> float | None:
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return pc._parse_iso(v)
+
+
+def _unit_starts(step: dict[str, Any]) -> list[str]:
+    out = []
+    for pr in step.get("proofs") or []:
+        if "ActiveEnterTimestamp" in str(pr.get("cmd") or ""):
+            unit = str(pr.get("cmd")).rsplit(" ", 1)[-1]
+            out.append(f"{unit} {str(pr.get('out') or '?').replace('started ', '')}")
+    return out
+
+
+def deploy_records(now: float, hours: float = 24) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(window records, deploy-run records) that started in the ``hours`` before ``now``, oldest first."""
+    runs_dir, win_dir = _deploy_dirs()
+    since = now - hours * 3600
+
+    def load(d: Path, key: str) -> list[dict[str, Any]]:
+        out = []
+        for f in sorted(d.glob("2*.json")) if d.is_dir() else []:
+            try:
+                rec = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            t = _ts(rec.get(key)) if isinstance(rec, dict) else None
+            if t is not None and since <= t <= now:
+                out.append({**rec, "_t": t})
+        return sorted(out, key=lambda r: r["_t"])
+
+    return load(win_dir, "start"), load(runs_dir, "started")
+
+
+def deploy_lines(now: float, hours: float = 24) -> list[str]:
+    """Each window (shipped with its units' start times, or what it waited on and why) and each deploy run that no
+    window started (the owner's ``/deploy``)."""
+    wins, runs = deploy_records(now, hours)
+    lines = []
+    used = set()
+    for w in wins:
+        when = datetime.fromtimestamp(w["_t"]).strftime("%m-%d %H:%M")
+        res = str(w.get("result") or "?")
+        line = f"- {when} window {w.get('window') or '?'}: **{res}**: {w.get('why') or ''}".rstrip(": ")
+        if res == "shipped":
+            run = next((r for r in runs if str(r.get("session") or "") == f"window {w.get('window')}"
+                        and r["_t"] >= w["_t"] - 60 and id(r) not in used), None)
+            if run is not None:
+                used.add(id(run))
+                starts = [s for st in run.get("steps") or [] for s in _unit_starts(st)]
+                line += f"; deploy {run.get('id')} {run.get('result') or '?'}" + (": " + ", ".join(starts) if starts else "")
+            if w.get("prompts"):
+                line += f"; prompts {', '.join(map(str, w['prompts']))}"
+        elif w.get("needs"):
+            line += f" (needs: {w['needs']})"
+        lines.append(line)
+    for r in runs:
+        if id(r) in used or str(r.get("session") or "").startswith("window "):
+            continue
+        when = datetime.fromtimestamp(r["_t"]).strftime("%m-%d %H:%M")
+        plan = r.get("plan") if isinstance(r.get("plan"), dict) else {}
+        starts = [s for st in r.get("steps") or [] for s in _unit_starts(st)]
+        line = f"- {when} `/deploy` {r.get('id')} ({str(r.get('session') or '?')[:8]}): **{r.get('result') or '?'}**"
+        line += (": " + ", ".join(starts)) if starts else ""
+        if plan.get("prompts"):
+            line += f"; prompts {', '.join(map(str, plan['prompts']))}"
+        lines.append(line)
+    return lines or [f"- No deploy window or deploy run in the last {int(hours)} h."]
 
 
 # --- the report (Do 1, the parts with data now) and the session start (Do 6) -----------------------------
@@ -229,14 +462,15 @@ def counts(view: Any, top: list[dict[str, Any]]) -> dict[str, int]:
             "fix": sum(1 for r in top if r.get("lane") == 0)}
 
 
-def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[str, Any] | None) -> str:
+def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[str, Any] | None,
+                 fixes: list[str] | None = None) -> str:
     rows = sweep_rows(view)
     repo = Path(str(view.spec["repo"]))
     sweep = repo / sweep_rel(view, date)
     lines = [f"# Morning report {date}", "",
              f"Generated {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} by `command_center.py morning` (CC29).",
-             "", "## Night", *night_lines(night), "",
-             "## Deploys", "- Deploy-window results arrive with CC28/CC29b; `command_center.py requests --all` lists today's.",
+             "", "## Night", *night_lines(night), *(fixes or []), "",
+             "## Deploys (last 24 h)", *deploy_lines(view.now),
              "", f"## Proofs owed ({len(rows)} deployed, {sum(1 for r in rows if r['owed'])} with no live holder)"]
     lines += [f"- {r['ref']}: deployed {r['deployed']}" + (f", {r['days']} d" if r["days"] is not None else "")
               + (" · owed" if r["owed"] else "") + ("" if r["proof"] else " · no proof written down") for r in rows] or ["- none"]

@@ -520,8 +520,8 @@ external asset; light and dark; one column under 520 px.
 
 ## The morning: proof sweep, queue, session start, issue comments (CC29, 2026-11-09)
 
-Split by the owner on 11-09: the parts below work now; the night's fix prompts, the deploy-window results, the tidy
-step and the `ops_watch` push are CC29b (after CC27/CC28). Logic in `scripts/prompt_morning.py`.
+Split by the owner on 11-09: the parts below landed in CC29; the night's fix prompts, the deploy-window results, the
+tidy step and the `ops_watch` push are CC29b (next section). Logic in `scripts/prompt_morning.py`.
 
 - **`proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes one generated prompt,
   `Ops/Pending/Ops-PS<yyyymmdd>-Proof-Sweep.md` (`kind: proof-sweep`, `sweep_date:`), listing every `deployed`
@@ -543,9 +543,53 @@ step and the `ops_watch` push are CC29b (after CC27/CC28). Logic in `scripts/pro
   or with `--no-comment`, and a failed post never fails the status change. Tests run with `CC_AUTO_COMMENT=0`
   (conftest).
 - **`morning [--date D] [--write | --summary]`**: the report. `--write` saves `reports/morning/<date>.md` (hooks repo;
-  `CC_MORNING_DIR` overrides). Its sections: Night (from `/var/lib/neurogen-test/nightly/<date>.json` when it exists:
+  `CC_MORNING_DIR` overrides). Its sections: Night (from the night's `/var/lib/neurogen-test/nightly/<night>.json` when it exists:
   the verdict, then each new failure and the merge/prompt that brought it), Deploys (CC29b), Proofs owed, today's
   sweep, and the top 5. When today's report exists, `/cc` and `--html` show a `Morning <date> · …` header line.
+
+## The morning after the night: fix prompts, deploys, tidy, one line (CC29b, 2026-11-10)
+
+The rest of CC29, once CC27's nights and CC28's deploy windows existed. Logic in `scripts/prompt_morning.py`,
+`scripts/prompt_cleanup.py` (`tidy_plan`) and `scripts/morning_run.py`.
+
+- **Which night.** A night is named for the evening it started, so a report on D reads `nightly/<D-1>.json`, or
+  `<D>.json` when a night started after noon on D (it is then the newer one). Only `status: finished` is a night: a
+  `dry-run` says so and a `running` one says it is still running. Neither files fix prompts.
+- **`night-fixes [--date D | --night N] [--dry-run] [--no-issue] [--no-commit]`**: one prompt per entry of the finished
+  night's `new_failures[]`, written as `<Module>/Pending/<Module>-NF<yyyymmdd><a|b…>-Fix-<test>.md`.
+  - **Module:** the one of the prompt that brought the failure (`brought_by.prompt`, from the merge subject's `(L20,
+    #916)`), else Ops.
+  - **Frontmatter:** `kind: night-fix`, `fix_for: "nightly <night> <file>"` (the `top` fix lane), the first 20 node
+    ids, `brought_by`, its own issue.
+  - **Body:** the nodes, the tail, the trace, and how to reproduce (never bare).
+  - **No duplicates:** a test file that already has an open fix prompt (same file in `fix_for`, not done, skipped or
+    superseded) is skipped, so a second run files nothing. The ids end in a letter, not `-NN` (dated twin).
+  - **The report** lists the fix prompts filed from its night under Night.
+- **Deploys (last 24 h)** in the report:
+  - Each CC28 window record (`~/.claude/session-tracker/deploys/windows/*.json`; `CC_WINDOW_RECORDS` overrides).
+    A shipped one shows its deploy-run (`session: "window HH:MM"`), each unit's `ActiveEnterTimestamp` from its
+    proofs, and its prompts. A waiting, skipped or failed one shows why and `needs`.
+  - Each deploy run no window started: the owner's `/deploy`, with its units' start times.
+- **`tidy [--dry-run] [--no-commit]`**:
+  - `sort`;
+  - every worktree of every repo through CC14's `keep_reason`, which keeps unlanded commits, uncommitted edits,
+    untracked files not on main, in-use, locked and named-by-a-prompt trees. Tidy also keeps a live session's
+    `worktree`/`last_cwd` and a prompt's `/var/tmp/sbx-<module>-<ID>-<n>` copy (its `set … done` removes it), and
+    removes the rest, branch with `-d`;
+  - leftover `sbx-nightly-*` copies, except while the night lock is held, which `lock_held` checks read-only and
+    never creates;
+  - `requests --close-stale`.
+
+  Every KEEP prints its reason. The first real dry run (11-10) would have removed 24 landed, clean worktrees.
+- **`scripts/morning_run.py [--date D] [--again]`** runs `night-fixes`, `tidy`, `proof-sweep` and `morning --write`
+  in order, each in its own process, so one failure does not stop the rest. It then sends one line to the owner through
+  `ops_watch.send()` (e-mail + the admin bell, under `vault_exec.sh` with NeuroGen's venv): `Morning <date>: <n> proofs
+  owed … · night <date> <verdict>[ · FAILED: <steps>]`.
+  - **Exit codes:** 0 when everything ran, 1 when a step or the push failed, and 3 while the night lock is held.
+  - **Once a day:** if today's report is already written it does nothing, unless `--again`.
+  - **Triggers:** `night_launch.sh` runs it in the night's own detached process as soon as `nightly.py test` ends.
+    The root crontab `20 7 * * *` is the fallback. It is a separate script because `nightly.py` writes no prompt
+    (CC27's test pins that).
 
 ## Affected tests by day, full suites at night, `/night-time` (CC27, 2026-11-09)
 
@@ -567,7 +611,8 @@ Nightly-Cycle-Design-2026-11-09.md` § "Revision 2026-11-09 22:50".
   first-parent merges since that night that select the file are rerun at the merge and its first parent (≤ 5 runs a
   file); `brought_by` names the merge that flipped it. Out: `/var/lib/neurogen-test/nightly/<date>.json` (verdict
   `green | failures-known | new-failures | unfinished`) and `reports/nightly/<date>.md`; trees removed. It merges,
-  pushes, restarts and writes no prompt (pinned by a test); fix prompts for new failures are CC29b's job.
+  pushes, restarts and writes no prompt (pinned by a test); fix prompts for new failures are CC29b's
+  `night-fixes`, run by `morning_run.py` when the night ends.
 - **Triggers.** The root crontab `0 21 * * * scripts/night_launch.sh --cron`, and the owner's **`/night-time`** ("when I
   go to bed"). Both go through `night_launch.sh`: `EXIT=started` (detached; log `/var/log/neurogenserver/
   nightly-<date>.log`), `EXIT=running` (the lock is held: progress lines), `EXIT=done-today` (`--again` reruns),
