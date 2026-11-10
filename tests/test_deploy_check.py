@@ -123,7 +123,8 @@ def test_apply_sets_deployed_only_when_every_unit_restarted_and_never_backwards(
     for ident in ("A05", "A06", "A08", "A11", "A12"):
         assert meta(ident)["status"] == "on-main", ident
     assert meta("A09")["status"] == "deployed" and "deployed" not in meta("A09")  # untouched
-    assert git(deploy, "log", "-1", "--format=%s") == "docs(prompts): deploy-check: 2 prompts deployed (agents A07, A10)"
+    # CC26 Do 2: a proof-owed commit may follow it (prompts deployed with no live session)
+    assert "docs(prompts): deploy-check: 2 prompts deployed (agents A07, A10)" in git(deploy, "log", "-2", "--format=%s")
     assert "committed" in out
 
 

@@ -500,6 +500,24 @@ external asset; light and dark; one column under 520 px.
     `/cc --html` shows a **Usage this week** card from the JSON with a `file://` link to the text; the terminal `/cc`
     and `--json` show nothing new.
 
+## Names, owed proofs, liveness, holder, stages, window (CC26, 2026-11-09)
+
+- **Names.** `Tell:` lines (deploy-run, deploy-check `--apply`, the restart window) name each session as SendMessage
+  reaches it: its Claude Code name (`~/.claude/sessions/*.json`), else the tracker's `name`, else `[sid8]`.
+- **Owed proofs are recorded.** After `deploy-run` and `deploy-check --apply`, each prompt that run set `deployed`
+  whose holder is not live gets `proof_owed: <its deployed time>` (once, one docs commit), and the Tell line says
+  `(no live session: proof_owed recorded)`. `/cc` (terminal and `--html`) lists each one under **Proofs owed** with its
+  age in days and what it owes; `set … done` (or any closed status) clears the key.
+- **Liveness.** A tracker session that has not ended is live while its pid in `~/.claude/sessions` is alive, even
+  past the 2 h `last_seen` cutoff (L16's holder waited on the owner and was counted dead).
+- **Holder.** `request` sends to `prompts.deploy_coordinator` (a session name) when it is set, live and not the
+  requester; else the newest live `/cc` user. The requester is the env var's session and every session whose pid is
+  an ancestor of the process (`prompt_ready.own_session_ids`).
+- **Stage times.** Every status write adds `stages: {<status>: <iso>}` beside `updated`, keeping earlier stages.
+- **Window length.** The restart window lasts Σ each step's expected time + 10 min, at least 15; a step's expected
+  time is the longest of its unit's last 5 runs in `~/.claude/session-tracker/deploys/*.json`, else 180 s.
+  `deploy-run --dry-run` prints `restart window would be N min; would tell: <names>`.
+
 ## Worktrees never pile up (CC15, 2026-11-02)
 
 On 11-02, 82 worktrees (20 GB) stayed forever: dirty mutation trees with no commits, trees no prompt owned, squash-landed
@@ -618,6 +636,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `repos` | (CC11) other repos a prompt's `commits:` may name: `[{"name", "path", "live_at_merge", "branch"}]` (see Commits in a second repo) |
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
+| `deploy_coordinator` | (CC26) the session name `request` sends deploy requests to while it is live; unset = the newest live `/cc` user |
 | `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |

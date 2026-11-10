@@ -76,9 +76,9 @@ def test_no_live_holder_means_queued(tree, names, capsys, why):
     if why == "ended":
         sessions(session(ME), session(CC, state="ended", cc_at=iso(10)))
         names(CC, "Command Center")
-    elif why == "stale":
+    elif why == "stale":  # CC26 Do 3: stale AND its process gone (a running one is live, see below)
         sessions(session(ME), session(CC, seen=60 * 5, cc_at=iso(60 * 5)))
-        names(CC, "Command Center")
+        names(CC, "Command Center", pid=DEAD_PID)
     elif why == "dead pid":
         sessions(session(ME), session(CC, cc_at=iso(10)))
         names(CC, "Command Center", pid=DEAD_PID)
@@ -89,6 +89,14 @@ def test_no_live_holder_means_queued(tree, names, capsys, why):
         names(ME, "me")
     out = out_of(capsys, "request", "zeta/Q", *REQ)
     assert "queued: the owner reads /cc" in out and "send to" not in out
+
+
+def test_a_stale_holder_whose_process_runs_still_holds(tree, names, capsys):
+    """CC26 Do 3: L16's holder waited on the owner past 2 h and was counted dead while its session was open."""
+    add(tree, "Zeta", "Q", "on-main")
+    sessions(session(ME), session(CC, state="waiting_on_owner", seen=60 * 5, cc_at=iso(60 * 5)))
+    names(CC, "Command Center")
+    assert "send to: Command Center (session cccc3333)" in out_of(capsys, "request", "zeta/Q", *REQ)
 
 
 # --- 2. required fields ----------------------------------------------------------------------------------------------

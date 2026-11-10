@@ -551,17 +551,61 @@ def load_sessions(directory: Path) -> list[dict[str, Any]]:
     return sessions
 
 
-def session_display_state(s: dict[str, Any], now: float, stale_after: float = STALE_AFTER_S) -> str:
+def sessions_dir() -> Path:
+    """Claude Code's own session files (``<pid>.json``: pid, sessionId, name)."""
+    return Path(os.environ.get("CLAUDE_SESSIONS_DIR") or Path.home() / ".claude" / "sessions")
+
+
+def pid_alive(pid: Any) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+    return True
+
+
+def claude_sessions() -> list[dict[str, Any]]:
+    """Every Claude Code session file whose process is alive: ``{"sessionId", "pid", "name"?}``."""
+    out: list[dict[str, Any]] = []
+    try:
+        files = list(sessions_dir().glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            d = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get("sessionId") and pid_alive(d.get("pid")):
+            out.append(d)
+    return out
+
+
+def alive_session_ids() -> set[str]:
+    """CC26 Do 3: the sessions whose process is alive, whatever their tracker file last saw."""
+    return {str(d["sessionId"]) for d in claude_sessions()}
+
+
+def session_display_state(s: dict[str, Any], now: float, stale_after: float = STALE_AFTER_S,
+                          alive: set[str] | None = None) -> str:
     state = str(s.get("state") or "?")
     seen = _parse_iso(s.get("last_seen")) or 0
     if state != "ended" and now - seen > stale_after:
-        return "stale?"
+        if str(s.get("session_id")) not in (alive_session_ids() if alive is None else alive):
+            return "stale?"
     return "WAITING ON YOU" if state == "waiting_on_owner" else state
 
 
-def live_session_ids(sessions: list[dict[str, Any]], now: float, stale_after: float = STALE_AFTER_S) -> set[str]:
+def live_session_ids(sessions: list[dict[str, Any]], now: float, stale_after: float = STALE_AFTER_S,
+                     alive: set[str] | None = None) -> set[str]:
+    """Not ended, and seen within ``stale_after`` or its process alive (CC26 Do 3: a session waiting on the owner
+    past 2 h was counted dead while it was open)."""
+    alive = alive_session_ids() if alive is None else alive
     return {str(s["session_id"]) for s in sessions
-            if s.get("state") != "ended" and now - (_parse_iso(s.get("last_seen")) or 0) <= stale_after}
+            if s.get("state") != "ended"
+            and (now - (_parse_iso(s.get("last_seen")) or 0) <= stale_after or str(s["session_id"]) in alive)}
 
 
 def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, Any], now: float,
@@ -573,11 +617,12 @@ def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, A
     verbs = list(spec.get("claim_verbs") or ["run", "execute", "start"])
     by_rel = {p.rel for p in prompts}
     by_sid = {str(p.meta.get("session_id")): p.rel for p in prompts if p.status == "running" and p.meta.get("session_id")}
+    alive = alive_session_ids()
 
     def run_of(s: dict[str, Any], sid: str) -> dict[str, Any]:
         seen = _parse_iso(s.get("last_seen")) or now
-        return {"sid": sid, "sid8": sid[:8], "state": session_display_state(s, now, stale_after),
-                "age_s": max(0, int(now - seen)), "live": sid in live_session_ids([s], now, stale_after),
+        return {"sid": sid, "sid8": sid[:8], "state": session_display_state(s, now, stale_after, alive),
+                "age_s": max(0, int(now - seen)), "live": sid in live_session_ids([s], now, stale_after, alive),
                 "branch": s.get("branch"), "worktree": s.get("worktree"), "last_commit": s.get("last_commit")}
 
     for s in sorted(sessions, key=lambda s: _parse_iso(s.get("last_seen")) or 0, reverse=True):
@@ -727,14 +772,17 @@ def set_status(spec: dict[str, Any], rel: str, status: str, clear: list[str] | t
     if {"status", "updated"} & set(clear):
         raise ValueError("--clear can't remove status or updated")
     commit = fields.pop("commit", None)
-    updates: dict[str, Any] = {"status": status, "updated": _now_iso(), "todo": None}  # setting a status confirms it
+    now = _now_iso()
+    updates: dict[str, Any] = {"status": status, "updated": now, "todo": None}  # setting a status confirms it
     updates.update({k: v for k, v in fields.items() if v is not None})
     updates.update({k: None for k in clear})
     spec = _spec(spec)
     path = Path(str(spec["repo"])) / rel
     with _PromptLock(_lock_dir(spec), rel):
+        old, _, _ = parse_frontmatter(_read_head(path))
+        stages = old.get("stages") if isinstance(old.get("stages"), dict) else {}
+        updates["stages"] = {**stages, status: now}  # CC26 Do 5: when each stage was reached
         if commit:
-            old, _, _ = parse_frontmatter(_read_head(path))
             new = commits_of({"commit": commit}) or [str(commit)]
             updates["commits"] = list(dict.fromkeys(commits_of(old) + new))
             updates["commit"] = None
