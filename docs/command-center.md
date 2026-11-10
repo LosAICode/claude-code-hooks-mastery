@@ -547,6 +547,35 @@ step and the `ops_watch` push are CC29b (after CC27/CC28). Logic in `scripts/pro
   the verdict, then each new failure and the merge/prompt that brought it), Deploys (CC29b), Proofs owed, today's
   sweep, and the top 5. When today's report exists, `/cc` and `--html` show a `Morning <date> · …` header line.
 
+## Affected tests by day, full suites at night, `/night-time` (CC27, 2026-11-09)
+
+The owner's choice (11-09): a session's gate is the tests its change can break, run by day; the full suites run on
+main at night as a **report-only** safety net, never a gate. Design: `/opt/neurogenserver/Documentation/
+Nightly-Cycle-Design-2026-11-09.md` § "Revision 2026-11-09 22:50".
+
+- **Day gate** (neurogenserver `scripts/affected_tests.py --out-dir D [--run --sbx "$(command_center.py sbx-path
+  <module>/<ID>)"]`, from the session's worktree): changed files = merge-base(main, HEAD)..disk; picks changed tests,
+  direct importers of changed modules (`--depth 2` reaches further), tests naming a changed file, tests under a changed
+  sub-conftest. A module with over `--wide` (400) importers runs nothing now and says the night covers it; so does
+  the top `tests/conftest.py`. `--run` classifies first (`scripts/classify_tests.py`: PURE / GUARDED / FULL), runs
+  pure + guarded files in the jail and full files in a frozen copy of HEAD in the sandbox under the wave lock, and
+  writes `results.json` that `set … --tests` reads. It refuses the live tree.
+- **The night** (`scripts/nightly.py test`, root): `/run/lock/neurogen-nightly.lock`; worktree `nightly-<date>` at main;
+  sandbox suite first, then pure + guarded files in chunks of 25 inside `scripts/nightly_jail.sh` (no network, no
+  vault, no Postgres socket; `--selfcheck`); a BROKEN or `Connection refused` file reruns once; deadline 07:00 (what
+  is left is `unfinished`). A failure absent from the last finished night is **new tonight** and is traced: the
+  first-parent merges since that night that select the file are rerun at the merge and its first parent (≤ 5 runs a
+  file); `brought_by` names the merge that flipped it. Out: `/var/lib/neurogen-test/nightly/<date>.json` (verdict
+  `green | failures-known | new-failures | unfinished`) and `reports/nightly/<date>.md`; trees removed. It merges,
+  pushes, restarts and writes no prompt (pinned by a test); fix prompts for new failures are CC29b's job.
+- **Triggers.** The root crontab `0 21 * * * scripts/night_launch.sh --cron`, and the owner's **`/night-time`** ("when I
+  go to bed"). Both go through `night_launch.sh`: `EXIT=started` (detached; log `/var/log/neurogenserver/
+  nightly-<date>.log`), `EXIT=running` (the lock is held: progress lines), `EXIT=done-today` (`--again` reruns),
+  `EXIT=failed`. A night started after midnight belongs to the evening before (`<date>` = now − 12 h).
+- **Scratch night.** `nightly.py test --date scratch-… --ref <branch> --since <sha> --out-dir <elsewhere>
+  --report-dir <elsewhere> --only FILES` rehearses on a branch without becoming the baseline (11-09: a deliberate
+  failure was traced to its merge in 3 min).
+
 ## Worktrees never pile up (CC15, 2026-11-02)
 
 On 11-02, 82 worktrees (20 GB) stayed forever: dirty mutation trees with no commits, trees no prompt owned, squash-landed
