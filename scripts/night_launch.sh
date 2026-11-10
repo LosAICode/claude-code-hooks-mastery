@@ -40,7 +40,10 @@ if [[ $AGAIN -eq 0 && -s $OUT/$DATE.json ]] && grep -q '"status": "finished"' "$
 fi
 
 mkdir -p "$(dirname "$LOG")"
-setsid nohup python3 "$HOOKS/scripts/nightly.py" test --date "$DATE" >> "$LOG" 2>&1 < /dev/null &
+# CC29b: the morning (fix prompts, tidy, proof sweep, report, one line to the owner) runs as soon as the night ends;
+# cron at 07:20 is the fallback (`morning_run.py` runs once a day and waits out a night that still runs).
+setsid nohup bash -c 'python3 "$1/scripts/nightly.py" test --date "$2"; python3 "$1/scripts/morning_run.py"' \
+    night "$HOOKS" "$DATE" >> "$LOG" 2>&1 < /dev/null &
 PID=$!
 sleep 3
 if ! kill -0 "$PID" 2>/dev/null; then
