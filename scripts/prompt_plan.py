@@ -508,8 +508,8 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
     """Every open prompt, most important first, with the reason it ranked there. Running prompts have a session
     already and are only counted.
 
-    Order: ``priority: high`` first and ``low`` last; then what is nearly done (a deploy request not yet done or
-    on-main; on-branch or stalled; waiting on the owner; pending that can start; pending that waits; deployed); then
+    Order: a fix task (``fix_for:``) first, then today's proof sweep (CC29 lanes); then ``priority: high`` first and
+    ``low`` last; then what is nearly done (a deploy request not yet done or on-main; on-branch or stalled; waiting on the owner; pending that can start; pending that waits; deployed); then
     how many unfinished prompts of the module wait on it; then the oldest ``updated``, module and order.
     ``requests`` are the deploy requests not yet done; ``owner_ask(p)`` is what a prompt waits on the owner for.
     """
@@ -550,12 +550,17 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
             return 4, "waits on " + ", ".join(waits_on[p.rel])
         return 3, "can start now"
 
+    import prompt_morning as pm
+
+    today = pm.day_of(view.now)
     rows = []
     for p in live:
         st = status[p.rel]
         if st in _CLOSED or st == "running" or (module and p.module != module):
             continue
         tier, why = tier_why(p, st)
+        lane, lane_why = pm.lane(p, st, today)  # CC29 Do 5: fix tasks, then today's proof sweep, then the rest
+        why = lane_why or why
         count = blocks.get((p.module, (p.id or "").lower()), 0)
         raw = str(p.meta.get("priority") or "").strip()
         priority = raw.lower() if raw.lower() in _PRIORITY else ""
@@ -563,8 +568,8 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
         notes += [f"blocks {count}"] if count else []
         notes += [f"priority {raw!r} ignored"] if raw and not priority else []
         rows.append(({"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": st, "title": p.title,
-                      "tier": tier, "blocks": count, "priority": priority, "why": " · ".join([*notes, why])},
-                     (_PRIORITY.get(priority, 1), tier, -count, str(p.meta.get("updated") or ""), p.module,
+                      "tier": tier, "lane": lane, "blocks": count, "priority": priority, "why": " · ".join([*notes, why])},
+                     (lane, _PRIORITY.get(priority, 1), tier, -count, str(p.meta.get("updated") or ""), p.module,
                       pc._order_key(p.order), p.name)))
     rows.sort(key=lambda r: r[1])
     running = sum(1 for p in live if status[p.rel] == "running" and not (module and p.module != module))

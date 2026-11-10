@@ -148,6 +148,24 @@ def load_development_context(source):
     return "\n".join(context_parts)
 
 
+MORNING_SOURCES = ("startup", "clear")  # CC29 Do 6: a resumed session already has its prompt
+MORNING_TIMEOUT_S = 5
+
+
+def morning_summary(source):
+    """CC29 Do 6: the morning summary + top 3 to claim (`command_center.py morning --summary`), or "" on any
+    failure or after the time budget: a session start never waits on it or fails because of it."""
+    if source not in MORNING_SOURCES or os.environ.get("CC_MORNING_SUMMARY", "1") == "0":
+        return ""
+    script = Path(__file__).resolve().parent.parent.parent / "scripts" / "command_center.py"
+    try:
+        out = subprocess.run([sys.executable, str(script), "morning", "--summary"], capture_output=True, text=True,
+                             timeout=MORNING_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
 def main():
     try:
         # Parse command line arguments
@@ -169,9 +187,11 @@ def main():
         # Log the session start event
         log_session_start(input_data)
         
+        morning = morning_summary(source)
+
         # Load development context if requested
-        if args.load_context:
-            context = load_development_context(source)
+        if args.load_context or morning:
+            context = "\n\n".join(x for x in (load_development_context(source) if args.load_context else "", morning) if x)
             if context:
                 # Using JSON output to add context
                 output = {

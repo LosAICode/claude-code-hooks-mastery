@@ -27,6 +27,8 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py deploy-run --owner-ok "<quote>" [--only STEP] [--dry-run]  # the restarts, proven
     python3 scripts/command_center.py proofs [--module M] [--json]       # deployed prompts and what proves them, free first
     python3 scripts/command_center.py next [--parallel] [--json]         # pending prompts that can start now, and why not the rest
+    python3 scripts/command_center.py proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]  # today's generated proof sweep (CC29)
+    python3 scripts/command_center.py morning [--date D] [--write | --summary]  # the morning report / session-start text (CC29)
     python3 scripts/command_center.py migrate [--module M] [--dry-run] [--force]
     python3 scripts/command_center.py hold <module/ID> --owner "<quote>" [--no-commit]  # deploy-ready WAITs, deploy-run refuses
     python3 scripts/command_center.py unhold <module/ID> [--no-commit]
@@ -721,7 +723,8 @@ def view_sections(view: View) -> dict[str, Any]:
     return {
         "header": {"lines": header_lines(view, items, counts, queue, today_cost), "deploy": deploy_line(view),
                    "plan": usage["line"] if usage else None,
-                   "disk": disk_header(rep, view.now, hyg) if rep else ("Disk · " + " · ".join(hyg) if hyg else None)},
+                   "disk": disk_header(rep, view.now, hyg) if rep else ("Disk · " + " · ".join(hyg) if hyg else None),
+                   "morning": morning_header(view)},
         "needs_you": items,
         "proof_total": proof_total(open_requests(view)),
         "sessions": rows,
@@ -794,7 +797,7 @@ def render_terminal(view: View) -> str:
     s = view_sections(view)
     mod_w, ref_w = col_widths(view)
     lines = list(s["header"]["lines"])
-    lines += [x for x in (s["header"]["deploy"], s["header"]["plan"], s["header"]["disk"]) if x]
+    lines += [x for x in (s["header"]["deploy"], s["header"]["plan"], s["header"]["disk"], s["header"].get("morning")) if x]
     lines += needs_you_lines(s["needs_you"], ref_w, s["proof_total"])
     if s["sessions"]:
         lines += ["", "Sessions"] + [session_line(r) for r in s["sessions"]]
@@ -1206,7 +1209,7 @@ def render_html(view: View) -> str:
     s = view_sections(view)
     hdr = s["header"]
     stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    chip_lines = hdr["lines"][1:] + [x for x in (hdr["deploy"], hdr["plan"], hdr["disk"]) if x]
+    chip_lines = hdr["lines"][1:] + [x for x in (hdr["deploy"], hdr["plan"], hdr["disk"], hdr.get("morning")) if x]
     chips = "".join(f"<span class='chip{' warn' if ('WAIT' in x or '⚠' in x) else ''}'>{e(x)}</span>" for x in chip_lines)
     cards: list[str] = []
 
@@ -1257,7 +1260,7 @@ def render_html(view: View) -> str:
     if q["proofs_owed"]:
         n = q["proofs_owed"]
         parts.append(f"<h3>Proofs owed</h3><p>{n} deployed prompt{'s' if n != 1 else ''} (<code>proofs</code>)</p>"
-                     + (_h_table([f"<tr><td>{_h_prompt(r['prompt'], r['module'])}</td><td>{r['days']} d</td>"
+                     + (_h_table([f"<tr><td>{e(r['module'])} <b>{e(r['prompt'])}</b></td><td>{r['days']} d</td>"
                                   f"<td>{e(r['proof'])}</td></tr>" for r in q.get("owed") or []])
                         if q.get("owed") else ""))
     if q["disk"]["groups"]:
@@ -1384,7 +1387,18 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
         cleanup_after(view, p)
     if args.comment or args.close:
         return post_progress(view, p, args)
+    if auto_comment(p.status, args.status, getattr(args, "no_comment", False)):
+        post_progress(view, p, args)  # CC29 Do 7: a failed post says so and never fails the status change
     return 0
+
+
+AUTO_COMMENT = ("on-main", "deployed", "done")  # CC29 Do 7 (`ready` was dropped by the owner 11-09 22:50)
+
+
+def auto_comment(old: str | None, new: str, no_comment: bool = False) -> bool:
+    """One issue comment per stage reached: on-main, deployed, done. Not on a re-set of the same status, not with
+    ``--no-comment``, not while ``CC_AUTO_COMMENT=0`` (the tests' default: they never post to GitHub)."""
+    return new in AUTO_COMMENT and old != new and not no_comment and os.environ.get("CC_AUTO_COMMENT", "1") != "0"
 
 
 def cleanup_after(view: View, p: pc.Prompt, dry_run: bool = False) -> None:
@@ -2270,6 +2284,9 @@ def apply_live(view: View, results: list[dict[str, Any]], no_commit: bool) -> li
             continue
         applied.append(e)
         rels += [p.rel, *(pc.place(view.spec, p.rel, "deployed")[1] if view.spec.get("status_folders") else [])]
+        if auto_comment(p.status, "deployed"):  # CC29 Do 7
+            post_progress(view, p, argparse.Namespace(status="deployed", commit=None, deployed=_iso(e["live_since"]),
+                                                      notes=None, close=False))
         print(f"{p.module} {p.id or p.name}: on-main → deployed ({_hm(e['live_since'])})"
               + (f"; needs_owner cleared (\"{fit(ask, 60)}\": answered by the deploy)" if clear else ""))
     ready = applied
@@ -2796,6 +2813,100 @@ def cmd_top(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def morning_header(view: View) -> str | None:
+    """CC29: the /cc card line when today's morning report exists."""
+    import prompt_morning as pm
+
+    try:
+        return pm.header_line(view)
+    except Exception:  # noqa: BLE001 - one header line never breaks the view (a CC26 row did break --html)
+        return None
+
+
+# --- the morning: proof sweep and report (CC29) ---------------------------------------------------------------
+
+
+def _create_issue(view: View, title: str, body: str) -> str:
+    """``gh issue create``; the new issue's number, or "" (printed: create it yourself)."""
+    try:
+        out = pi.gh(str(view.spec["repo"]), "issue", "create", "--title", title, "--body", body)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"issue NOT created ({type(e).__name__}); create it yourself: {title}", file=sys.stderr)
+        return ""
+    m = re.search(r"/issues/(\d+)", out or "")
+    return m.group(1) if m else ""
+
+
+def cmd_proof_sweep(view: View, args: argparse.Namespace) -> int:
+    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` (every deployed prompt, oldest first) + its issue;
+    an older sweep still pending is superseded by it. A sweep a session has claimed is never rewritten."""
+    import prompt_morning as pm
+
+    date = args.date or pm.day_of(view.now)
+    same = next((p for p in view.prompts if pm.is_sweep(p) and pm.sweep_date(p) == date), None)
+    if same and same.status != "pending":
+        print(f"{same.rel} is {same.status}: a session has it, so it is not regenerated", file=sys.stderr)
+        return 1
+    rel = same.rel if same else pm.sweep_rel(view, date)
+    issue = str(same.meta.get("issue") or "") if same else ""
+    rows = pm.sweep_rows(view)
+    if args.dry_run:
+        print(pm.build_sweep(view, date, issue or None))
+        return 0
+    sid = pm.sweep_id(date)
+    if not issue and not args.no_issue:
+        issue = _create_issue(view, f"[Ops] {sid}: morning proof sweep {date}",
+                              f"Generated prompt `{rel}` (CC29): {len(rows)} deployed prompts to prove live, oldest first.")
+    path = Path(str(view.spec["repo"])) / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(pm.build_sweep(view, date, issue or None))
+    print(f"{'rewrote' if same else 'wrote'} {rel}: {len(rows)} deployed prompts" + (f", issue #{issue}" if issue else ", no issue"))
+    rels = [rel]
+    for old in pm.open_sweeps(view):
+        if old.rel == rel or old.status != "pending" or pm.sweep_date(old) >= date:
+            continue
+        try:
+            pc.set_status(view.spec, old.rel, "superseded", notes=f"superseded by {rel}", expect={"status": ("pending",)})
+        except (ValueError, OSError) as e:
+            print(f"{old.rel}: left alone ({e})")
+            continue
+        rels += [old.rel, *(pc.place(view.spec, old.rel, "superseded")[1] if view.spec.get("status_folders") else [])]
+        print(f"{old.module} {old.id or old.name}: pending → superseded (by {sid})")
+        olds = pi.issues_of(old.meta)
+        if olds and not args.no_issue:
+            try:
+                pi.gh(str(view.spec["repo"]), "issue", "close", str(olds[0]), "--comment",
+                      f"Superseded by {sid}" + (f" (#{issue})" if issue else "") + f": `{rel}`")
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"#{olds[0]} NOT closed ({type(e).__name__}); close it yourself", file=sys.stderr)
+    if not args.no_commit:  # a new file: a pathspec commit needs it in the index (this file only, never add -A)
+        subprocess.run(["git", "-C", str(view.spec["repo"]), "add", "--", rel], capture_output=True, timeout=20)
+    commit_change(view, ["ops"], rels, f"docs(prompts): ops {sid} proof sweep for {date} ({len(rows)} prompts)",
+                  args.no_commit)
+    return 0
+
+
+def cmd_morning(view: View, args: argparse.Namespace) -> int:
+    """CC29: the morning report (``--write`` → ``reports/morning/<date>.md``) or, with ``--summary``, the SessionStart
+    text. Reads only, but for the report file."""
+    import prompt_morning as pm
+
+    date = args.date or pm.day_of(view.now)
+    top = _top_rows(view)["top"]
+    if args.summary:
+        print(pm.session_summary(view, top, date))
+        return 0
+    text = pm.build_report(view, date, top, pm.load_nightly(date))
+    if not args.write:
+        print(text, end="")
+        return 0
+    out = pm.report_path(date)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text)
+    print(f"wrote {out}")
+    return 0
+
+
 # --- owner holds and deploy requests (CC10) ------------------------------------------------------------------
 
 
@@ -2969,6 +3080,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     s.add_argument("--no-commit", action="store_true")
     s.add_argument("--comment", action="store_true", help="post one progress comment (status + commit) to its issue")
     s.add_argument("--close", action="store_true", help="close its issue with that comment (done/skipped/superseded)")
+    s.add_argument("--no-comment", action="store_true",
+                   help="don't post the automatic issue comment (on-main, deployed and done post one each, CC29)")
     s.add_argument("--no-deploy", dest="no_deploy", metavar="WHY",
                    help="done without deployed: docs or tooling no unit runs (writes `deployed: none: WHY`)")
     s.add_argument("--keep-worktree", dest="keep_worktree", action="store_true",
@@ -3027,6 +3140,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     tp.add_argument("n", nargs="?", type=_positive_int, default=10, help="how many (default 10)")
     tp.add_argument("--module")
     tp.add_argument("--json", action="store_true")
+    ps = sub.add_parser("proof-sweep", help="write today's generated proof-sweep prompt (every deployed prompt) + its issue")
+    ps.add_argument("--date", help="YYYY-MM-DD (default today)")
+    ps.add_argument("--dry-run", action="store_true", help="print the prompt, write nothing")
+    ps.add_argument("--no-issue", action="store_true", help="create no GitHub issue")
+    ps.add_argument("--no-commit", action="store_true")
+    mo = sub.add_parser("morning", help="the morning report (prints; --write saves reports/morning/<date>.md)")
+    mo.add_argument("--date", help="YYYY-MM-DD (default today)")
+    mo.add_argument("--write", action="store_true")
+    mo.add_argument("--summary", action="store_true", help="the session-start text instead")
     ho = sub.add_parser("hold", help="the owner holds a prompt: deploy-ready WAITs on it, deploy-run refuses it")
     ho.add_argument("ref", help="module/ID, ID or file name")
     ho.add_argument("--owner", required=True, metavar="QUOTE", help="the owner's words, quoted from this session")
@@ -3078,7 +3200,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
-REFRESHING = ("set", "claim", "hold", "unhold", "request", "deploy-check", "deploy-run")
+REFRESHING = ("set", "claim", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep")
 
 
 def refreshes(args: argparse.Namespace) -> bool:
@@ -3136,6 +3258,10 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_next(view, args)
     if args.cmd == "top":
         return cmd_top(view, args)
+    if args.cmd == "proof-sweep":
+        return cmd_proof_sweep(view, args)
+    if args.cmd == "morning":
+        return cmd_morning(view, args)
     if args.cmd == "issues":
         return cmd_issues(view, args)
     if args.cmd == "audit":

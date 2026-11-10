@@ -518,6 +518,35 @@ external asset; light and dark; one column under 520 px.
   time is the longest of its unit's last 5 runs in `~/.claude/session-tracker/deploys/*.json`, else 180 s.
   `deploy-run --dry-run` prints `restart window would be N min; would tell: <names>`.
 
+## The morning: proof sweep, queue, session start, issue comments (CC29, 2026-11-09)
+
+Split by the owner on 11-09: the parts below work now; the night's fix prompts, the deploy-window results, the tidy
+step and the `ops_watch` push are CC29b (after CC27/CC28). Logic in `scripts/prompt_morning.py`.
+
+- **`proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes one generated prompt,
+  `Ops/Pending/Ops-PS<yyyymmdd>-Proof-Sweep.md` (`kind: proof-sweep`, `sweep_date:`), listing every `deployed`
+  prompt once, oldest deploy first. Each row says when it was deployed and how many days ago, whether its session was
+  gone at deploy (`proof_owed`), what it waits on the owner for (`needs_owner`), and the proof on record, or "No proof
+  written down". The rules are PS1's (the owner's 11-06 conditions verbatim, 0 credits). It creates the prompt's issue
+  (`[Ops] PS<yyyymmdd>: morning proof sweep <date>`) and commits the file with a pathspec. Run again the same day, it
+  rewrites a sweep that is still `pending` and keeps its issue; once a session has claimed it, it refuses. An older
+  sweep still `pending` becomes `superseded` (its issue closed with a pointer). The id, not the date, ends the file
+  name, because `scan()` takes a trailing `-10-29` for a dated twin of one prompt.
+- **Queue lanes** (`top`, `/cc-top`, the /cc Top 5) come before every other rule: a **fix task** (any open prompt
+  with `fix_for: "<night> <node id>"`, which CC29b's night fix prompts write), then **today's proof sweep**, then the
+  usual order. Rows carry `lane` (0, 1, 2).
+- **Session start.** `.claude/hooks/session_start.py` adds `command_center.py morning --summary` (at most 8 lines:
+  proofs owed, fix tasks, today's report, the top 3 as `run <path>`) to a new or cleared session's context. It has a
+  5 s budget and fails silently; `CC_MORNING_SUMMARY=0` turns it off.
+- **Issue comments.** `set` posts one comment to the prompt's issue on reaching `on-main`, `deployed` or `done`, and
+  `deploy-check --apply` posts one for each prompt it sets `deployed`. Nothing is posted on a re-set of the same status
+  or with `--no-comment`, and a failed post never fails the status change. Tests run with `CC_AUTO_COMMENT=0`
+  (conftest).
+- **`morning [--date D] [--write | --summary]`**: the report. `--write` saves `reports/morning/<date>.md` (hooks repo;
+  `CC_MORNING_DIR` overrides). Its sections: Night (from `/var/lib/neurogen-test/nightly/<date>.json` when it exists:
+  the verdict, then each new failure and the merge/prompt that brought it), Deploys (CC29b), Proofs owed, today's
+  sweep, and the top 5. When today's report exists, `/cc` and `--html` show a `Morning <date> · …` header line.
+
 ## Worktrees never pile up (CC15, 2026-11-02)
 
 On 11-02, 82 worktrees (20 GB) stayed forever: dirty mutation trees with no commits, trees no prompt owned, squash-landed
