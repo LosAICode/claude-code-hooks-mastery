@@ -156,7 +156,7 @@ def execute(plan: dict[str, Any], umap: dict[str, Any], repo: str, owner_ok: str
         rid = time.strftime("%Y%m%dT%H%M%S")
         path = tracker_deploys() / f"{rid}.json"
         rec: dict[str, Any] = {
-            "id": rid, "owner_ok": owner_ok, "session": pr.own_session(), "started": int(clock()),
+            "id": rid, "owner_ok": owner_ok, "session": pr.own_session() or os.environ.get("CC_DEPLOY_ACTOR"), "started": int(clock()),
             "plan": {"prompts": [f"{e['module']}/{e['id'] or e['name']}" for e in plan["prompts"]], "units": plan["units"],
                      "steps": [{"unit": s["unit"], "commands": s["commands"]} for s in plan["steps"]]},
             "steps": [], "result": None, "deployed": [], "end": None}
