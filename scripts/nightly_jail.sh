@@ -1,0 +1,47 @@
+#!/bin/bash
+# Run a command where PRODUCTION is out of reach (CC27, 2026-11-09): the pure and guarded test files at night and in
+# affected_tests.py --run. A file the classifier misses then fails harmlessly instead of booting production
+# (11-07 B4: with the vault, any create_app on this box is production).
+#
+#   network   new namespace, only `lo` (up, empty): prod Postgres/Redis on 127.0.0.1 and the internet are gone
+#   sockets   tmpfs over /var/run/postgresql (and /run/postgresql): the prod Postgres UNIX socket is gone
+#   secrets   tmpfs over /etc/neurogenserver (vault key); /dev/null over the live tree's modules/.env;
+#             DATABASE_URL, REDIS_URL, VAULT_KEY_PATH, VAULT_FILE_PATH, CELERY_BROKER_URL unset
+#
+# Lighter than run_sandboxed_tests.sh (no throwaway Postgres, no overlay): for files that need no database.
+#
+#   nightly_jail.sh -- CMD ARGS...      run CMD inside
+#   nightly_jail.sh --selfcheck         prove the isolation (exit 0 = isolated), run nothing else
+set -euo pipefail
+LIVE=/opt/neurogenserver
+
+if [[ ${1:-} == --inner ]]; then
+    shift
+    ip link set lo up 2>/dev/null || true
+    mount -t tmpfs -o size=1m,mode=700 tmpfs /etc/neurogenserver
+    for d in /var/run/postgresql /run/postgresql; do
+        [[ -d $d ]] && mount -t tmpfs -o size=1m tmpfs "$d" 2>/dev/null || true
+    done
+    [[ -e $LIVE/modules/.env ]] && mount --bind /dev/null "$LIVE/modules/.env"
+    unset DATABASE_URL REDIS_URL VAULT_KEY_PATH VAULT_FILE_PATH CELERY_BROKER_URL CELERY_RESULT_BACKEND SQLALCHEMY_DATABASE_URI
+    if [[ ${1:-} == --selfcheck ]]; then
+        ok=1
+        say() { echo "jail: $*"; }
+        if [[ -e /etc/neurogenserver/vault.key ]]; then say "✗ vault key visible"; ok=0; else say "✓ vault key hidden"; fi
+        if [[ -S /var/run/postgresql/.s.PGSQL.5432 ]]; then say "✗ prod Postgres socket visible"; ok=0; else say "✓ no Postgres socket"; fi
+        for port in 5432 6379; do
+            if timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then say "✗ 127.0.0.1:$port reachable"; ok=0
+            else say "✓ 127.0.0.1:$port refused"; fi
+        done
+        if timeout 3 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null; then say "✗ internet reachable"; ok=0; else say "✓ no internet"; fi
+        if [[ -s $LIVE/modules/.env ]]; then say "✗ live modules/.env readable"; ok=0; else say "✓ live modules/.env empty"; fi
+        [[ $ok -eq 1 ]] && { say "SELFCHECK OK"; exit 0; }
+        say "SELFCHECK FAIL"; exit 1
+    fi
+    [[ ${1:-} == -- ]] && shift
+    exec "$@"
+fi
+
+[[ $EUID -eq 0 ]] || { echo "nightly_jail.sh: run as root (namespaces)"; exit 2; }
+[[ $# -gt 0 ]] || { sed -n '2,16p' "$0"; exit 2; }
+exec unshare --net --mount --propagation private bash "$0" --inner "$@"
