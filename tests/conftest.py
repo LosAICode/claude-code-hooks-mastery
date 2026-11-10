@@ -21,6 +21,12 @@ PINNED_TZ = os.environ["TZ"]
 
 
 @pytest.fixture(autouse=True)
+def no_auto_comment(monkeypatch):
+    """CC29 Do 7: ``set`` posts an issue comment on on-main/deployed/done; no test posts to GitHub unless it asks."""
+    monkeypatch.setenv("CC_AUTO_COMMENT", "0")
+
+
+@pytest.fixture(autouse=True)
 def pinned_tz():
     """Back to the pinned zone after a test that switched it (``use_tz``)."""
     old = PINNED_TZ
