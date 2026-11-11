@@ -53,6 +53,10 @@ REPORT_DIR = HOOKS / 'reports' / 'nightly'
 LOCK = '/run/lock/neurogen-nightly.lock'
 WAVE_LOCK = '/run/lock/neurogen-wave-sandbox.lock'
 JAIL = HOOKS / 'scripts' / 'nightly_jail.sh'
+# The jail has no network and the night's TMPDIR is empty, so tiktoken (AG2 token counts) cannot fetch its encodings:
+# the jail points TIKTOKEN_CACHE_DIR here and the night fills it first, outside the jail (NF20261110e, #991).
+TIKTOKEN_CACHE = Path('/var/lib/neurogen-test/tiktoken-cache')
+TIKTOKEN_ENCODINGS = ('cl100k_base', 'o200k_base')
 MEMINFO = '/proc/meminfo'
 MIN_FREE_GB = 4
 TWO_CHUNKS_MB = 3072
@@ -432,6 +436,22 @@ class Night:
             touch[s['merge']] = set(at.select(root, changed, graph=graph)['selected'])
         return touch
 
+    def warm_tiktoken(self, root: Path) -> bool:
+        """Fill TIKTOKEN_CACHE outside the jail (network on); cached files make it a no-op. Best effort: a failure
+        is logged and AG2's token-count tests then fail inside the jail, as on 2026-11-10."""
+        TIKTOKEN_CACHE.mkdir(parents=True, exist_ok=True)
+        code = f'import tiktoken; [tiktoken.get_encoding(n) for n in {TIKTOKEN_ENCODINGS!r}]'
+        try:
+            res = subprocess.run([str(root / 'venv' / 'bin' / 'python'), '-c', code], capture_output=True, text=True,
+                                 env={**os.environ, 'TIKTOKEN_CACHE_DIR': str(TIKTOKEN_CACHE)}, timeout=120,
+                                 check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.log(f'tiktoken cache warm-up failed: {type(e).__name__}')
+            return False
+        if res.returncode != 0:
+            self.log(f'tiktoken cache warm-up failed: {res.stderr.strip()[-300:]}')
+        return res.returncode == 0
+
     def jail_ok(self) -> tuple[bool, str]:
         sel = subprocess.run([str(JAIL), '--selfcheck'], capture_output=True, text=True, check=False)
         return sel.returncode == 0, sel.stdout[-500:]
@@ -479,6 +499,7 @@ class Night:
             if self.dry:
                 self.night['dry_run'] = True
                 return self.finish()
+            self.warm_tiktoken(root)
             ok, out = self.jail_ok()
             if not ok:
                 self.night['unfinished'].append('jail self-check failed: pure suite not run\n' + out)
