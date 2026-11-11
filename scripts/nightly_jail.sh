@@ -26,9 +26,15 @@ if [[ ${1:-} == --inner ]]; then
     done
     [[ -e $LIVE/modules/.env ]] && mount --bind /dev/null "$LIVE/modules/.env"
     unset DATABASE_URL REDIS_URL VAULT_KEY_PATH VAULT_FILE_PATH CELERY_BROKER_URL CELERY_RESULT_BACKEND SQLALCHEMY_DATABASE_URI
+    # No network in here: tiktoken (AG2 token counts) reads its encodings from a cache filled outside (nightly.py
+    # warm_tiktoken); its default, $TMPDIR/data-gym-cache, is empty under the night's TMPDIR (NF20261110e, #991).
+    export TIKTOKEN_CACHE_DIR=${TIKTOKEN_CACHE_DIR:-/var/lib/neurogen-test/tiktoken-cache}
     if [[ ${1:-} == --selfcheck ]]; then
         ok=1
         say() { echo "jail: $*"; }
+        # informational: a cold cache fails only the AG2 token-count tests, not the isolation
+        if [[ -n $(ls -A "$TIKTOKEN_CACHE_DIR" 2>/dev/null) ]]; then say "✓ tiktoken cache $TIKTOKEN_CACHE_DIR"
+        else say "! tiktoken cache $TIKTOKEN_CACHE_DIR empty (AG2 token-count tests will fail)"; fi
         if [[ -e /etc/neurogenserver/vault.key ]]; then say "✗ vault key visible"; ok=0; else say "✓ vault key hidden"; fi
         if [[ -S /var/run/postgresql/.s.PGSQL.5432 ]]; then say "✗ prod Postgres socket visible"; ok=0; else say "✓ no Postgres socket"; fi
         for port in 5432 6379; do
