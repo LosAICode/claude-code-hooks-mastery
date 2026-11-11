@@ -66,6 +66,16 @@ PURE_ENV = {'NEUROGEN_SKIP_EVENTLET_MONKEYPATCH': '1', 'NEUROGEN_TEST_NO_SHARED_
 
 # --- pure decisions (unit-tested) ---------------------------------------------------------------------------------
 
+def full_path(path: str) -> str:
+    """``path`` with /usr/local/sbin and /usr/local/bin in front when missing (NF20261110ac, 2026-11-11).
+
+    The 21:00 cron runs with PATH=/usr/bin:/bin, where cPanel's ``php`` is php-cgi: it prints a Content-type
+    header before the output, so the PHP harness tests failed only at night. /usr/local/bin holds the CLI."""
+    parts = [p for p in (path or '').split(':') if p]
+    missing = [p for p in ('/usr/local/sbin', '/usr/local/bin') if p not in parts]
+    return ':'.join(missing + parts)
+
+
 def deadline_for(start: datetime, hhmm: str = DEFAULT_DEADLINE) -> datetime:
     """The next ``hhmm`` after ``start`` (a night started at 21:00 ends by 07:00 the next morning)."""
     h, m = (int(x) for x in hhmm.split(':'))
@@ -562,6 +572,7 @@ def main(argv=None) -> int:
     t.add_argument('--ref', default='main', help='the commit to test (a scratch night only; real nights test main)')
     t.add_argument('--since', help='trace merges after this commit (default: the last finished night\'s main)')
     a = ap.parse_args(argv)
+    os.environ['PATH'] = full_path(os.environ.get('PATH', ''))  # cron's PATH finds the CGI php (NF20261110ac)
     if os.geteuid() != 0:
         print('nightly.py: run as root (the jail and the sandbox need namespaces)', file=sys.stderr)
         return 2
