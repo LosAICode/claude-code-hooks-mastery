@@ -71,13 +71,17 @@ PURE_ENV = {'NEUROGEN_SKIP_EVENTLET_MONKEYPATCH': '1', 'NEUROGEN_TEST_NO_SHARED_
 # --- pure decisions (unit-tested) ---------------------------------------------------------------------------------
 
 def full_path(path: str) -> str:
-    """``path`` with /usr/local/sbin and /usr/local/bin in front when missing (NF20261110ac, 2026-11-11).
+    """``path`` with /usr/local/sbin and /usr/local/bin in front and /usr/sbin and /sbin at the end, when missing.
 
     The 21:00 cron runs with PATH=/usr/bin:/bin, where cPanel's ``php`` is php-cgi: it prints a Content-type
-    header before the output, so the PHP harness tests failed only at night. /usr/local/bin holds the CLI."""
+    header before the output, so the PHP harness tests failed only at night. /usr/local/bin holds the CLI
+    (NF20261110ac, 2026-11-11). /usr/sbin holds ``ip`` and ``runuser``: without it the sandbox died at
+    ``ip link set lo up`` and no full-app file ran at night 11-10..11-12 (CC31). Appended, so no name that
+    resolved before resolves anew."""
     parts = [p for p in (path or '').split(':') if p]
-    missing = [p for p in ('/usr/local/sbin', '/usr/local/bin') if p not in parts]
-    return ':'.join(missing + parts)
+    front = [p for p in ('/usr/local/sbin', '/usr/local/bin') if p not in parts]
+    back = [p for p in ('/usr/sbin', '/sbin') if p not in parts]
+    return ':'.join(front + parts + back)
 
 
 def deadline_for(start: datetime, hhmm: str = DEFAULT_DEADLINE) -> datetime:
@@ -325,16 +329,19 @@ class Night:
         sbx = self.tree(f'sbx-nightly-{self.date}-{tag}', root_sha, venv=False)
         cmd = ['flock', '-w', str(max(60, self.left() - 1800)), WAVE_LOCK,
                str(self.repo / 'scripts' / 'run_sandboxed_tests.sh'), f'--root={sbx}', *files]
+        rc = None
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(60, self.left()), check=False)
-            stdout = proc.stdout
-        except subprocess.TimeoutExpired as e:
-            stdout = e.stdout if isinstance(e.stdout, str) else ''
+            stdout, stderr, rc = proc.stdout, proc.stderr, proc.returncode
+        except subprocess.TimeoutExpired as e:  # on POSIX its output is bytes even with text=True
+            stdout, stderr = (x.decode('utf-8', 'replace') if isinstance(x, bytes) else x for x in (e.stdout, e.stderr))
             self.night['unfinished'].append(f'sandbox ({tag}): stopped at the deadline')
-        (self.work / f'sandbox-{tag}.log').write_text(stdout or '')
+        # CC31: stderr too, so a failure names itself (an `ip: command not found` was lost for three nights)
+        (self.work / f'sandbox-{tag}.log').write_text((stdout or '') + '\n--- stderr ---\n' + (stderr or ''))
         path = parse_results_path(stdout or '')
         if not path or not Path(path).is_file():
-            self.night['unfinished'].append(f'sandbox ({tag}): no results (see {self.work}/sandbox-{tag}.log)')
+            code = f', exit {rc}' if rc else ''
+            self.night['unfinished'].append(f'sandbox ({tag}): no results{code} (see {self.work}/sandbox-{tag}.log)')
             return []
         return json.loads(Path(path).read_text()).get('results') or []
 
