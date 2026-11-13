@@ -121,12 +121,13 @@ def test_report_only_by_construction():
 
 
 # NF20261110ac: cron's PATH is /usr/bin:/bin, where cPanel's `php` is php-cgi (prints a Content-type header first).
+# CC31: it has no /usr/sbin either (`ip`, `runuser`: the sandbox died at once); appended, so no name resolves anew.
 @pytest.mark.parametrize('given,want', [
-    ('/usr/bin:/bin', '/usr/local/sbin:/usr/local/bin:/usr/bin:/bin'),
-    ('', '/usr/local/sbin:/usr/local/bin'),
+    ('/usr/bin:/bin', '/usr/local/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'),
+    ('', '/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin'),
     ('/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/bin',
      '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/bin'),
-    ('/root/bin:/usr/local/bin:/usr/bin', '/usr/local/sbin:/root/bin:/usr/local/bin:/usr/bin'),
+    ('/root/bin:/usr/local/bin:/usr/bin', '/usr/local/sbin:/root/bin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin'),
 ])
 def test_the_night_puts_usr_local_ahead_of_crons_path(given, want):
     assert nt.full_path(given) == want
