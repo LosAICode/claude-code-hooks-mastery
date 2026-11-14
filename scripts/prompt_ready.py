@@ -6,6 +6,9 @@ memory, locks, merge state, dirty modules/, deploy-plan, unit start times). The 
 
 - ``min_available_mb``: ``MemAvailable`` floor (10-31 01:14: two suites at once OOM-killed ``-celery``).
 - ``locks``: lock files a running job holds (``flock -n <f> true``: exit 1 = held; a missing file is free).
+- ``queue_locks``: lock files a deploy reports and never waits on (CC36, owner 11-13: the sandbox wave lock). The
+  check names the holder (its sandbox prompt, session, pid) and how many runs queue; deploy-run takes the lock
+  if it is free, else restarts with the memory floor checked before each step.
 - ``merge_state``: no merge or rebase half done in the live tree.
 - ``dirty_units``: no uncommitted file a unit (or the merge) would load.
 - ``migration_chain``: each migration to apply chains from prod's ``alembic_version`` or another shipped one, and
@@ -124,18 +127,88 @@ def memory(min_mb: int, meminfo: str | None = None) -> dict[str, Any]:
     return _check("memory", mb >= int(min_mb), f"{mb} MB available" + ("" if mb >= int(min_mb) else f", needs {min_mb}"))
 
 
+def _held(f: str, run: Any = subprocess.run) -> bool:
+    if not os.path.exists(f):  # nobody holds a lock file that is not there (and flock would create it)
+        return False
+    try:
+        return run(["flock", "-n", f, "true"], capture_output=True, text=True, timeout=10).returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
 def locks(files: list[str], run: Any = subprocess.run) -> dict[str, Any]:
-    held = []
-    for f in files:
-        if not os.path.exists(f):  # nobody holds a lock file that is not there (and flock would create it)
-            continue
-        try:
-            rc = run(["flock", "-n", f, "true"], capture_output=True, text=True, timeout=10).returncode
-        except (OSError, subprocess.SubprocessError):
-            rc = 1
-        if rc != 0:
-            held.append(f)
+    held = [f for f in files if _held(f, run)]
     return _check("locks", not held, f"held: {', '.join(held)}" if held else "")
+
+
+_SBX_ROOT = re.compile(r"--root=\S*?/sbx-(\S+?)-\d+(?:\s|$)")
+
+
+def _cmdline(pid: int) -> str | None:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _session_of(pid: int) -> str | None:
+    """The Claude Code session ``pid`` runs under: the first ancestor (or itself) that is a session's process."""
+    by_pid = {_int(d.get("pid")): str(d["sessionId"]) for d in pc.claude_sessions() if d.get("sessionId")}
+    return next((by_pid[p] for p in [pid, *_ancestors(pid)] if p in by_pid), None)
+
+
+def _who(pid: int, cmdline: Any, session_of: Any) -> dict[str, Any]:
+    cmd = cmdline(pid) or ""
+    m = _SBX_ROOT.search(cmd)
+    sid = session_of(pid)
+    return {"pid": pid, "prompt": m.group(1) if m else (cmd.split()[0].rsplit("/", 1)[-1] if cmd else None),
+            "session": sid[:8] if sid else None}
+
+
+def lock_queue(path: str, run: Any = subprocess.run, cmdline: Any = _cmdline, session_of: Any = _session_of
+               ) -> dict[str, Any]:
+    """CC36 Do 2: ``{holder: {pid, prompt, session} | None, waiters: [...]}`` for one lock file, from ``lslocks``
+    (a waiter's MODE ends in ``*`` and names its BLOCKER; the holder's does not). Newest waiter first, as lslocks
+    lists them. Empty when lslocks is missing or fails."""
+    try:
+        p = run(["lslocks", "-n", "-o", "PID,BLOCKER,MODE,PATH"], capture_output=True, text=True, timeout=10)
+        rows = p.stdout.splitlines() if p.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        rows = []
+    holder, waiters = None, []
+    for line in rows:
+        parts = line.split()
+        if len(parts) < 3 or parts[-1] != path or not parts[0].isdigit():
+            continue
+        pid, waiting = int(parts[0]), parts[-2].endswith("*")
+        if waiting:
+            waiters.append(_who(pid, cmdline, session_of))
+        elif holder is None:
+            holder = _who(pid, cmdline, session_of)
+    return {"holder": holder, "waiters": waiters}
+
+
+def _label(w: dict[str, Any]) -> str:
+    return f"{w.get('prompt') or 'pid ' + str(w['pid'])} (" + ", ".join(
+        x for x in (w.get("session"), f"pid {w['pid']}") if x) + ")"
+
+
+def queue_check(files: list[str], run: Any = subprocess.run, cmdline: Any = _cmdline, session_of: Any = _session_of
+                ) -> dict[str, Any]:
+    """CC36 (owner 11-13): the sandbox lock never makes a deploy WAIT; this says who holds it and how many runs
+    queue (``held by security-L28 (eeee5555, pid 31) · 2 sandbox runs queued: crm-CRM2, nightly``)."""
+    parts, out = [], {"holder": None, "waiters": [], "path": None}
+    for f in files:
+        if not _held(f, run):
+            continue
+        q = lock_queue(f, run, cmdline, session_of)
+        n = len(q["waiters"])
+        names = ", ".join(w.get("prompt") or f"pid {w['pid']}" for w in q["waiters"][:6]) + (", …" if n > 6 else "")
+        parts.append(f"held by {_label(q['holder']) if q['holder'] else 'another process'} · "
+                     f"{n} sandbox run{'' if n == 1 else 's'} queued" + (f": {names}" if n else ""))
+        if out["path"] is None:
+            out = {**q, "path": f}
+    return {**_check("sandbox lock", True, "; ".join(parts) or "free"), **out}
 
 
 def merge_state(repo: str, run: Any = subprocess.run) -> dict[str, Any]:
@@ -394,6 +467,8 @@ def ready(view: Any, umap: dict[str, Any], plan: dict[str, Any], prod: list[str]
     if opt.get("min_available_mb"):
         out.append(memory(int(opt["min_available_mb"]), meminfo))
     out.append(locks([str(f) for f in opt.get("locks") or []], run))
+    if opt.get("queue_locks"):
+        out.append(queue_check([str(f) for f in opt["queue_locks"]], run))
     if opt.get("merge_state"):
         out.append(merge_state(repo, run))
     if opt.get("dirty_units"):
@@ -424,6 +499,8 @@ def cheap(umap: dict[str, Any], repo: str, run: Any = subprocess.run, meminfo: s
     else:
         out.append(_check("deploy freeze", True))
     out.append(locks([str(f) for f in opt.get("locks") or []], run))
+    if opt.get("queue_locks"):
+        out.append(queue_check([str(f) for f in opt["queue_locks"]], run))
     if opt.get("merge_state"):
         out.append(merge_state(repo, run))
     if opt.get("min_available_mb"):

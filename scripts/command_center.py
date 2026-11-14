@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import html
 import json
 import os
@@ -392,19 +393,30 @@ def request_facts(r: dict[str, Any]) -> str:
     """CC20: ``verify PASS · proof 0.05 cr`` (what the owner needs before an OK); a request from before CC20 says so."""
     v = r.get("verify")
     c = r.get("proof_cost")
+    big = " (over 5 cr: needs its own owner OK)" if _is_cost(c) and float(c) > OWN_OK_CREDITS else ""
     return " · ".join((f"verify {v}" if v else "verify not given",
-                       f"proof {_cost(c)} cr" if _is_cost(c) else "proof cost not given"))
+                       f"proof {_cost(c)} cr{big}" if _is_cost(c) else "proof cost not given"))
+
+
+OWN_OK_CREDITS = 5  # CC36 Do 6: a proof dearer than this is a separate build or run: it needs its own owner OK
 
 
 def proof_total(rows: list[dict[str, Any]]) -> str | None:
-    """CC20 Do 3: ``proofs: 4, 0.05 credits in all`` over the queued requests (None when there are none)."""
+    """CC20 Do 3: ``proofs: 4, 0.05 credits in all`` over the queued requests (None when there are none). CC36 Do 6:
+    one proof per prompt (its latest request), and a cost over 5 credits is not this deploy's proof: it is left out
+    of the sum and named (``<prompt> 51 cr: needs its own owner OK``)."""
     if not rows:
         return None
-    costs = [r.get("proof_cost") for r in rows]
-    known = [float(c) for c in costs if _is_cost(c)]
-    missing = len(costs) - len(known)
-    return (f"proofs: {len(rows)}, {_cost(sum(known))} credits in all"
-            + (f", {missing} without a cost" if missing else ""))
+    latest: dict[Any, dict[str, Any]] = {}
+    for i, r in sorted(enumerate(rows), key=lambda ir: str(ir[1].get("id") or "")):
+        latest[r.get("prompt") or r.get("id") or f"#{i}"] = r
+    costs = [(k, r.get("proof_cost")) for k, r in latest.items()]
+    big = [(k, float(c)) for k, c in costs if _is_cost(c) and float(c) > OWN_OK_CREDITS]
+    known = [float(c) for _, c in costs if _is_cost(c) and float(c) <= OWN_OK_CREDITS]
+    missing = sum(1 for _, c in costs if not _is_cost(c))
+    return (f"proofs: {len(latest)}, {_cost(sum(known))} credits in all"
+            + (f", {missing} without a cost" if missing else "")
+            + "".join(f"; {k} {_cost(c)} cr: needs its own owner OK" for k, c in big))
 
 
 def request_lines(queued: list[dict[str, Any]], req: dict[str, Any] | None) -> list[str]:
@@ -987,9 +999,13 @@ def deploy_line(view: View) -> str | None:
         return None
     if umap is None:
         return None
-    ok, waits = pr.verdict(pr.cheap(umap, str(view.spec["repo"])))
+    checks = pr.cheap(umap, str(view.spec["repo"]))
+    ok, waits = pr.verdict(checks)
     last = prun.last_deploy()
-    return ("Deploy: OK" if ok else f"Deploy: WAIT ({waits[0]})") + (
+    q = next((c for c in checks if c["name"] == "sandbox lock" and c.get("path")), None)
+    queue = (f" · sandbox lock held by {(q.get('holder') or {}).get('prompt') or 'another process'}, "
+             f"{len(q.get('waiters') or [])} queued" if q else "")
+    return ("Deploy: OK" if ok else f"Deploy: WAIT ({waits[0]})") + queue + (
         f" · last deploy {age(view.now - last)} ago" if last else " · last deploy never")
 
 
@@ -2762,8 +2778,8 @@ def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WIND
     return path
 
 
-def close_window(view: View, path: str | None, done: bool) -> None:
-    """Remove the window (also when a step failed) and tell every live session."""
+def close_window(view: View, path: str | None, done: bool, word: str | None = None) -> None:
+    """Remove the window and tell every live session (CC36: deploy-run keeps it open while plan steps remain)."""
     if path is None:
         return
     try:
@@ -2772,7 +2788,7 @@ def close_window(view: View, path: str | None, done: bool) -> None:
         pass
     except OSError as e:
         print(f"restart window NOT removed ({e}): remove {path} by hand; it expires by itself", file=sys.stderr)
-    word = "deploy done" if done else "deploy stopped (a step failed); window closed"
+    word = word or ("deploy done" if done else "deploy stopped (a step failed); window closed")
     print("")
     for who in _live_others(view):
         print(f"Tell: {who} · {word}: commits to main are open again")
@@ -3072,11 +3088,77 @@ def cmd_deploy_ready(view: View, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _remaining_steps(view: View, args: argparse.Namespace) -> list[dict[str, Any]]:
+    """The plan's steps not yet live (rebuilt from the units' start times); [] when the plan is unreadable."""
+    try:
+        got = _build_plan(view, args)
+    except Exception as e:  # noqa: BLE001 - called from a finally: never hide the run's own error
+        print(f"remaining steps unreadable ({type(e).__name__}): the window closes", file=sys.stderr)
+        return []
+    return list(got[0]["steps"]) if got else []
+
+
+def _steps_text(steps: list[dict[str, Any]]) -> str:
+    n = len(steps)
+    return f"{n} step{' remains' if n == 1 else 's remain'} ({', '.join(st['unit'] for st in steps)})"
+
+
+def _end_window(view: View, args: argparse.Namespace, path: str | None, code: int, rerun: str, me: str) -> None:
+    """CC36 Do 4: after ``--only`` or a failed step, the window stays open while plan steps remain (a rerun runs
+    only those); after the last step it closes with "deploy done"."""
+    if path is None:
+        return
+    left = _remaining_steps(view, args) if (args.only or code) else []
+    if not left:
+        close_window(view, path, done=code == 0)
+        return
+    minutes = window_minutes({"steps": left})
+    until = datetime.fromtimestamp(time.time() + minutes * 60).astimezone()
+    try:
+        win = json.loads(Path(path).read_text())
+        win["expires"] = until.isoformat(timespec="seconds")
+        tmp = f"{path}.{os.getpid()}.tmp"
+        Path(tmp).write_text(json.dumps(win))
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass  # it still expires by itself
+    print(f"\nwindow stays open until {until:%H:%M}: {_steps_text(left)}; rerun `{rerun}` or "
+          f"`{me} deploy-run --close-window`")
+
+
+def _close_window_cmd(view: View, args: argparse.Namespace) -> int:
+    path = str(view.spec.get("restart_window") or "")
+    if not path or not os.path.exists(path):
+        print("no restart window open")
+        return 0
+    left = _remaining_steps(view, args)
+    close_window(view, path, done=not left,
+                 word=None if not left else f"restart window closed by hand ({_steps_text(left)} not run)")
+    print("restart window closed" + (f": {_steps_text(left)} not run" if left else ": deploy done"))
+    return 0
+
+
+def _take_lock(path: str) -> Any:
+    """CC36 Do 3: the sandbox lock, taken if free (never waited on): the open file holding it, or None."""
+    try:
+        fh = open(path, "a")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
 def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     """The plan's restarts, step by step, each proven (prompt_run.py). Owner-OK only; stops on WAIT or migrations."""
     import prompt_ready as pr
     import prompt_run as prun
 
+    if getattr(args, "close_window", False):
+        return _close_window_cmd(view, args)
     owner_ok = (args.owner_ok or "").strip()
     if not owner_ok:
         print('deploy-run needs --owner-ok "<the owner\'s words>": it quotes the owner\'s OK in this session, never a '
@@ -3098,12 +3180,18 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     print("\n".join(_ready_lines(checks)))
     todo = [m for m in plan["migrations"] if not m["applied_at_boot"] and not m["in_prod"]]
     me = f"python3 {Path(__file__).resolve()}"
-    rerun = f"{me} deploy-run --owner-ok {json.dumps(owner_ok)}" + (f" --only {args.only}" if args.only else "")
+    rerun = f"{me} deploy-run --owner-ok {json.dumps(owner_ok)}"
+    opt = pr.options(umap)
+    sbx = str((opt.get("queue_locks") or [""])[0])
+    sbx_now = next((c["detail"] for c in checks if c["name"] == "sandbox lock"), "free")
     if args.dry_run:
         print("\n".join(["", *prun.dry_run_lines(plan, umap)]))
         if plan["steps"]:
             print(f"\nrestart window would be {window_minutes(plan)} min; would tell: "
                   + (", ".join(_live_others(view)) or "nobody (no other live session)"))
+            if sbx:
+                print(f"would take the sandbox lock {sbx} if free (now {sbx_now}); if held, restart anyway with the "
+                      "memory floor checked before each step")
         if todo:
             print(f"\nwould stop first: {len(todo)} migrations to apply by hand ({', '.join(m['file'] for m in todo)})")
         if not ok:
@@ -3115,23 +3203,41 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     if todo:
         lines = ["", "Migrations to apply BY HAND first (deploy-run never runs one): " + str(plan["migrate"] or "")]
         lines += [f"  {m['file']}  ({m['module']} {m['id']}, {m['sha']})" for m in todo]
-        lines += ["", f"Then rerun: {rerun}"]
+        lines += ["", f"Then rerun: {rerun}" + (f" --only {args.only}" if args.only else "")]
         print("\n".join(lines))
         return 3
     if not plan["steps"]:
         print("\nnothing to restart: every needed unit already runs these commits")
         return _deploy_run_tail(view, args, umap, None)
+    held = _take_lock(sbx) if sbx else None
+    before = None
+    if sbx and held is not None:
+        print(f"\nsandbox lock taken ({sbx}): no new sandbox starts during this restart")
+    elif sbx:
+        who = sbx_now if sbx_now.startswith("held by") else "held by another process"
+        print(f"\nsandbox lock {who}: restarting anyway; memory floor checked before each step")
+        floor = int(opt.get("min_available_mb") or 0)
+
+        def floor_check(st: dict[str, Any]) -> str | None:
+            c = pr.memory(floor)
+            return None if c["ok"] else f"memory below the floor before {st['unit']}: {c['detail']}"
+        before = floor_check if floor else None
     window = open_window(view, owner_ok, plan["units"], window_minutes(plan))
     code = 1
     try:
         print("")
-        code, rec = prun.execute(plan, umap, str(view.spec["repo"]), owner_ok)
+        try:
+            code, rec = prun.execute(plan, umap, str(view.spec["repo"]), owner_ok, before_step=before)
+        finally:
+            if held is not None:
+                held.close()  # the sandbox lock: queued runs go on
         if code:
-            print(f"\nThen: fix it, `{me} deploy-plan`, and rerun the rest with --only <step>.")
+            print(f"\nThen: fix it, `{me} deploy-plan`, and rerun `{rerun}` (it runs only the steps not yet live; the "
+                  f"window stays open), or `{me} deploy-run --close-window` to give up.")
             return code
         return _deploy_run_tail(view, args, umap, rec)
     finally:
-        close_window(view, window, done=code == 0)
+        _end_window(view, args, window, code, rerun, me)
 
 
 def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict | None) -> int:
@@ -3684,10 +3790,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     dr.add_argument("--json", action="store_true")
     dr.add_argument("--answer", metavar="REQUEST_ID", help="record the verdict on that deploy request")
     rn = sub.add_parser("deploy-run", help="the plan's restarts, one step at a time, each proven (owner's OK only)")
-    rn.add_argument("--owner-ok", dest="owner_ok", required=True, metavar="QUOTE",
-                    help="the owner's OK, quoted from this session (never a peer's message)")
+    rn.add_argument("--owner-ok", dest="owner_ok", metavar="QUOTE",
+                    help="the owner's OK, quoted from this session (never a peer's message); every run needs it but "
+                         "--close-window")
     rn.add_argument("--only", metavar="STEP", help="one step of the plan (a unit or group name)")
     rn.add_argument("--dry-run", dest="dry_run", action="store_true", help="print every command in order; run nothing")
+    rn.add_argument("--close-window", dest="close_window", action="store_true",
+                    help="close the restart window (CC36: it stays open while plan steps remain, after --only or a failed "
+                         "step) and tell every live session; restarts nothing")
     rn.add_argument("--module")
     rn.add_argument("--no-commit", action="store_true")
     for name, text in (("inbox", "every open owner ask, oldest first, with its cost and the line to paste"),
@@ -3739,7 +3849,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     rq.add_argument("--verify", required=True, choices=("PASS", "none", "diff-only"),
                     help="/verify on what ships: PASS, none, or diff-only (CC20)")
     rq.add_argument("--proof-cost", required=True, type=_credits, metavar="CREDITS",
-                    help="what the live proof costs in credits (0 allowed) (CC20)")
+                    help="this deploy's live proof, in credits (0 allowed; a separate build or run needs its own "
+                         "owner OK, so it is not this cost) (CC20, CC36)")
     rs = sub.add_parser("requests", help="the deploy requests: open, answered, held (--all: done too)")
     rs.add_argument("--all", action="store_true")
     rs.add_argument("--json", action="store_true")
