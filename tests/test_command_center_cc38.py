@@ -21,7 +21,8 @@ def _repo(tmp_path, monkeypatch, prompts, busy_edit=None):
     umap = {**UNIT_MAP, "parallel": {"shared_units": [], "ignore": ["Documentation/**"],
                                      "ignore_mentions": ["scripts/run_tests.py"]}}
     commit_file(r, "scripts/deploy_units.json", json.dumps(umap), "map", when="2026-10-30T08:00:00")
-    for i, path in enumerate(("scripts/run_tests.py", "modules/blueprints/core/routes.py",
+    # Documentation/** is ignored: its copy of core/routes.py never makes that name ambiguous
+    for i, path in enumerate(("scripts/run_tests.py", "modules/blueprints/core/routes.py", "Documentation/old/core/routes.py",
                               "modules/templates/base.html", "modules/blueprints/templates/base.html")):
         commit_file(r, path, path, path, when=f"2026-10-30T08:00:0{i + 1}")
     for rel, meta, body in prompts:
@@ -73,6 +74,7 @@ def test_a_path_written_from_below_the_root_resolves_and_holds(tmp_path, monkeyp
           busy_edit="modules/blueprints/core/routes.py")
     held = _held(out_json(capsys, "next", "--parallel"))
     assert "L32" in held and "B1" in held["L32"] and "modules/blueprints/core/routes.py" in held["L32"]
+    assert "Documentation/old/core/routes.py" not in held["L32"]
 
 
 def test_an_ambiguous_name_is_reported_not_dropped(tmp_path, monkeypatch, capsys):

@@ -12,7 +12,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import prompt_center as pc
 import prompt_deploy as pd
@@ -414,13 +414,15 @@ def touched(p: pc.Prompt, runs: list[dict[str, Any]], repo: str, branch: str) ->
     return files
 
 
-def resolve_mentions(body: str, repo: str, root: str, tracked: list[str]) -> tuple[set[str], set[str]]:
+def resolve_mentions(body: str, repo: str, root: str, tracked: list[str],
+                     skip: Callable[[str], bool] | None = None) -> tuple[set[str], set[str]]:
     """Backticked repo paths in a prompt's body that exist, and the names that match more than one file.
 
     A bare file name counts when one tracked file has it; a path with a slash when it is a file from the root, or else
     when exactly one tracked file ends in ``/<path>`` (CC38: prompts write ``core/routes.py`` for
     ``modules/blueprints/core/routes.py``). Two or more matches are never guessed: they come back as unresolved.
-    No match (a file still to be written) and folders say nothing."""
+    No match (a file still to be written) and folders say nothing. ``skip(path)``: matches that don't count (the
+    ``parallel.ignore`` globs), dropped before counting, so a doc's copy never makes a name ambiguous."""
     by_name: dict[str, list[str]] = {}
     for f in tracked:
         by_name.setdefault(f.rsplit("/", 1)[-1], []).append(f)
@@ -436,6 +438,7 @@ def resolve_mentions(body: str, repo: str, root: str, tracked: list[str]) -> tup
             hits = [tok]
         else:
             hits = [f for f in by_name.get(tok.rsplit("/", 1)[-1], []) if f.endswith("/" + tok)]
+        hits = [h for h in hits if not (skip and skip(h))]
         if len(hits) == 1:
             out.add(hits[0])
         elif hits:
@@ -498,8 +501,8 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
         mates = [q.id or q.name for q, _, _ in busy if q.module == p.module]
         if run_last and mates:
             why.append(f"run last, and {', '.join(mates)} of {p.module} is running or on a branch")
-        named, unresolved = resolve_mentions(body, repo, root, tracked)
-        named = keep(named)  # against a busy prompt's real changes: an edit of a tool it names still holds
+        # against a busy prompt's real changes: an edit of a tool it names still holds
+        named, unresolved = resolve_mentions(body, repo, root, tracked, lambda f: any(r.fullmatch(f) for r in ignore))
         paths = keep(named, run_only)  # against another mention: naming a tool both run is no conflict
         units = units_of(paths)
         for q, files, q_units in busy:
