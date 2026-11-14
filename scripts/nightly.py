@@ -143,13 +143,26 @@ def failures(results: list[dict], kind_of: dict[str, str]) -> list[dict]:
             for r in results if r['verdict'] in BAD]
 
 
+def _suite_ran(last: dict | None, kind: str | None) -> bool:
+    """Did the last night's suite for ``kind`` produce any results? A night with no ``suites`` record counts as yes
+    (older nights); one whose sandbox ran 0 files does not (11-10..11-12 died at `ip link set lo up`)."""
+    suites = (last or {}).get('suites')
+    if not isinstance(suites, dict):
+        return True
+    suite = suites.get('sandbox' if kind == 'full' else 'pure')
+    return not isinstance(suite, dict) or bool(suite.get('files'))
+
+
 def mark_new(fails: list[dict], last: dict | None) -> list[dict]:
-    """``new_tonight`` = not failing in the last finished night (no last night: every failure is new)."""
+    """``new_tonight`` = not failing in the last finished night (no last night: every failure is new).
+    ``first_results`` = new, and the last night's suite for this file's kind produced no results at all, so the
+    file cannot be said to have passed then (NF20261113km)."""
     before = {f['file']: f for f in (last or {}).get('failures') or []}
     out = []
     for f in fails:
         old = before.get(f['file'])
         out.append({**f, 'new_tonight': old is None,
+                    'first_results': old is None and last is not None and not _suite_ran(last, f.get('kind')),
                     'since': (old.get('since') or last.get('date')) if old else None})
     return out
 
@@ -418,6 +431,9 @@ class Night:
         sus = self.suspects(since, sha)
         touch = self.selects(root, sus)
         for f in new:
+            if f.get('first_results'):  # nothing ran the night before: no merge can be blamed or cleared
+                f['brought_by'], f['trace_note'] = None, 'first night with results for this file'
+                continue
             cands = [s for s in sus if f['file'] in touch.get(s['merge'], set())]
             if not cands:
                 f['brought_by'], f['trace_note'] = None, f'no merge since {since[:9] if since else "36 h"} selects it'

@@ -345,15 +345,22 @@ def build_fix(row: dict[str, Any], issue: str | None = None) -> str:
     meta = {k: v for k, v in meta.items() if v != ""}
     # a night with no night before it cannot say the file passed then (2026-11-10, the first night: CC30)
     first = bool(row.get("first_night"))
+    # the night before ran no results for this file's suite (NF20261113km: the sandbox died 11-10..11-12)
+    first_results = not first and bool(f.get("first_results"))
     if by:
         cause = (f"the first-parent merge `{str(by.get('merge') or '?')[:9]}` ({by.get('subject') or '?'})"
                  + (f", prompt {origin}" if origin else "") + (f", issue #{by['issue']}" if by.get("issue") else ""))
     elif first:
         cause = "not traced (no night before this one to compare with)"
+    elif first_results:
+        cause = "not traced (first night with results for this file)"
     else:
         cause = "not traced (no merge since the last green night made it fail)"
     since = ("there was no night before it, so this is a failure not in `tests/known_failures.txt`, not a change"
-             " since yesterday" if first else "this file failed there and had passed the night before")
+             " since yesterday" if first else
+             "this is the first night with results for this file (the night before ran none for its suite), so"
+             " this is a failure not in `tests/known_failures.txt`, not a change since yesterday" if first_results
+             else "this file failed there and had passed the night before")
     tail = str(f.get("tail") or "").strip()
     trace = str(f.get("trace_note") or f.get("trace") or "").strip()
     node_lines = "\n".join(f"- `{x}`" for x in nodes[:40]) or "- (no node ids recorded: the whole file failed)"
