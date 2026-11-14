@@ -178,10 +178,9 @@ def put_cache(usage, week_cost, sessions):
 def test_cc_header_counts_today_and_each_row_reads_the_cache(usage, capsys):
     put_cache(usage, 21.4 * 70, {LIVE_SID: {"last": {"ctx": 182_000, "model": "claude-opus-5-5"},
                                             "cost_today": 74.0, "code_edits": []}})
-    assert run() == 0
+    assert run("--full") == 0  # CC39: the landing's rows leave the $ to the header; --full keeps it per row
     lines = capsys.readouterr().out.splitlines()
-    head = next(x for x in lines if x.startswith("Sessions:"))
-    assert head.startswith("Sessions: 1 live") and head.endswith(" · today $363")
+    assert lines[1].startswith("Sessions 1 live") and lines[2].endswith(" · today $363")  # CC39: today on line 3
     r = next(x for x in lines if x.startswith(f"  {LIVE_SID[:8]}"))
     assert "ctx 182k · opus · $74" in r
     assert run("--json") == 0

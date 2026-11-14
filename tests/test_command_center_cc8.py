@@ -170,12 +170,12 @@ def busy(center):
 
 
 def test_one_sessions_list_every_live_session_waiting_first(busy, capsys):
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
     # CC18 Do 2/8: the header is four lines; stalled counts in the Work queue line
-    assert out.splitlines()[:3] == ["Command center · 2026-10-30 16:00", "Needs you: 2 waiting · 1 blocked",
-                                    "Sessions: 6 live · 3 working · 1 idle · 3 without a prompt"]
-    assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
+    # CC39: three header lines; the idle count left the header (Sessions lists each row's state)
+    assert out.splitlines()[0] == "Command center 10-30 16:00 · Needs you: 2 waiting · 1 blocked"
+    assert out.splitlines()[1].startswith("Sessions 6 live · 3 working · 3 without a prompt · Queue 2 running · 1 stalled")  # 120 cols
     assert "Running now" not in out and "Other live sessions" not in out
     block = out.split("\nSessions\n", 1)[1].split("\n\n", 1)[0].splitlines()
     assert [line.split()[0] for line in block] == ["f2f2f2f2", "c5588aac", "a6a6a6a6", "a4a4a4a4", "1d1e1d1e", "d60450f0"]
@@ -210,7 +210,7 @@ def test_sessions_in_json_and_html(busy, capsys):
 
 
 def test_parked_lists_old_on_branch_prompts_nobody_holds(busy, capsys):
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
     parked = out.split("\n  Parked", 1)[1].split("\n\n", 1)[0]  # CC18: a Work queue sub-section
     assert "B14" in parked and "fedcba987" in parked and "2d" in parked

@@ -145,7 +145,7 @@ def test_session_summary_is_short_and_names_three_paths_to_run(box, morning_dirs
     assert len(lines) <= pm.SUMMARY_MAX_LINES
     assert lines[0].startswith(f"Morning {TODAY}: 1 proofs owed (1 with no live holder) · 0 fix tasks")
     paths = [ln.split("run ", 1)[1].split()[0] for ln in lines if " run " in ln]
-    assert len(paths) == 3 and all(Path(x).is_file() for x in paths)
+    assert len(paths) == 3 and all((box / x).is_file() for x in paths)  # CC39: repo-relative, as `run` takes them
 
 
 def test_session_start_hook_adds_the_summary_on_startup_not_on_resume(box, morning_dirs, monkeypatch):

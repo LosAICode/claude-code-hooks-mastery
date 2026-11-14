@@ -90,7 +90,7 @@ def test_cc_lists_proofs_owed_with_their_age(box, names, capsys):
     write_prompt(box, "agents/Agents-A3-X.md", {"id": "A3", "status": "deployed", "session_id": GONE,
                                                 "proof_owed": "\"2026-10-28T00:00:00+00:00\"", "proof": "\"probe 320\""})
     sessions(box, session(LIVE_SID, seen=1))
-    assert run() == 0
+    assert run("work") == 0  # CC39: proofs owed are session work
     out = capsys.readouterr().out
     block = out.split("Proofs owed", 1)[1]
     assert "agents/A3" in block and "2 d" in block and "probe 320" in block
