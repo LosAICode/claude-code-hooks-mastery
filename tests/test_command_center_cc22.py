@@ -178,5 +178,5 @@ def test_set_closes_that_prompts_requests_only(four, capsys, status):
 
 
 def test_set_to_an_open_status_closes_nothing(four, capsys):
-    out = out_of(capsys, "set", "security/L3", "running", "--no-commit")
+    out = out_of(capsys, "set", "security/L3", "running", "--force", "test: an open status", "--no-commit")
     assert "closed" not in out and all(r["state"] == "open" for r in pq.load())

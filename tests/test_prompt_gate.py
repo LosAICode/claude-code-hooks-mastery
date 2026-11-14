@@ -54,10 +54,12 @@ def test_mention_without_verb_does_not_claim(proj):
 
 
 def test_done_prompt_is_never_claimed(proj):
-    st.track("UserPromptSubmit", prompt_event("Run docs/Prompts/funnels/Funnels-B4-Done.md"))
+    notice = st.track("UserPromptSubmit", prompt_event("Run docs/Prompts/funnels/Funnels-B4-Done.md"))
     assert meta(proj, "docs/Prompts/funnels/Funnels-B4-Done.md")["status"] == "done"
     s = st.load_session(SID)
-    assert s["prompt_file"] == "docs/Prompts/funnels/Funnels-B4-Done.md" and s["prompt_claimed"] is False
+    # CC34: a refused claim leaves the session free (no prompt_file) and says why
+    assert not s.get("prompt_file") and not s.get("prompt_claimed") and "is done" in notice
+    assert s["prompt_mentioned"] == "docs/Prompts/funnels/Funnels-B4-Done.md"
 
 
 def test_a_later_message_claims_too(proj):

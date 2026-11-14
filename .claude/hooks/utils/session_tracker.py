@@ -813,8 +813,14 @@ def open_agents(session: dict[str, Any] | None) -> list[str]:
     return [a for a, ts in ((session or {}).get("open_agents") or {}).items() if (parse_iso(ts) or 0) > cutoff]
 
 
+CC_SCRIPT = "python3 /opt/claude-code-hooks-mastery/scripts/command_center.py"
+
+
 def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> None:
-    """A message names a prompt file: remember it; if it says to run it, mark the prompt `running`."""
+    """A message names a prompt file: remember it; if it says to run it, claim it (CC34): a pending, blocked or gone
+    session's running prompt becomes ``running`` for this session; an on-branch/on-main/deployed one whose session is
+    gone is taken over (the status stays). ``prompt_file`` is set only when the claim took; a refusal, or a message
+    naming two or more prompts, leaves the session free and says why in ``claim_notice`` (the hook prints it)."""
     spec = cfg.get("prompts")
     if not isinstance(spec, dict) or not spec.get("repo") or (".md" not in prompt and "/" not in prompt):
         return
@@ -822,26 +828,60 @@ def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> Non
 
     pc = importlib.import_module(_PROMPT_CENTER_MODULE)
     index = pc.scan(cfg)
-    rel = pc.resolve_prompt(prompt, cfg, index)
-    if not rel:
+    rels = pc.resolve_prompts(prompt, cfg, index)
+    if not rels:
         return
+    rel = rels[0]
     if not pc.claims_prompt(prompt, list(spec.get("claim_verbs") or DEFAULT_CLAIM_VERBS)):
         data["prompt_mentioned"] = rel
         return
     sid = str(data["session_id"])
-    data["prompt_file"] = rel
-    data["released_prompts"] = [r for r in data.get("released_prompts") or [] if r != rel]
+    by_rel = {p.rel: p for p in index}
+
+    def label(r: str, sep: str = " ") -> str:
+        p = by_rel.get(r)
+        return f"{p.module}{sep}{p.id or p.name}" if p else r
+
+    if len(rels) > 1:
+        data["prompt_mentioned"] = rel  # live 11-13 0027ace8: three pasted paths claimed the first, held by a live session
+        data["claim_notice"] = (f"This message names {len(rels)} prompts, so it claims none of them. Claim the one this "
+                                "session runs (one per session), each in its own step:\n"
+                                + "\n".join(f"  {CC_SCRIPT} claim {label(r, '/')} --session {sid[:8]}" for r in rels))
+        return
     d = tracker_dir()
     live = pc.live_session_ids(pc.load_sessions(d) if d.is_dir() else [], time.time()) - {sid}
-    prev = pc.mark_running(spec, rel, sid, live)
-    data["prompt_claimed"] = prev is not None
-    data["prompt_prev_status"] = prev
-    if prev is not None:  # CC24: before the commit, so a failed commit still warns
-        data["claim_notice"] = _claim_warning(spec, len(live) + 1)
-    if prev is not None and spec.get("commit_claims", True):
-        p = next((p for p in index if p.rel == rel), None)
-        label = f"{p.module} {p.id or p.name}" if p else rel
-        data["prompt_claim_commit"] = pc.commit_prompt_files(spec, [rel], f"docs(prompts): {label} running ({sid[:8]})")
+    p = by_rel.get(rel)
+    status = str((p.meta if p else {}).get("status") or "pending")
+    took_over = status in pc.TAKEOVER
+    prev = pc.take_over(spec, rel, sid, live) if took_over else pc.mark_running(spec, rel, sid, live)
+    if prev is None:
+        meta = pc.parse_frontmatter((Path(str(spec["repo"])) / rel).read_text())[0]
+        holder = str(meta.get("session_id") or "")
+        now_status = str(meta.get("status") or "pending")
+        if holder and holder != sid and holder in live:
+            why = f"held by live {holder[:8]} since {meta.get('updated') or '?'}: claim refused"
+        else:
+            why = f"is {now_status}: not claimable (only pending, blocked, a gone session's running prompt, or an " \
+                  f"{'/'.join(pc.TAKEOVER)} one whose session is gone)"
+        data["claim_notice"] = f"{label(rel)} {why}. This session holds no prompt; nothing was claimed."
+        data["prompt_mentioned"] = rel  # /cc still offers `claim …` while it is pending or blocked
+        return
+    data.update(prompt_file=rel, prompt_claimed=True, prompt_prev_status=prev)
+    data["released_prompts"] = [r for r in data.get("released_prompts") or [] if r != rel]
+    lines = [f"{label(rel)}: {prev}, taken over by {sid[:8]}" if took_over else None]
+    others = [q for q in index if q.rel != rel and q.status == "running" and str(q.meta.get("session_id") or "") == sid]
+    lines += [_second_claim_warning(sid, label(q.rel, "/")) for q in others]
+    lines.append(_claim_warning(spec, len(live) + 1))  # CC24: before the commit, so a failed commit still warns
+    data["claim_notice"] = "\n".join(x for x in lines if x) or None
+    if spec.get("commit_claims", True):
+        what = f"taken over ({sid[:8]})" if took_over else f"running ({sid[:8]})"
+        data["prompt_claim_commit"] = pc.commit_prompt_files(spec, [rel], f"docs(prompts): {label(rel)} {what}")
+
+
+def _second_claim_warning(sid: str, ref: str) -> str:
+    """CC34 Do 5: one session, one running prompt. Never changes the other: the session decides."""
+    return (f"warning: {sid[:8]} also runs {ref}: one running prompt per session. Set it back yourself: "
+            f"`set {ref} on-branch` (built, not landed) or `set {ref} pending` (not started).")
 
 
 def _claim_warning(spec: dict[str, Any], running: int) -> str | None:
@@ -1127,6 +1167,29 @@ def _worktree_adds(command: str, cwd: str) -> list[str]:
     return out
 
 
+def _claimed_in_command(command: str, cfg: dict[str, Any], pc: Any) -> str | None:
+    """The ``<module>-<id>`` of the prompt a ``command_center.py claim|run <ref>`` in this command names (CC34 Do 6),
+    else None. ``<ref>``: a path, a file name, ``module/ID`` or a unique ``ID``."""
+    refs = [run[i + 2] for seg in _segments(command) for run in _executed(seg) for i, w in enumerate(run)
+            if os.path.basename(w) == "command_center.py" and i + 2 < len(run) and run[i + 1] in ("claim", "run")]
+    if not refs:
+        return None
+    spec = cfg.get("prompts") or {}
+    index = pc.scan(cfg)
+    for ref in refs:
+        ref = ref.strip("`'\"")
+        if ref.endswith(".md"):
+            rel = pc.resolve_prompt(ref, cfg, index)
+            hits = [p for p in index if p.rel == rel]
+        else:
+            module, _, ident = ref.rpartition("/")
+            module = (pc._alias(module, spec.get("module_aliases") or {}) or module.lower()) if module else None
+            hits = [p for p in index if (p.id or "").lower() == ident.lower() and (module is None or p.module == module)]
+        if len(hits) == 1 and hits[0].id:
+            return f"{hits[0].module}-{hits[0].id}".lower()
+    return None
+
+
 def worktree_name_gate(payload: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     """PreToolUse Bash: once per session, the block message for a ``git worktree add`` under ``prompts.worktree_root``
     whose name does not start with the claimed prompt's ``<module>-<id>`` or ``scratch-`` (CC15 Do 4). Never raises."""
@@ -1145,16 +1208,25 @@ def worktree_name_gate(payload: dict[str, Any], cfg: dict[str, Any]) -> str | No
         if not session or session.get("worktree_gate_blocked"):
             return None  # no record to remember the one ask by: never block twice
         prefix = None
-        if session.get("prompt_claimed") and session.get("prompt_file") and spec.get("repo"):
+        if spec.get("repo"):
             import importlib
 
             pc = importlib.import_module(_PROMPT_CENTER_MODULE)
-            try:
-                meta = pc.parse_frontmatter((Path(str(spec["repo"])) / str(session["prompt_file"])).read_text())[0]
-            except OSError:
-                meta = {}
-            if meta.get("module") and meta.get("id"):
-                prefix = f"{meta['module']}-{meta['id']}".lower()
+            # CC34 Do 6: a claim earlier in this same command runs before the worktree add (live 11-13 f22e422b:
+            # `claim academic-search/A25 …; git worktree add` was blocked as "holds no prompt")
+            prefix = _claimed_in_command(command, cfg, pc)
+            if prefix is None and session.get("prompt_claimed") and session.get("prompt_file"):
+                try:
+                    meta = pc.parse_frontmatter((Path(str(spec["repo"])) / str(session["prompt_file"])).read_text())[0]
+                except OSError:
+                    meta = {}
+                holder = str(meta.get("session_id") or "")
+                if holder and holder != str(session.get("session_id")):
+                    # CC34 Do 6: a stale hold (live 11-13 f38185c5 got `security-i-<what>` for an FP2 claim): dropped
+                    session.update(prompt_file=None, prompt_claimed=False, prompt_prev_status=None)
+                    write_session(session)
+                elif meta.get("module") and meta.get("id"):
+                    prefix = f"{meta['module']}-{meta['id']}".lower()
         bad = [p for p in paths if not os.path.basename(p).lower().startswith(("scratch-",) + ((prefix,) if prefix else ()))]
         if not bad:
             return None
@@ -1162,7 +1234,8 @@ def worktree_name_gate(payload: dict[str, Any], cfg: dict[str, Any]) -> str | No
         write_session(session)
         want = (f"{root}/{prefix}-<what> for this prompt's work, or {root}/scratch-<what> for a mutation, rehearsal "
                 f"or diag tree (archived after 1 day untouched)" if prefix else
-                f"{root}/scratch-<what> (this session holds no prompt; claim one to use <module>-<id>-<what>)")
+                f"{root}/scratch-<what> (this session holds no prompt; to use <module>-<id>-<what>, claim it first: "
+                f"run the claim as its own step first, or in this same command before the `git worktree add`)")
         return WORKTREE_NAME_REASON.format(root=root, want=want)
     except Exception as e:
         log_error("worktree_name_gate", e)

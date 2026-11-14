@@ -135,7 +135,8 @@ def test_set_takes_the_module_as_the_folder_names_it(tree, capsys):
 
 
 def test_set_back_to_pending_moves_out_of_completed(tree, capsys):
-    assert run("set", "alpha/A4", "pending") == 0
+    assert run("set", "alpha/A4", "pending") == 2  # CC34: done → pending undoes work: refused without --force
+    assert run("set", "alpha/A4", "pending", "--force", "reopened") == 0
     assert (tree / ROOT / "Alpha/Pending/Alpha-A4-Bare.md").is_file()
     assert by_name(tree)["Alpha-A4-Bare.md"].status == "pending"
     assert git(tree, "status", "--porcelain") == ""
