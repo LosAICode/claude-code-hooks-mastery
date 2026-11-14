@@ -27,6 +27,16 @@ def no_auto_comment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_landing_cache(monkeypatch):
+    """CC32: no test reads or writes the real landing cache; test_command_center_cc32 points it at a tmp file."""
+    import prompt_deploy as pd
+    monkeypatch.setenv("CC_LANDING_CACHE", "off")
+    pd._CACHES.clear()
+    yield
+    pd._CACHES.clear()
+
+
+@pytest.fixture(autouse=True)
 def pinned_tz():
     """Back to the pinned zone after a test that switched it (``use_tz``)."""
     old = PINNED_TZ

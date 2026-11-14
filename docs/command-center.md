@@ -660,6 +660,31 @@ branches, on-branch work nobody landed.
   stays, `session_id` becomes the new session and the old one goes into `previous_sessions:`, so `deploy-run`'s and
   `deploy-check`'s `Tell:` lines reach the new session. Refused while the old session is live.
 
+## The landing cache: `/cc` in seconds (CC32, 2026-11-13)
+
+A bare `/cc` took 96 s on 11-13: the Needs-you restart plan ran `prompt_deploy.check` over all ~80 on-main and deployed
+prompts, and asked git again on every run where each sha landed (`History.landing`) and what each rebased sha became
+(`History.resolve`, which runs `git log -p` plus `patch-id`).
+
+- **The cache.** `~/.claude/session-tracker/cache/landing.json` (the tracker dir's `cache/landing.json`;
+  `CC_LANDING_CACHE=<path>` moves it, `CC_LANDING_CACHE=off` turns it off). Each repo has a section with three parts:
+  `anchor` (main's tip when it was written), `landing` (ref → `{sha, landed, files}` of a sha that has landed) and
+  `resolve` (ref → `[its full sha, the main commit it became]`). A top-level `files` part holds repo → ref → the
+  commit's own files (`next`'s `touched`).
+- **Never cached:** "not on main", "not in this repo", "its files could not be read", or a `resolve` that found
+  nothing. A sha that has not landed yet is asked about again on every run.
+- **Dropped whole** when a section's `anchor` is no longer on main's first-parent line, i.e. when main was rewritten.
+  A file that can't be read or parsed counts as empty. Writes merge with what another run wrote meanwhile, then go
+  through a tmp file and `os.replace`.
+- **Drop it by hand:** delete `~/.claude/session-tracker/cache/landing.json`. It is only a cache, and the next run
+  rebuilds it (one slow run, under 30 s for the view).
+- **The view plans less.** The Needs-you restart plan (`restart_plan_item`) checks only the prompts with an open
+  deploy request plus every `on-main` prompt: `deploy-run` ships all of main, so "also ships" still names their
+  units. It uses `check(..., only=<rels>)`, the same function the full plan runs. `deploy-plan`, `deploy-ready`,
+  `deploy-run` and `deploy-check` still check every prompt (they read the cache too, and a cached answer equals
+  git's). One known gap: a *deployed* prompt with a later commit still waiting is not in the view's "also ships"
+  unless it is requested. `deploy-plan` lists it.
+
 ## What the hooks do
 
 - **Claim.** On any message that names a prompt file while the session holds no prompt (CC8: not only the first; a
