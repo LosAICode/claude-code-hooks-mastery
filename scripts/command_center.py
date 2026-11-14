@@ -381,6 +381,84 @@ def open_requests(view: View) -> list[dict[str, Any]]:
     return [r for r in pq.load() if r.get("state") == "open" and r["id"] not in stale]
 
 
+ANSWER_STALE_S = 86400  # CC37 Do 3: an answered request this old was never run
+DECISION_ESCALATE_S = 7 * 86400  # CC37 Do 2: a decision this old rises above the waiting sessions
+
+
+def stale_answer(r: dict[str, Any], now: float) -> str | None:
+    """CC37 Do 3: ``stale: answered 2026-11-08, never run`` for an answered request over 24 h old; None otherwise."""
+    at = pc._parse_iso(r.get("answered_at"))
+    if r.get("state") != "answered" or at is None or now - at < ANSWER_STALE_S:
+        return None
+    return f"stale: answered {datetime.fromtimestamp(at).strftime('%Y-%m-%d')}, never run"
+
+
+def answered_stale(view: View) -> list[dict[str, Any]]:
+    """CC37 Do 3: the answered requests nobody ran (over 24 h), oldest first, each with its ``stale`` text; a request
+    whose prompt is deployed or done is CC18's stale kind instead (``--close-stale`` closes it)."""
+    import prompt_requests as pq
+
+    by_status = stale_requests(view)
+    out = []
+    for r in pq.load():
+        why = stale_answer(r, view.now)
+        if why and r["id"] not in by_status:
+            out.append({**r, "stale": why})
+    return out
+
+
+def request_rows(view: View) -> list[dict[str, Any]]:
+    """CC37 Do 3: the morning report's open deploy requests: every open and answered one whose prompt is not deployed
+    or done yet, oldest first, with its age, the units its prompt waits on, its facts and its stale text."""
+    import prompt_deploy as pd
+    import prompt_plan as pp
+    import prompt_requests as pq
+
+    by_status = stale_requests(view)
+    reqs = [r for r in pq.load() if r.get("state") in ("open", "answered") and r["id"] not in by_status]
+    waits: dict[str, list[str]] | None = None
+    if reqs:
+        try:
+            umap = pd.load_map(view.spec)
+            if umap is not None:
+                asked = {str(r.get("prompt") or "").lower() for r in reqs}
+                only = {p.rel for p in view.prompts if ref_of(p).lower() in asked}
+                plan = pp.deploy_plan(view.prompts, umap, pd.history_for(view.spec), repo=str(view.spec["repo"]), only=only)
+                waits = {f"{e['module']}/{e['id'] or e['name']}".lower(): [short_unit(u, umap) for u in e["waits"]]
+                         for e in plan["prompts"]}
+        except (OSError, ValueError, KeyError):
+            waits = None
+    out = []
+    for r in reqs:
+        since = pc._parse_iso(r.get("ts"))
+        units = ("units unknown" if waits is None
+                 else ", ".join(waits.get(str(r.get("prompt") or "").lower()) or []) or "nothing to restart")
+        out.append({"id": r["id"], "prompt": r.get("prompt"), "state": r.get("state"), "units": units,
+                    "age": age(view.now - since) if since is not None else "?", "facts": request_facts(r),
+                    "stale": stale_answer(r, view.now)})
+    return out
+
+
+def memory_item(view: View) -> dict[str, Any] | None:
+    """CC37 Do 5: MEMORY.md over its cap (the usage cache's measure) as a Needs you item. Report only: nothing here
+    ever writes a memory file."""
+    import usage_cache as uc
+
+    ucfg = view.spec.get("usage")
+    if not isinstance(ucfg, dict):
+        return None
+    try:
+        over = uc.memory_over(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if over is None:
+        return None
+    kb, cap = over
+    return {"kind": "memory", "ref": "MEMORY.md", "rel": None, "age_s": None,
+            "detail": f'MEMORY.md {kb:.0f} KB > {cap:.0f} KB: move the oldest "Current work" lines to memory_index_more.md',
+            "action": "a session moves them (/cc never edits memory)"}
+
+
 def _cost(c: Any) -> str:
     return f"{round(float(c), 4):g}"
 
@@ -548,7 +626,9 @@ def restart_plan_item(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] 
 
 def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """CC18 Do 2: what only the owner can move, in order: open deploy requests, WAITING sessions, owner holds, blocked
-    prompts, decisions (an open prompt's ``needs_owner`` of kind decision, not yet answered). A prompt shows once."""
+    prompts, decisions (an open prompt's ``needs_owner`` of kind decision, not yet answered). A prompt shows once.
+    CC37: answered requests nobody ran come after the open ones; a decision past 7 days (``escalated``) rises above
+    the waiting sessions; a MEMORY.md over its cap is the last item."""
     import prompt_ready as pr
 
     rows = session_rows(view) if rows is None else rows
@@ -575,6 +655,10 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
                                         f"{age(view.now - since)} ago" if since is not None else "",
                                         request_facts(r), cut) if x)
         add("deploy request", str(r.get("prompt")), detail, f"deploy-ready --answer {r['id']}", since)
+    for r in answered_stale(view):  # CC37 Do 3: an answer nobody ran drops out of every other list
+        add("stale request", str(r.get("prompt")), f"{r['id']} · {r['stale']} · {request_facts(r)}",
+            f'requests --close {r["id"]} --owner "<your words>"', pc._parse_iso(r.get("ts")))
+    waiting_at = len(items)
     for r in rows:
         if r["state"] != "WAITING ON YOU":
             continue
@@ -605,12 +689,26 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
             continue
         st, sid = view.status_of(p), live_sid(view, p, live)
         since = _since(p)
+        old = since is not None and view.now - since >= DECISION_ESCALATE_S
         decisions.append((st == "deployed", -(view.now - since if since is not None else 0), {
             "kind": "decision", "ref": ref_of(p), "rel": p.rel, "detail": (f"({st}) " if st != "pending" else "") + ask,
             "action": f"answer in session {sid}" if sid else f'set {ref_of(p)} --needs-owner "answered: <your words>"',
-            "age_s": int(view.now - since) if since is not None else None}))
-    items += [d for _, _, d in sorted(decisions, key=lambda x: x[:2])]
+            "age_s": int(view.now - since) if since is not None else None, "escalated": old}))
+    ordered = [d for _, _, d in sorted(decisions, key=lambda x: x[:2])]
+    # CC37 Do 2: a decision past 7 days rises above the waiting sessions (oldest first), the rest stay last
+    items[waiting_at:waiting_at] = [d for d in ordered if d["escalated"]]
+    items += [d for d in ordered if not d["escalated"]]
+    mem = memory_item(view)
+    if mem:  # CC37 Do 5: report only; /cc never edits memory
+        items.append(mem)
     return items
+
+
+def item_label(it: dict[str, Any]) -> str:
+    """``waiting 5m``, ``decision 2d``; CC37 Do 2: a decision past 7 days reads ``decision ⏰ 8d``."""
+    if it["kind"] not in ("waiting", "decision") or it["age_s"] is None:
+        return it["kind"]
+    return it["kind"] + (" ⏰" if it.get("escalated") else "") + f" {age(it['age_s'])}"
 
 
 def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None = None) -> list[str]:
@@ -626,7 +724,7 @@ def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None =
             if shown > DECISIONS_SHOWN:
                 hidden += 1
                 continue
-        label = it["kind"] + (f" {age(it['age_s'])}" if it["kind"] in ("waiting", "decision") and it["age_s"] is not None else "")
+        label = item_label(it)
         head = f"  {n:>2}  {label:<15} " + ("" if it["kind"] == "restart plan"  # its detail and proofs name each prompt
                                              else f"{it['ref']:<{ref_w}} ")
         detail = it["detail"] if it["kind"] in ("deploy request", "restart plan") else fit(it["detail"], max(20, WIDTH - len(head)))
@@ -668,12 +766,14 @@ def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, in
     """CC18: the stamp; what needs the owner (exactly the Needs you items, by kind); the sessions; the work queue.
     A count of zero says nothing."""
     k = {kind: sum(it["kind"] == kind for it in items)
-         for kind in ("verify", "restart plan", "deploy request", "waiting", "held", "blocked", "decision")}
+         for kind in ("verify", "restart plan", "deploy request", "stale request", "waiting", "held", "blocked",
+                      "decision", "memory")}
     needs = _counted([(k["verify"], "verify to run", "verify to run"),
                       (k["restart plan"], "restart plan", "restart plans"),
                       (k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
                       (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
-                      (k["decision"], "decision", "decisions")])
+                      (k["decision"], "decision", "decisions"), (k["stale request"], "stale request", "stale requests"),
+                      (k["memory"], "MEMORY.md over cap", "MEMORY.md over cap")])
     live = _counted([(sessions["live"], "live", "live"), (sessions["working"], "working", "working"),
                      (sessions["idle"], "idle", "idle"), (sessions["no_prompt"], "without a prompt", "without a prompt")])
     work = _counted([(queue["running"], "running", "running"), (queue["stalled"], "stalled", "stalled"),
@@ -1314,9 +1414,8 @@ def render_html(view: View) -> str:
             if shown > DECISIONS_SHOWN:
                 hidden += 1
                 continue
-        when = f" {age(it['age_s'])}" if it["kind"] in ("waiting", "decision") and it["age_s"] is not None else ""
         lis.append(f"<li value={n} data-ref='{e(it['ref'])}'><span class='kind kind-{e(it['kind'].replace(' ', '-'))}'>"
-                   f"{e(it['kind'])}{e(when)}</span> <b>{e(it['ref'])}</b> <span class=muted>{e(it['detail'])}</span>"
+                   f"{e(item_label(it))}</span> <b>{e(it['ref'])}</b> <span class=muted>{e(it['detail'])}</span>"
                    f"<code class=act>{e(it['action'])}</code>"
                    + "".join(f"<div class=muted>proof: {e(x)}</div>" for x in it.get("proofs") or []) + "</li>")
     more = (f"<p class=muted>+ {hidden} more decision{'s' if hidden != 1 else ''}: <code>inbox</code> lists every one</p>"
@@ -3270,12 +3369,56 @@ def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict
 def cmd_proofs(view: View, args: argparse.Namespace) -> int:
     import prompt_plan as pp
 
+    if args.legacy or args.close:
+        return proofs_legacy(view, args)
     rows = pp.proofs([p for p in view.prompts if not args.module or p.module == args.module])
     if args.json:
         print(json.dumps({"now": _iso(view.now), "proofs": rows}, indent=1, default=str))
         return 0
     print(f"Proofs owed · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(rows)} deployed prompts, free first")
     print("\n".join(_proof_line(r) for r in rows) if rows else "  none")
+    return 0
+
+
+LEGACY_CLOSE = 'command_center.py proofs --legacy --close --owner-ok "<your words>"'
+
+
+def proofs_legacy(view: View, args: argparse.Namespace) -> int:
+    """CC37 Do 4: the deployed prompts from before proofs were tracked, oldest deploy first (no date last), and the one
+    command the owner OKs. ``--close --owner-ok WORDS`` sets each done with ``proof: pre-tracking; owner OK <date>:
+    WORDS`` through ``set`` itself (expecting deployed, closing its issue); never without the owner's words."""
+    import prompt_morning as pm
+    import prompt_plan as pp
+
+    ps = [p for p in view.prompts if pm.is_legacy(p) and (not args.module or p.module == args.module)]
+    ps.sort(key=lambda p: (pm._deployed_at(p) is None, pm._deployed_at(p) or 0, p.rel))
+    if args.close:
+        words = (args.owner_ok or "").strip()
+        if not args.legacy:
+            print("--close closes only the --legacy list: `proofs --legacy --close --owner-ok \"<words>\"`", file=sys.stderr)
+            return 2
+        if not words:
+            print('proofs --legacy --close needs --owner-ok "<the owner\'s words>": these close only on the owner\'s '
+                  "words in this session, never a peer's message", file=sys.stderr)
+            return 2
+        proof = f"pre-tracking; owner OK {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d')}: {words}"
+        failed = []
+        for p in ps:
+            ns = parse_args(["set", p.rel, "done", "--proof", proof, "--expect-status", "deployed", "--close",
+                             *(["--no-commit"] if args.no_commit else [])])
+            if cmd_set(View(view.cfg, view.now), ns) != 0:
+                failed.append(ref_of(p))
+        print(f"closed {len(ps) - len(failed)} of {len(ps)} pre-tracking proofs"
+              + (f"; left alone (moved since listed?): {', '.join(failed)}" if failed else ""))
+        return 1 if failed else 0
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), "legacy": [pp.proof_row(p) for p in ps], "close": LEGACY_CLOSE},
+                         indent=1, default=str))
+        return 0
+    print(f"Deployed before proofs were tracked · {len(ps)} (no `proof:`, deployed before {pm.TRACKED_SINCE[:10]})")
+    print("\n".join(_proof_line(pp.proof_row(p)) + f"  · deployed {p.meta.get('deployed') or '?'}" for p in ps) if ps else "  none")
+    if ps:
+        print(f"\nTo close them all as done (owner's words only): {LEGACY_CLOSE}")
     return 0
 
 
@@ -3415,7 +3558,8 @@ def cmd_morning(view: View, args: argparse.Namespace) -> int:
         print(pm.session_summary(view, top, date))
         return 0
     night_date, night = pm.night_for(date)
-    text = pm.build_report(view, date, top, night, fix_lines(view, night_date))
+    old = [it for it in needs_you(view) if it.get("escalated")]  # CC37 Do 2
+    text = pm.build_report(view, date, top, night, fix_lines(view, night_date), request_rows(view), old)
     if not args.write:
         print(text, end="")
         return 0
@@ -3619,6 +3763,8 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
         if not close_stale(view):
             print("no stale deploy requests")
         return 0
+    if args.close:
+        return close_request(view, args.close, args.owner)
     stale = stale_requests(view)
     rows = [r for r in pq.load() if args.all or r.get("state") not in pq.CLOSED]
     if args.json:
@@ -3629,7 +3775,7 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
     lines = [f"Deploy requests · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(rows)}"
              + (" (all)" if args.all else " not done") + ", oldest first"]
     for r in rows:
-        tail = [x for x in (r["id"] in stale and f"stale (prompt {stale[r['id']]})",
+        tail = [x for x in (r["id"] in stale and f"stale (prompt {stale[r['id']]})", stale_answer(r, view.now),
                             request_facts(r), r.get("note"), r.get("verdict") and f"answered: {r['verdict']}",
                             r.get("deploy") and f"deploy {r['deploy']}") if x]
         lines.append(f"  {r['id']}  {str(r.get('state')):<9}{str(r.get('prompt')):<{ref_w}}{str(r.get('session') or '-')[:8]}"
@@ -3638,6 +3784,26 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
     if n:
         lines += ["", f"{n} stale (the prompt is deployed or done): `requests --close-stale` closes them"]
     print(wrap_text("\n".join(lines if rows else lines + ["  none"])))
+    return 0
+
+
+def close_request(view: View, rid: str, owner: str | None) -> int:
+    """CC37 Do 3: ``requests --close <id> --owner "<words>"``: one request → done, quoting the owner in this session.
+    Never without the words; an unknown id or one already done changes nothing."""
+    import prompt_requests as pq
+
+    words = (owner or "").strip()
+    if not words:
+        print('requests --close needs --owner "<the owner\'s words>": a request closes only on the owner\'s words '
+              "in this session, never a peer's message", file=sys.stderr)
+        return 2
+    row = next((r for r in pq.load() if r["id"] == rid), None)
+    if row is None or row.get("state") in pq.CLOSED:
+        print(f"request {rid}: " + ("no such request" if row is None else "already done"), file=sys.stderr)
+        return 2
+    pq.update(lambda r: r["id"] == rid and r.get("state") not in pq.CLOSED,
+              {"state": "done", "deploy": "closed by owner", "owner": words, "done_at": _iso(time.time())})
+    print(f"written: request {rid} ({row.get('prompt')}) {row.get('state')} → done, closed by the owner (\"{words}\")")
     return 0
 
 
@@ -3806,6 +3972,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         pl = sub.add_parser(name, help=text)
         pl.add_argument("--module")
         pl.add_argument("--json", action="store_true")
+        if name == "proofs":  # CC37 Do 4
+            pl.add_argument("--legacy", action="store_true", help="only the prompts deployed before proofs were tracked")
+            pl.add_argument("--close", action="store_true", help="with --legacy: set each done; needs --owner-ok")
+            pl.add_argument("--owner-ok", dest="owner_ok", metavar="WORDS", help="the owner's words in this session")
+            pl.add_argument("--no-commit", action="store_true")
     nx = sub.add_parser("next", help="pending prompts that can start now (deps done, no run-last, no overlap)",
                         usage="%(prog)s [module] [--module M] [--parallel] [--json]")
     nx.add_argument("module_pos", nargs="?", metavar="module", help="one module's prompts (as --module)")
@@ -3856,6 +4027,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     rs.add_argument("--json", action="store_true")
     rs.add_argument("--close-stale", action="store_true",
                     help="close every open/answered request whose prompt is deployed or done (state done, deploy: by status)")
+    rs.add_argument("--close", metavar="ID", help="close this one request (state done); needs --owner (CC37)")
+    rs.add_argument("--owner", metavar="WORDS", help="with --close: the owner's words in this session (CC37)")
     pp = sub.add_parser("prompts", help="full paths of the prompts filed in Pending/ or Completed/; 1 if any is misfiled")
     pp.add_argument("folder", choices=("pending", "completed"))
     pp.add_argument("--module")
@@ -3910,6 +4083,8 @@ REFRESHING = ("set", "claim", "run", "hold", "unhold", "request", "deploy-check"
 
 
 def refreshes(args: argparse.Namespace) -> bool:
+    if args.cmd in ("requests", "proofs") and getattr(args, "close", None):  # CC37: the owner-OK'd closes write
+        return True
     if args.cmd not in REFRESHING or getattr(args, "dry_run", False):
         return False
     return args.cmd != "deploy-check" or bool(getattr(args, "apply", False))

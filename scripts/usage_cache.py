@@ -383,6 +383,14 @@ def plan_line(cache: dict[str, Any] | None, ucfg: dict[str, Any], now: float) ->
     return line + stale
 
 
+def memory_over(cache: dict[str, Any] | None, ucfg: dict[str, Any]) -> tuple[float, float] | None:
+    """CC37 Do 5: (KB, cap KB) when the measured MEMORY.md is over its cap, else None; the numbers ``hygiene_parts``
+    shows."""
+    mem = ((cache or {}).get("hygiene") or {}).get("memory_md_bytes")
+    cap = float(ucfg.get("memory_md_cap_kb") or 10)
+    return (mem / 1000, cap) if isinstance(mem, int) and mem > cap * 1000 else None
+
+
 def hygiene_parts(cache: dict[str, Any] | None, ucfg: dict[str, Any]) -> list[str]:
     """``MEMORY.md 18 KB ⚠ (cap 10 KB)``, ``projects 3.9 GB``: the sizes the refresher measured."""
     h = (cache or {}).get("hygiene") or {}
