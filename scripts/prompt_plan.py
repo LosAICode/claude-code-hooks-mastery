@@ -8,6 +8,7 @@ proofs, the migrations folder) come from the ``deploy`` block of the unit map, n
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -160,12 +161,15 @@ def migration_files(repo: str | Path, mig_dir: str) -> dict[str, str]:
 
 
 def deploy_plan(prompts: list[pc.Prompt], umap: dict[str, Any], history: pd.History,
-                prod: list[str] | None = None, repo: str | Path | None = None) -> dict[str, Any]:
+                prod: list[str] | None = None, repo: str | Path | None = None,
+                only: set[str] | None = None) -> dict[str, Any]:
     """Prompts to ship (on-main, or deployed with a commit not live yet), their units, migrations, guards, steps.
 
     ``prod``: the heads ``alembic_version`` holds; a migration at or below them is marked ``in_prod`` (live 10-31:
-    the R4b/R5 migrations were listed to apply by hand while prod was already at r5)."""
-    results = pd.check(prompts, umap, history)
+    the R4b/R5 migrations were listed to apply by hand while prod was already at r5).
+
+    ``only`` (CC32): the prompt rels to plan (the view's restart plan); None = all of them."""
+    results = pd.check(prompts, umap, history, only=only)
     picked = sorted((e for e in results if e["status"] == "on-main" or e["state"] in ("half", "waiting")),
                     key=lambda e: e["rel"])
     dep = umap.get("deploy") or {}
@@ -390,8 +394,15 @@ def _same_repo(wt: str, repo: str) -> bool:
 def touched(p: pc.Prompt, runs: list[dict[str, Any]], repo: str, branch: str) -> set[str]:
     """Paths a running/on-branch prompt changes: its commits' files, and its live session's worktree changes."""
     files: set[str] = set()
+    cache, key = pd.open_cache(), os.path.normpath(str(repo))
     for sha in pc.commits_of(p.meta):
-        files.update(f for f in (_git(repo, "show", "-z", "--name-only", "--format=", sha) or "").split("\0") if f.strip())
+        got = cache.files(key, sha) if cache is not None else None  # CC32: a commit's own files never change
+        if got is None:
+            raw = _git(repo, "show", "-z", "--name-only", "--format=", sha)
+            got = [f for f in (raw or "").split("\0") if f.strip()]
+            if raw is not None and cache is not None:
+                cache.put_files(key, sha, got)
+        files.update(got)
     for r in runs:
         wt = str(r.get("worktree") or "")
         if not r.get("live") or not wt or not _same_repo(wt, repo):

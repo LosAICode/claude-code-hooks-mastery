@@ -11,6 +11,7 @@ are read with ``systemctl show`` (read-only: nothing here restarts anything).
 
 from __future__ import annotations
 
+import atexit
 import bisect
 import json
 import os
@@ -106,6 +107,119 @@ def unit_started(unit: str) -> int | None:
     return int(stamp)
 
 
+CACHE_ENV = "CC_LANDING_CACHE"  # a path, or "off"; unset = <tracker dir>/cache/landing.json
+
+
+def cache_path() -> Path | None:
+    """CC32: where the landing cache lives (``CC_LANDING_CACHE``: a path, or ``off``)."""
+    v = os.environ.get(CACHE_ENV, "").strip()
+    if v.lower() == "off":
+        return None
+    if v:
+        return Path(v)
+    from session_tracker import tracker_dir
+    return tracker_dir() / "cache" / "landing.json"
+
+
+class AnswerCache:
+    """CC32: answers about commits that can't change, kept between runs in one JSON file.
+
+    ``repos[<path>]``: ``anchor`` (main's tip when written), ``landing`` (ref → where a LANDED sha landed),
+    ``resolve`` (ref → ``[full sha, the main commit it became]``). A section whose anchor is off main's first-parent
+    line (main rewritten) is dropped whole. ``files[<path>][ref]``: a commit's own files (``git show``), which no
+    rewrite changes. A "not landed", "not in this repo" or unreadable answer is never stored. Every read or write
+    error is a miss: it is only a cache (drop it by deleting the file)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.data = self._read()
+        self.dirty = False
+
+    def _read(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            data = None
+        if not isinstance(data, dict):
+            data = {}
+        for key in ("repos", "files"):
+            if not isinstance(data.get(key), dict):
+                data[key] = {}
+        data["repos"] = {k: v for k, v in data["repos"].items() if isinstance(v, dict)
+                         and isinstance(v.get("landing"), dict) and isinstance(v.get("resolve"), dict)}
+        data["files"] = {k: v for k, v in data["files"].items() if isinstance(v, dict)}
+        return data
+
+    def section(self, repo: str, position: dict[str, int]) -> dict[str, Any]:
+        """``repo``'s answers when its anchor is still on main's first-parent line, else a new empty section."""
+        tip = min(position, key=position.__getitem__) if position else ""
+        sec = self.data["repos"].get(repo)
+        if not sec or sec.get("anchor") not in position:
+            sec = {"anchor": tip, "landing": {}, "resolve": {}}
+            self.data["repos"][repo] = sec
+            self.dirty = self.dirty or bool(position)  # a dropped section is written out too
+        sec["tip"] = tip  # where this run's line ends: the anchor it writes
+        return sec
+
+    def put(self, sec: dict[str, Any], kind: str, ref: str, value: Any) -> None:
+        sec[kind][ref] = value
+        self.dirty = True
+
+    def files(self, repo: str, ref: str) -> list[str] | None:
+        got = self.data["files"].get(repo, {}).get(ref)
+        return list(got) if isinstance(got, list) else None
+
+    def put_files(self, repo: str, ref: str, files: list[str]) -> None:
+        self.data["files"].setdefault(repo, {})[ref] = list(files)
+        self.dirty = True
+
+    def save(self) -> None:
+        """Merge with what another run wrote meanwhile (its entries kept when its anchor is ours), then replace."""
+        if not self.dirty:
+            return
+        try:
+            disk = AnswerCache(self.path).data
+            out: dict[str, Any] = {"repos": {}, "files": disk["files"]}
+            for repo, mine in self.data["repos"].items():
+                theirs = disk["repos"].get(repo)
+                same = bool(theirs) and theirs.get("anchor") == mine.get("anchor")
+                out["repos"][repo] = {
+                    "anchor": mine.get("tip") or mine.get("anchor"),
+                    "landing": {**(theirs["landing"] if same else {}), **mine["landing"]},
+                    "resolve": {**(theirs["resolve"] if same else {}), **mine["resolve"]}}
+            for repo, files in self.data["files"].items():
+                out["files"].setdefault(repo, {}).update(files)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(out, separators=(",", ":")))
+            os.replace(tmp, self.path)
+            for repo, mine in self.data["repos"].items():
+                mine["anchor"] = out["repos"][repo]["anchor"]
+            self.dirty = False
+        except OSError:
+            pass
+
+
+_CACHES: dict[str, AnswerCache] = {}
+
+
+def open_cache() -> AnswerCache | None:
+    """This process's cache (one per path), saved at exit; None when ``CC_LANDING_CACHE=off``."""
+    path = cache_path()
+    if path is None:
+        return None
+    key = str(path)
+    if key not in _CACHES:
+        _CACHES[key] = AnswerCache(path)
+    return _CACHES[key]
+
+
+@atexit.register
+def _save_caches() -> None:
+    for c in list(_CACHES.values()):
+        c.save()
+
+
 class History:
     """main's first-parent line, read once, and where a commit landed on it.
 
@@ -113,7 +227,7 @@ class History:
     is looked up in each of them; a hit there carries ``repo`` (its name) and ``live_at_merge``."""
 
     def __init__(self, repo: str, branch: str = "main", name: str | None = None, live_at_merge: bool = False,
-                 others: list[History] | None = None) -> None:
+                 others: list[History] | None = None, cache: AnswerCache | None = None) -> None:
         self.repo, self.branch, self.name, self.live_at_merge = repo, branch, name, live_at_merge
         self.others = list(others or [])
         out = self._git("log", "--first-parent", "--format=%H %ct", branch) or ""
@@ -122,6 +236,8 @@ class History:
         reached = self._reached()
         self.first_parent = {sha: max(int(ct), reached(self.position[sha]) or 0) for sha, ct in rows}
         self._resolved: dict[str, str | None] = {}
+        self.cache = cache
+        self._sec = cache.section(os.path.normpath(repo), self.position) if cache is not None else None
 
     def _reached(self) -> Callable[[int], int | None]:
         """position → the earliest time main's reflog held a tip at or above it, else None (CC12, live 11-01: R3
@@ -156,16 +272,38 @@ class History:
     def landing(self, ref: str) -> tuple[dict[str, Any] | None, str | None]:
         """({sha, landed, files}, None), or (None, why it can't be checked); a sha in another listed repo lands there
         (``repo``, ``live_at_merge`` set), and only one in no repo is "not in any repo"."""
+        hit = self._cached(ref)
+        if hit is not None:
+            return hit, None
+        for other in self.others:  # CC32: a cached hit in another repo skips this repo's "not in this repo" call
+            hit = other._cached(ref)
+            if hit is not None:
+                return {**hit, "repo": other.name, "live_at_merge": other.live_at_merge}, None
         got, why = self._landing(ref)
+        self._store(ref, got)
         if got is not None or why != f"{ref} is not in this repo" or not self.others:
             return got, why
         for other in self.others:
             got, why = other._landing(ref)
+            other._store(ref, got)
             if got is not None:
                 return {**got, "repo": other.name, "live_at_merge": other.live_at_merge}, None
             if why != f"{ref} is not in this repo":
                 return None, f"{other.name}:{why}"
         return None, f"{ref} is not in any repo"
+
+    def _cached(self, ref: str) -> dict[str, Any] | None:
+        got = self._sec["landing"].get(ref) if self._sec is not None else None
+        if not (isinstance(got, dict) and isinstance(got.get("sha"), str) and isinstance(got.get("landed"), int)
+                and isinstance(got.get("files"), list)):
+            return None
+        return {"sha": got["sha"], "landed": got["landed"], "files": list(got["files"])}
+
+    def _store(self, ref: str, got: dict[str, Any] | None) -> None:
+        """Only a landed answer (CC32: "not on main yet" can change, so it is never stored)."""
+        if got is not None and self.cache is not None and self._sec is not None:
+            self.cache.put(self._sec, "landing", ref, {"sha": got["sha"], "landed": got["landed"],
+                                                       "files": list(got["files"])})
 
     def _landing(self, ref: str) -> tuple[dict[str, Any] | None, str | None]:
         full = (self._git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
@@ -205,6 +343,10 @@ class History:
         unchecked and deploy-plan showed it "not on main" although it shipped."""
         if ref in self._resolved:
             return self._resolved[ref]
+        hit = self._sec["resolve"].get(ref) if self._sec is not None else None
+        if isinstance(hit, list) and len(hit) == 2 and all(isinstance(x, str) and x for x in hit):
+            self._resolved[ref] = hit[1]
+            return hit[1]
         full = (self._git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") or "").strip()
         new = None
         if full and self._git("merge-base", "--is-ancestor", full, self.branch) is not None:
@@ -220,7 +362,16 @@ class History:
                     rows = (self._git("log", "--reverse", since, "--format=%H%x00%s%x00%ae", self.branch) or "").splitlines()
                     new = next((r.split("\0")[0] for r in rows if r.split("\0")[1:] == ct[1:]), None)
         self._resolved[ref] = new
+        if new and self.cache is not None and self._sec is not None:  # never a None: a sha may still land
+            self.cache.put(self._sec, "resolve", ref, [full, new])
         return new
+
+    def short(self, ref: str) -> str:
+        """``ref``'s 9-character sha (from the resolve cache when it holds it)."""
+        hit = self._sec["resolve"].get(ref) if self._sec is not None else None
+        if isinstance(hit, list) and hit and isinstance(hit[0], str) and hit[0]:
+            return hit[0][:9]
+        return (self._git("rev-parse", "--short=9", ref) or ref).strip()[:9]
 
     def _patch_ids(self, diff: str) -> list[tuple[str, str]]:
         """[(commit, patch id)] of ``git show``/``git log -p`` output (merges have no patch, so none)."""
@@ -237,19 +388,23 @@ class History:
 def history_for(spec: dict[str, Any]) -> History:
     """The prompts repo's main line, with every other repo in ``prompts.repos`` to look a sha up in."""
     primary = os.path.normpath(str(spec["repo"]))
+    cache = open_cache()  # CC32
     others = []
     for r in spec.get("repos") or []:
         path = str((r or {}).get("path") or "") if isinstance(r, dict) else ""
         if path and os.path.normpath(path) != primary and os.path.isdir(path):
             others.append(History(path, str(r.get("branch") or "main"), name=str(r.get("name") or Path(path).name),
-                                  live_at_merge=bool(r.get("live_at_merge"))))
-    return History(str(spec["repo"]), str(spec.get("main_branch") or "main"), others=others)
+                                  live_at_merge=bool(r.get("live_at_merge")), cache=cache))
+    return History(str(spec["repo"]), str(spec.get("main_branch") or "main"), others=others, cache=cache)
 
 
 commits_of = pc.commits_of
 
 
-def check(prompts: list[Any], umap: dict[str, Any], history: History) -> list[dict[str, Any]]:
+def check(prompts: list[Any], umap: dict[str, Any], history: History,
+          only: set[str] | None = None) -> list[dict[str, Any]]:
+    """Each on-main/deployed prompt's commits, units and state. ``only`` (CC32): the prompt rels to check, the rest
+    skipped (the view's restart plan); None = every one (deploy-plan, deploy-ready, deploy-run)."""
     starts: dict[str, int | None] = {}
 
     def start(unit: str) -> int | None:
@@ -259,7 +414,7 @@ def check(prompts: list[Any], umap: dict[str, Any], history: History) -> list[di
 
     out = []
     for p in prompts:
-        if p.status not in CHECKED:
+        if p.status not in CHECKED or (only is not None and p.rel not in only):
             continue
         e: dict[str, Any] = {"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": p.status,
                              "commits": [], "needs": [], "live": [], "waits": [], "starts": {}, "landed": None,
@@ -276,7 +431,7 @@ def check(prompts: list[Any], umap: dict[str, Any], history: History) -> list[di
             if got is None and str(why).endswith(f"not on {history.branch}"):
                 new = history.resolve(ref)
                 if new:
-                    old = (history._git("rev-parse", "--short=9", ref) or ref).strip()[:9]
+                    old = history.short(ref)
                     got, why = history.landing(new)
             if got is None:
                 skipped.append(why)
@@ -319,4 +474,6 @@ def check(prompts: list[Any], umap: dict[str, Any], history: History) -> list[di
             e["half_since"] = min(int(start(u) or 0) for u in e["live"])
         else:
             e["state"] = "waiting"
+    if history.cache is not None:
+        history.cache.save()
     return out

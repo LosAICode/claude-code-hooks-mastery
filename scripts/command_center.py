@@ -488,7 +488,11 @@ def restart_plan_item(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] 
         umap = pd.load_map(view.spec)
         if umap is None:
             return None
-        plan = pp.deploy_plan(view.prompts, umap, pd.history_for(view.spec), repo=str(view.spec["repo"]))
+        # CC32: plan only what the item shows, the requested prompts and every on-main one (deploy-run ships all of
+        # main: "also ships"); deploy-plan/-ready/-run keep the full check
+        asked = {str(r.get("prompt") or "").lower() for r in reqs}
+        only = {p.rel for p in view.prompts if p.status == "on-main" or f"{p.module}/{p.id or p.name}".lower() in asked}
+        plan = pp.deploy_plan(view.prompts, umap, pd.history_for(view.spec), repo=str(view.spec["repo"]), only=only)
     except (OSError, ValueError, KeyError):
         return None
     m = pp.merged_plan(reqs, plan)
