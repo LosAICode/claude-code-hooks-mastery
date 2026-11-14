@@ -314,10 +314,15 @@ what can start in parallel.
 while another prompt of its module runs or is on a branch; no file shared with a running/on-branch prompt (its commits'
 files and its live session's worktree changes, committed, uncommitted and untracked; the live tree itself is skipped)
 or with a prompt the list already starts; no unit shared with one. A prompt's files are the backticked repo files its
-body names (a bare file name counts when one tracked file has it; folders and globs do not). The unit map's `parallel`
-block says what sharing is no conflict: `shared_units` (units nearly every change restarts: NeuroGenServer `web`,
-`-celery`) and `ignore` (globs everyone edits or only reads: docs, `tests/known_failures.txt`). Without `--parallel`
-it lists the first startable prompt per module. Every other pending prompt is listed with why it waits.
+body names: a bare file name counts when one tracked file has it; a path with a slash when it is a file from the root,
+or else when one tracked file ends in it (CC38: `core/routes.py` is `modules/blueprints/core/routes.py`); folders and
+globs do not. A name that matches two or more files is never guessed: `--json` lists it in the row's `unresolved`, and
+the text view says it once, under "Not checked". The unit map's `parallel` block says what sharing is no conflict:
+`shared_units` (units nearly every change restarts: NeuroGenServer `web`, `-celery`), `ignore` (globs everyone edits
+or only reads: docs, `tests/known_failures.txt`; dropped on every side) and `ignore_mentions` (CC38: tools prompts
+tell sessions to run, like `scripts/run_tests.py`: two prompts naming one are no conflict, but a running or on-branch
+prompt that really edits it still holds every prompt that names it). Without `--parallel` it lists the first
+startable prompt per module. Every other pending prompt is listed with why it waits.
 
 **`issues`** reads `gh issue list --state all` and lists: prompts with no issue (with the issues whose title names
 them), issues that name a prompt whose `issue:` doesn't list them, prompts named by several issues, state mismatches
