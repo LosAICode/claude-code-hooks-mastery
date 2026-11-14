@@ -48,8 +48,8 @@ def test_terminal_summary(center, capsys):
     # CC18 Do 2/8: the header is four lines; stalled counts in the Work queue line; module lines carry a bar
     assert out.startswith("Command center · 2026-10-30 16:00\nNeeds you: 1 waiting · 1 blocked\nSessions: ")
     assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
-    assert "funnels       [██░░░░░░░░] 1/5 done · 1 on main (held) · 1 running (d60450f0, 5m) · 1 pending · 1 blocked" in out
-    assert "history       [░░░░░░░░░░] 0/2 done · 1 running (c5588aac, 41m) · 1 stalled" in out
+    assert "funnels       [██░░░░░░░░] 1/5 done · 1 on main (held) · 1 running (B4@d60450f0 5m) · 1 pending · 1 blocked" in out
+    assert "history       [░░░░░░░░░░] 0/2 done · 1 running (H8b@c5588aac 41m) · 1 stalled" in out
     assert "\nSessions\n" in out and "B4" in out and "d60450f0  working" in out
     assert "Stalled" in out and "H7" in out and "gone0000" in out
     assert "Needs you (" in out and "B8" in out and "PSL = owner" in out  # CC18 Do 2: Blocked on owner → Needs you

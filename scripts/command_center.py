@@ -172,8 +172,12 @@ def module_line(m: dict[str, Any], mod_w: int = 14) -> str:
     if c.get("on-branch"):
         parts.append(f"{c['on-branch']} on branch")
     if m["running"]:
-        who = ", ".join(f"{r['sid8']}, {age(r['age_s'])}" if r else "?" for _, r in m["running"])
-        parts.append(f"{len(m['running'])} running ({who})")
+        # CC33 Do 7: which prompt each session holds (live 11-13: "8d837ce4, 17m, 8d837ce4, 17m" hid HF14 and HF16)
+        who = ", ".join(f"{p.id or p.name}@{r['sid8']} {age(r['age_s'])}" if r else f"{p.id or p.name}@?"
+                        for p, r in m["running"])
+        sids = [r["sid8"] for _, r in m["running"] if r]
+        twice = "".join(f" ⚠ {sid}: {sids.count(sid)} prompts" for sid in dict.fromkeys(sids) if sids.count(sid) > 1)
+        parts.append(f"{len(m['running'])} running ({who}){twice}")
     if m.get("active"):
         who = ", ".join(f"{r['sid8']}, {age(r['age_s'])}" for _, r in m["active"])
         parts.append(f"{len(m['active'])} active ({who})")
@@ -675,8 +679,6 @@ def top_line(r: dict[str, Any], ref_w: int = 21) -> str:
 
 def stalled_action(view: View, p: pc.Prompt, on_branch: bool = False) -> str:
     """CC18 Do 7: what a session does with a stalled row."""
-    import prompt_plan as pp
-
     ref = ref_of(p)
     wt = next((str(r["worktree"]) for r in view.runs_of(p) if r.get("worktree")), None)
     if on_branch:
@@ -684,11 +686,70 @@ def stalled_action(view: View, p: pc.Prompt, on_branch: bool = False) -> str:
         # that tree, and `park` must never be pointed at it (live 11-06: "park /opt/neurogenserver --archive")
         linked = wt if wt and os.path.isfile(os.path.join(wt, ".git")) else None
         return f"land it (merge --no-ff) or park {linked or '<worktree>'} --archive"
-    ahead = bool(pc.commits_of(p.meta))
-    if not ahead and wt and os.path.isdir(wt):
-        count = pp._git(wt, "rev-list", "--count", f"{view.spec.get('main_branch') or 'main'}..HEAD")
-        ahead = bool(count and count.strip().isdigit() and int(count) > 0)
-    return f"claim {ref} --session <yours> to resume, or set {ref} on-branch" if ahead else f"set {ref} pending"
+    work = prompt_work(view, p, wt)
+    held = [w for w in work if w["ahead"] is None or w["edits"] is None or w["ahead"] or w["edits"]]
+    if not held and not pc.commits_of(p.meta):
+        return f"set {ref} pending"
+    # CC33: never `pending` over work (live 11-13: AE1 had 7 edits, HF20 a branch 3 ahead); name what is there
+    linked = next((w["path"] for w in held if w["path"] and os.path.isfile(os.path.join(w["path"], ".git"))), None)
+    act = f"claim {ref} --session <yours> to resume, or " + (f"park {linked} --archive" if linked
+                                                             else f"set {ref} on-branch")
+    return act + "".join(f" · {_work_text(w)}" for w in held)
+
+
+def _work_text(w: dict[str, Any]) -> str:
+    if w["ahead"] is None or w["edits"] is None:
+        return f"{w['name']} commits: unreadable ⚠"
+    bits = ([f"+{w['ahead']}"] if w["ahead"] else []) + (
+        [f"{w['edits']} edit{'s' if w['edits'] != 1 else ''}"] if w["edits"] else [])
+    return f"{w['name']} " + ", ".join(bits)
+
+
+def _repo_trees(view: View) -> list[tuple[str, list[dict[str, Any]], list[str]]]:
+    """(repo, worktrees, branch names) of the prompts repo and each ``prompts.repos`` entry, read once per view."""
+    import prompt_cleanup as pcl
+
+    got = getattr(view, "_cc33_trees", None)
+    if got is None:
+        got = []
+        repos = [str(view.spec["repo"])] + [str(r["path"]) for r in view.spec.get("repos") or [] if r.get("path")]
+        for repo in dict.fromkeys(repos):
+            if not os.path.isdir(repo):
+                continue
+            refs = pcl.git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.split()
+            got.append((repo, pcl.worktrees(repo), refs))
+        view._cc33_trees = got
+    return got
+
+
+def prompt_work(view: View, p: pc.Prompt, recorded: str | None = None) -> list[dict[str, Any]]:
+    """CC33 Do 2: the prompt's worktrees and branches in every configured repo, found by name (``<module>-<id>-*``),
+    frontmatter ``branch``/``worktree`` or the worktree its session recorded, each with what it holds
+    (``prompt_cleanup.tree_work``: ``ahead``, ``edits``; None = git could not answer)."""
+    import prompt_cleanup as pcl
+
+    main = str(view.spec.get("main_branch") or "main")
+    pid, fm_branch, fm_wt = str(p.id or p.name), p.meta.get("branch"), p.meta.get("worktree")
+    out = []
+    for repo, trees, refs in _repo_trees(view):
+        on_tree = set()
+        for wt in trees:
+            if wt.get("branch"):
+                on_tree.add(wt["branch"])
+            if wt.get("main"):
+                continue
+            if not (pcl.is_prompts_tree(wt, p.module, pid, fm_branch, fm_wt)
+                    or (recorded and wt["path"].rstrip("/") == recorded.rstrip("/"))):
+                continue
+            out.append({"path": wt["path"], "name": wt.get("branch") or os.path.basename(wt["path"]),
+                        **pcl.tree_work(repo, wt, main)})
+        for b in refs:
+            if b in on_tree or b == main or not pcl.is_prompts_tree({"path": "", "branch": b}, p.module, pid, fm_branch):
+                continue
+            count = pcl.git(repo, "rev-list", "--count", f"{main}..{b}")
+            out.append({"path": None, "name": b, "edits": 0,
+                        "ahead": int(count.stdout) if count.returncode == 0 and count.stdout.strip().isdigit() else None})
+    return out
 
 
 def next_flag(p: pc.Prompt) -> str:
@@ -1420,6 +1481,16 @@ def cleanup_after(view: View, p: pc.Prompt, dry_run: bool = False) -> None:
     rows = pcl.plan(repos, pc.commits_of(p.meta), paths, p.module, str(p.id or p.name),
                     pcl.prompt_refs(q for q in view.prompts if q.rel != p.rel),
                     sbx_root=str(view.spec.get("sbx_root") or pcl.SBX_ROOT))
+    # CC33: a tree another live session works in is never this prompt's to remove (live 11-13: CC32's done removed
+    # CC33's fresh worktree, its HEAD = CC32's landing merge)
+    live = pc.live_session_ids(view.sessions, view.now)
+    others = {str(s.get("worktree")).rstrip("/"): str(s["session_id"])[:8] for s in view.sessions
+              if s.get("worktree") and str(s["session_id"]) in live and str(s["session_id"]) not in sids
+              and s.get("prompt_file") != p.rel}
+    for r in rows:
+        sid = others.get(str(r["path"]).rstrip("/"))
+        if sid and r["action"] == "remove":
+            r["action"], r["why"] = "keep", f"live session {sid} works in it"
     if not rows:
         print("clean-up: nothing left behind (no worktree, branch or sbx copy maps to it)")
         return
@@ -3083,7 +3154,8 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
         print("queued: the owner reads /cc (no live session holds it; send nothing)")
     gap = _verify_gap(view) if args.verify != "PASS" else []
     if gap:  # CC21 Do 2: what the /verify this request lacks has to cover
-        print(f"verify gap: {pr.commits_word(len(gap))} on main {'needs' if len(gap) == 1 else 'need'} /verify:")
+        print("verify gap: unreadable ⚠ (git failed); run /verify to be safe:" if gap[0]["prompt"] == pr.UNREADABLE
+              else f"verify gap: {pr.commits_word(len(gap))} on main {'needs' if len(gap) == 1 else 'need'} /verify:")
         print("\n".join(pr.gap_lines(gap, indent="  ")))
     return 0
 
