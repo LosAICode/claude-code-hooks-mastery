@@ -308,37 +308,51 @@ def verify_gap(cfg: dict[str, Any] | None = None, prompts: list[Any] | None = No
             return []
         _, log = st.run_git(repo, "show", "-s", "--format=%H%x00%P%x00%s", *shas)
     except st.GitError:
-        return []
+        # CC33 Do 8: unknown is not empty (the Needs-you verify line used to vanish on a git error)
+        return [{"sha": "", "subject": "git failed", "prompt": UNREADABLE}]
     info = {}
     for line in log.splitlines():
         sha, parents, subject = (line.split("\x00", 2) + ["", ""])[:3]
         info[sha] = (parents.split(), subject)
-    listed = [(f"{p.module}/{p.id or p.name}", s) for p in prompts or [] for s in pc.commits_of(p.meta)]
-
-    def prompt_for(candidates: list[str]) -> str | None:
-        return next((ref for ref, short in listed if any(c.startswith(short) for c in candidates)), None)
-
     rows = []
     for sha in shas:
         parents, subject = info.get(sha, ([], ""))
-        ref = prompt_for([sha])
+        ref = gap_prompt([sha], subject, prompts or [])
         if ref is None and len(parents) > 1:
             try:
-                ref = prompt_for(st.run_git(repo, "rev-list", f"{sha}^1..{sha}")[1].split())
+                ref = gap_prompt(st.run_git(repo, "rev-list", f"{sha}^1..{sha}")[1].split(), "", prompts or [])
             except st.GitError:
                 pass
         rows.append({"sha": sha, "subject": subject, "prompt": ref or "unclaimed"})
     return rows
 
 
+UNREADABLE = "unreadable"
+
+
+def gap_prompt(candidates: list[str], subject: str, prompts: list[Any]) -> str | None:
+    """``<module>/<ID>`` a gap commit belongs to: the prompt its subject names (CC33 Do 4: a session holding HF14
+    landed HF17, so HF14's ``commits:`` listed the HF17 merge), else the first prompt whose ``commits:`` names one of
+    ``candidates``."""
+    named = pc.prompt_named_in(subject, prompts) if subject else None
+    if named is not None:
+        return f"{named.module}/{named.id or named.name}"
+    return next((f"{p.module}/{p.id or p.name}" for p in prompts for short in pc.commits_of(p.meta)
+                 if any(c.startswith(short) for c in candidates)), None)
+
+
 def gap_lines(gap: list[dict[str, str]], limit: int = 10, indent: str = "      ") -> list[str]:
     """One line per gap commit (``<sha9> <subject> (<prompt>)``), the first ``limit``, then ``and N more``."""
+    if gap and gap[0]["prompt"] == UNREADABLE:
+        return [f"{indent}verify: unreadable ⚠ (git failed)"]
     lines = [f"{indent}{g['sha'][:9]} {g['subject'][:80]} ({g['prompt']})" for g in gap[:limit]]
     return lines + ([f"{indent}and {len(gap) - limit} more"] if len(gap) > limit else [])
 
 
 def gap_summary(gap: list[dict[str, str]], limit: int = 3) -> str:
     """``run /verify: covers 2 commits (3b8f9f5b7 B8, 37cefa09a A14)``: the Needs you line."""
+    if gap and gap[0]["prompt"] == UNREADABLE:
+        return "verify: unreadable ⚠ (git failed; run /verify to be safe)"
     parts = [f"{g['sha'][:9]} {g['prompt'].rsplit('/', 1)[-1]}" for g in gap[:limit]]
     more = [f"and {len(gap) - limit} more"] if len(gap) > limit else []
     return f"run /verify: covers {commits_word(len(gap))} ({', '.join(parts + more)})"

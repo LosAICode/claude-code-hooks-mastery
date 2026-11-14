@@ -616,7 +616,10 @@ def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, A
     spec = prompts_cfg(cfg) or {}
     verbs = list(spec.get("claim_verbs") or ["run", "execute", "start"])
     by_rel = {p.rel for p in prompts}
-    by_sid = {str(p.meta.get("session_id")): p.rel for p in prompts if p.status == "running" and p.meta.get("session_id")}
+    by_sid: dict[str, list[str]] = {}  # CC33: a session can hold 2+ prompts (live 11-13: HF20 and HF22, f01dc120)
+    for p in prompts:
+        if p.status == "running" and p.meta.get("session_id"):
+            by_sid.setdefault(str(p.meta.get("session_id")), []).append(p.rel)
     alive = alive_session_ids()
 
     def run_of(s: dict[str, Any], sid: str) -> dict[str, Any]:
@@ -633,10 +636,31 @@ def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, A
             rel = resolve_prompt(task, cfg, prompts) if claims_prompt(task, verbs) else None
         if rel and rel not in (s.get("released_prompts") or []):  # set back to pending/blocked by hand
             runs.setdefault(rel, []).append(run_of(s, sid))
-        own = by_sid.get(sid)  # the prompt's frontmatter names this session (claimed later or by hand)
-        if own and own != rel:
-            runs.setdefault(own, []).append(run_of(s, sid))
+        for own in by_sid.get(sid, []):  # the prompt's frontmatter names this session (claimed later or by hand)
+            if own != rel:
+                runs.setdefault(own, []).append(run_of(s, sid))
     return runs
+
+
+_NAMED_PAREN = re.compile(r"\(\s*((?:[A-Za-z][\w-]*\s+)?)([A-Za-z][\w-]*\d[\w-]*)\s*,\s*#\d+\s*\)")
+_NAMED_REF = re.compile(r"(?<![\w/.-])([a-z][a-z0-9-]*)/([A-Za-z][\w-]*\d[\w-]*)\b")
+
+
+def prompt_named_in(subject: str, prompts: list[Prompt]) -> Prompt | None:
+    """CC33 Do 4: the one prompt a commit subject names, as ``(Ops HF17, #1040)``, ``(HF17, #1040)`` or ``ops/HF17``;
+    None when it names none, or more than one prompt fits (live 11-13: the HF17 merge was credited to HF14, the prompt
+    the committing session held)."""
+    def fits(word: str, ident: str) -> list[Prompt]:
+        got = [p for p in prompts if str(p.id or "").lower() == ident.lower()]
+        if word:
+            w = word.strip().lower()
+            got = [p for p in got if p.module == w or p.module.startswith(w + "-")
+                   or f"/{w}/" in p.rel.lower() or os.path.basename(p.rel).lower().startswith(w + "-")]
+        return got
+
+    hits = {p.rel: p for m in _NAMED_PAREN.finditer(subject or "") for p in fits(m.group(1), m.group(2))}
+    hits.update({p.rel: p for m in _NAMED_REF.finditer(subject or "") for p in fits(m.group(1), m.group(2))})
+    return next(iter(hits.values())) if len(hits) == 1 else None
 
 
 def effective_status(p: Prompt, runs: list[dict[str, Any]]) -> str:

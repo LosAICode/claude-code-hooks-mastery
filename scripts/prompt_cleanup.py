@@ -188,6 +188,42 @@ def matches(wt: dict, repo: str | Path, shas: list[str], paths: set[str]) -> boo
     return False
 
 
+def tree_work(repo: str | Path, wt: dict, main: str = "main") -> dict:
+    """CC33: what a tree holds that ``pending`` would drop: ``ahead`` (commits on its HEAD not on ``main``) and
+    ``edits`` (``git status`` entries that are not noise). Either is None when git could not answer: unknown, never
+    "nothing" (live 11-13: a git timeout read as no commits)."""
+    def run(*args: str) -> str | None:
+        try:
+            p = subprocess.run(["git", "-C", wt["path"], *args], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return p.stdout if p.returncode == 0 else None
+
+    count = run("rev-list", "--count", f"{main}..HEAD")
+    status = run("status", "--porcelain", "-z")
+    edits = None
+    if status is not None:
+        entries, skip = [], False
+        for e in status.split("\0"):
+            if skip or not e:
+                skip = False
+                continue
+            skip = e[:1] in ("R", "C")  # a rename's source path follows as its own entry
+            entries.append(e[3:])
+        edits = sum(1 for e in entries if not is_noise(e))
+    return {"ahead": int(count) if count and count.strip().isdigit() else None, "edits": edits}
+
+
+def is_prompts_tree(wt: dict, module: str, pid: str, branch: str | None = None, path: str | None = None) -> bool:
+    """CC33: a tree is the prompt's by name (``<module>-<id>`` or ``<module>-<id>-*``, path basename or branch) or by
+    the prompt's frontmatter ``branch``/``worktree``."""
+    stem = f"{module}-{pid}".lower()
+    names = [os.path.basename(wt["path"].rstrip("/")).lower(), str(wt.get("branch") or "").lower()]
+    if any(n == stem or n.startswith(stem + "-") for n in names):
+        return True
+    return bool((branch and wt.get("branch") == branch) or (path and wt["path"].rstrip("/") == path.rstrip("/")))
+
+
 def plan(repos: list[str], shas: list[str], session_paths: set[str], module: str, pid: str, refs: dict[str, str],
          busy: Iterable[str] | None = None, sbx_root: str = SBX_ROOT) -> list[dict]:
     """Every worktree, branch and sandbox copy the prompt left, each with action ``remove`` or ``keep`` + reason."""

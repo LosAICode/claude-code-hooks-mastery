@@ -685,6 +685,35 @@ prompts, and asked git again on every run where each sha landed (`History.landin
   git's). One known gap: a *deployed* prompt with a later commit still waiting is not in the view's "also ships"
   unless it is requested. `deploy-plan` lists it.
 
+## Right session, prompt and branch (CC33, 2026-11-13)
+
+On 11-13 `/cc` told sessions to `set ops/AE1 pending` and `set ops/HF20 pending`. AE1's worktree had 7 uncommitted
+edits, and HF20's branch was 3 commits ahead with 4 more edits. The fixes:
+
+- **Stalled advice** (`stalled_action` → `prompt_work`) finds the prompt's own trees in the prompts repo and each
+  `prompts.repos` entry. A tree matches by name (`<module>-<id>` or `<module>-<id>-*`, from the path's basename or the
+  branch), by frontmatter `branch`/`worktree`, or because its session recorded it. Branches with no worktree count
+  too. `prompt_cleanup.tree_work` reads each tree's commits ahead of main and its non-noise `git status` entries.
+  `set … pending` is advised only when every tree is readable and empty and `commits:` is empty. Otherwise the advice
+  is `claim … --session <yours> to resume, or park <tree> --archive`, plus what was found
+  (`· ops-hf20-fa-version +3, 4 edits`). A tree git can't read shows `commits: unreadable ⚠`, never "nothing".
+- **One session, several prompts.** `prompt_center.join` attaches a session to every running prompt whose
+  frontmatter names it, not just the last one. The module line names each prompt (`HF14@8d837ce4 17m`) and flags a
+  session holding two (`⚠ 8d837ce4: 2 prompts`).
+- **Commit credit.** If a commit's subject names a prompt (`(Ops HF17, #1040)`, `(HF17, #1040)` or `ops/HF17`;
+  `prompt_center.prompt_named_in` takes it only when exactly one prompt fits), the tracker adds the commit to that
+  prompt's `commits:`. Otherwise it goes to the prompt the session holds, as before. The verify gap's
+  `prompt_ready.gap_prompt` checks the subject first.
+- **Worktree adoption.** A `cd` (or a new cwd) becomes a session's worktree only under `prompts.repo`, a
+  `prompts.repos` path or `prompts.worktree_root`. Without a `prompts` block, any path still counts.
+- **Unknown is not empty.** On a git error, `verify_gap` returns one `unreadable` row. The Needs-you line then reads
+  `verify: unreadable ⚠ (git failed; run /verify to be safe)` instead of disappearing.
+- **Clean-up on `done`** (`cleanup_after`) keeps any tree that another live session records as its worktree. On
+  11-13, CC32's `done` removed CC33's freshly made tree, because that tree's HEAD was CC32's landing merge.
+- **Parked owners** (neurogenserver `scripts/cleanup_dev_copies.prompt_of`): a frontmatter `worktree`/`branch`/
+  `session_id` match comes first (`session_id` = a session that recorded the tree). After that, the old "mentions the
+  path or branch" match is used. READMEs never own a tree, and open prompts come before closed ones.
+
 ## What the hooks do
 
 - **Claim.** On any message that names a prompt file while the session holds no prompt (CC8: not only the first; a

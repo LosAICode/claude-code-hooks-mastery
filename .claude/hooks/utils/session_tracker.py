@@ -403,18 +403,32 @@ def _refresh_branch(data: dict[str, Any], git: GitRunner) -> None:
         data["branch"] = None
 
 
+def _project_path(path: str, cfg: dict[str, Any]) -> bool:
+    """CC33 Do 6: a path a session may take as its worktree: under the prompts repo, a ``prompts.repos`` path or
+    ``prompts.worktree_root``. Without a ``prompts`` block every path counts (the tracker's generic use)."""
+    spec = cfg.get("prompts")
+    if not isinstance(spec, dict) or not spec.get("repo"):
+        return True
+    roots = [str(spec["repo"]), str(spec.get("worktree_root") or "")]
+    roots += [str(r.get("path") or "") for r in spec.get("repos") or [] if isinstance(r, dict)]
+    path = os.path.normpath(path)
+    return any(r and (path == os.path.normpath(r) or path.startswith(os.path.normpath(r) + os.sep)) for r in roots)
+
+
 def _on_bash(data: dict[str, Any], payload: dict[str, Any], cfg: dict[str, Any], git: GitRunner) -> None:
     command = str((payload.get("tool_input") or {}).get("command") or "")
     cwd = str(payload.get("cwd") or data.get("last_cwd") or "")
     expect = _expected(command, cwd, data.get("worktree"), cfg)  # the worktree as PreToolUse saw it
     moved = worktree_from_command(command, cwd)
+    if moved and not _project_path(moved, cfg):
+        moved = None  # CC33 Do 6: a checkout outside the project (live 11-13: the memory repo's `master`)
     if moved and moved != data.get("worktree") and os.path.isdir(moved):
         try:  # only a git checkout counts as a worktree (`cd /tmp` does not)
             data["branch"] = branch_of(moved, git)
             data["worktree"] = moved
         except GitError:
             pass
-    elif cwd and cwd != data.get("last_cwd"):
+    elif cwd and cwd != data.get("last_cwd") and _project_path(cwd, cfg):
         data["worktree"] = cwd
         _refresh_branch(data, git)
     data["last_cwd"] = cwd
@@ -715,7 +729,21 @@ def _credit_prompt(data: dict[str, Any], rows: list[dict[str, Any]], cfg: dict[s
     import importlib
 
     pc = importlib.import_module(_PROMPT_CENTER_MODULE)
-    rel = str(data["prompt_file"])
+    held = str(data["prompt_file"])
+    # CC33 Do 4: a commit whose subject names a prompt goes to that prompt (live 11-13: 8d837ce4 held HF14 while it
+    # landed HF17, so HF14's commits: listed the HF17 merge); the rest to the prompt the session holds
+    subjects = {c["sha"]: str(c.get("subject") or "") for c in rows}
+    named_any = any(re.search(r"#\d+\)|[a-z]/[A-Za-z]", subjects.get(sha, "")) for sha in shas)
+    prompts = pc.scan(cfg) if named_any else []
+    by_rel: dict[str, list[str]] = {}
+    for sha in shas:
+        p = pc.prompt_named_in(subjects.get(sha, ""), prompts) if prompts else None
+        by_rel.setdefault(p.rel if p is not None else held, []).append(sha)
+    for rel, group in by_rel.items():
+        _credit_one(pc, spec, repo, rel, group)
+
+
+def _credit_one(pc: Any, spec: dict[str, Any], repo: str, rel: str, shas: list[str]) -> None:
     added = pc.add_commits(spec, rel, shas)
     if not added or not spec.get("commit_claims", True):
         return
