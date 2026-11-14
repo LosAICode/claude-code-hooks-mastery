@@ -62,7 +62,9 @@ prompt whose session is gone shows as `stalled`.
 ## Commands
 
 ```
-python3 scripts/command_center.py                 # summary per module, then Sessions / Stalled / Blocked on owner / Parked / Next up
+python3 scripts/command_center.py                 # one screen (CC39): header, Needs you, Sessions, Work queue line, Top, Modules
+python3 scripts/command_center.py work            # the session work (CC39): Stalled, Next up, Proofs owed, Parked, Parked N GB
+python3 scripts/command_center.py --full          # the pre-CC39 view: every section, every action and proof paragraph
 python3 scripts/command_center.py --module M      # every prompt of one module (order, id, status, owner, session, commit, updated, title)
 python3 scripts/command_center.py --all           # every module, including skipped and superseded
 python3 scripts/command_center.py --json          # for scripts (ops checks); --json --prompts adds every prompt with its frontmatter
@@ -105,7 +107,7 @@ header counts, `parked` the Parked prompts with their `tip` and `age_s`, and `st
 3 days+ (shown under Stalled). CC18 adds `needs_you` (the Needs you items: `{kind, ref, rel, detail, action, age_s}`)
 and `work_queue` (`{running, stalled, parked, proofs_owed, startable}`); every older key stays.
 
-**The default view** (CC18) says what the owner does, then what sessions do, in 120 columns. Header: the stamp;
+**The full view** (`--full`; the default view until CC39, which keeps it with the CC39 header) says what the owner does, then what sessions do, in 120 columns. Header: the stamp;
 `Needs you: 1 restart plan · N deploy requests · N waiting · N held · N blocked · N decisions` (exactly the Needs you items; `Nothing
 needs you` when there are none); `Sessions: N live · N working · N idle · N without a prompt · today $N` (CC24: today's
 cost from the usage cache, the Plan week line's number); `Work queue: N running ·
@@ -819,6 +821,38 @@ Now:
 - **MEMORY.md over its cap** (measured by the usage cache, `usage_cache.memory_over`) is the last Needs-you item:
   `MEMORY.md 20 KB > 10 KB: move the oldest "Current work" lines to memory_index_more.md`. It is report only. /cc
   never edits a memory file; a session moves the lines.
+
+## One screen (CC39, 2026-11-14)
+
+On 11-14 the bare `/cc` was 323 lines, 26,421 bytes and 120 columns wide (163 lines over 80), and cc.md had the model
+echo it, so every line entered the transcript twice. Most of it was session work (Stalled 62 lines, Proofs owed ~90,
+Parked GB ~30) and repeats (a waiting session in Needs you and in Sessions, a hint on every row, the restart plan's proof
+paragraphs). Now the bare landing is at most 45 lines (`cc_render.LANDING_LINES`) and 100 columns:
+
+- **Width**: `min(120, terminal columns)` on a TTY, else 100 (`PIPE_WIDTH`). Every landing line is cut by display
+  columns (`cols`: East-Asian wide = 2) with `…`, never wrapped. Colour only on a TTY with `NO_COLOR` unset.
+- **Header, 3 lines, each number once**: `Command center <stamp> · Needs you: …`; `Sessions N live · … · Queue N
+  running · N stalled · …`; `Deploy: … · Plan week: … · today $N` (parts dropped from the right to fit). Then the
+  disk line only past a ⚠ threshold, and `Morning <date> · report reports/morning/<date>.md` on the first bare landing
+  of the day (`landing-seen.json` next to the CC32 landing cache; nothing written with `CC_LANDING_CACHE=off`).
+- **Needs you** always prints in full: one heading per run of one kind carries its hint once (`Waiting → answer in that
+  session`, `Blocked → … (--full has each path)`, `Decisions → set <ref> --needs-owner "answered: <your words>" …`),
+  then one numbered line per item (1..n, no gap). The restart plan is 3 lines (requests → units and guards; proofs and
+  credits, naming any over 5 cr; the `deploy-run --owner-ok` line). Decisions: 10 shown, then `+N more: inbox`.
+- **Sessions**: `Sessions · K more live (M under Needs you)`, then each live session not already printed, with no `$`.
+- **Work queue**: one line of drill-downs (`stalled & parked 3.5 GB: /cc work · proofs owed: proofs · startable:
+  next`); its counts are in the header.
+- **Top** gets the lines left (0-5 rows, refs already printed skipped), and **Modules** collapses to one line
+  (`Modules: N with work · M more → --all (names)`) when its block does not fit. Owner decision 11-14: the owner's
+  rows are never cut; what drops out is in `--full`, `work` and `top`.
+
+`work` prints Stalled, Next up, Proofs owed, Parked and Parked N GB, each heading with its hint once and rows with only
+the specifics; 3+ rows whose ids share a stem and a common word prefix or suffix collapse to one
+(`ops/NF20261110… ×15 (a b c …): …`). It wraps at the width (session-facing, accuracy first). `--full` is the old view
+rebuilt from the same rows. All wording lives in `scripts/cc_render.py` (`landing`, `work`, `full`, `render_json`,
+`render_html`); `command_center.py` builds the data (`needs_you_rows`, `restart_plan_row`, `stalled_facts`) and
+re-exports the moved helpers. `--json` keeps every key and adds `needs_you_rows` and `landing: {lines, width}`.
+`prompt_morning.session_summary` no longer prints the report path; its picks use repo-relative paths.
 
 ## What the hooks do
 

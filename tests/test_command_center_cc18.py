@@ -48,7 +48,7 @@ def section(out, title):
 def test_a_long_module_key_never_runs_into_its_id(tree, capsys):
     add(tree, "Business-Intelligence", "B2")
     add(tree, "Business-Intelligence", "B13", "on-main")
-    out = out_of(capsys)
+    out = out_of(capsys, "--full")
     assert "business-intelligence B2" in out  # Next up
     assert "business-intelligence/B13" in out  # Top 5
     assert "business-intelligenceB2" not in out and "business-intelligence…" not in out
@@ -116,7 +116,7 @@ def test_needs_you_lists_owner_items_in_order_each_with_its_action(owner_items, 
 
 
 def test_the_view_shows_needs_you_numbered_with_arrows_and_drops_inbox_and_blocked(owner_items, capsys):
-    out = out_of(capsys)
+    out = out_of(capsys, "--full")
     block = section(out, "Needs you (5)")
     assert "   1  deploy request" in block and "   5  decision" in block
     assert "→ deploy-ready --answer" in block and "→ unhold zeta/H" in block
@@ -124,11 +124,11 @@ def test_the_view_shows_needs_you_numbered_with_arrows_and_drops_inbox_and_block
 
 
 def test_header_counts_exactly_the_needs_you_items_then_sessions_and_work_queue(owner_items, capsys):
-    lines = out_of(capsys).splitlines()
-    assert lines[0].startswith("Command center · ") and "Needs" not in lines[0]
-    assert lines[1] == "Needs you: 1 deploy request · 1 waiting · 1 held · 1 blocked · 1 decision"
-    assert lines[2].startswith("Sessions: 2 live · ") and "1 waiting" not in lines[2]
-    assert lines[3].startswith("Work queue: ") and "proofs owed" in lines[3]
+    lines = out_of(capsys, "--full").splitlines()
+    # CC39: line 1 the stamp + Needs you (the title drops first at 100 columns), line 2 Sessions + Queue
+    assert lines[0].endswith(" · Needs you: 1 deploy request · 1 waiting · 1 held · 1 blocked · 1 decision")
+    assert lines[1].startswith("Sessions 2 live · ") and "1 waiting" not in lines[1]
+    assert " Queue " in lines[1] and "proofs owed" in lines[1]
 
 
 def test_json_keeps_every_cc17_key_and_adds_needs_you_and_work_queue(owner_items, capsys):
@@ -148,7 +148,7 @@ def test_a_decision_on_a_prompt_a_live_session_holds_is_answered_there(tree, cap
 def test_a_long_request_note_is_cut_with_where_to_read_it_whole(tree, capsys):
     add(tree, "Zeta", "K", "on-main")
     pq.add("zeta/K", "word " * 40 + "end", None)
-    block = section(out_of(capsys), "Needs you (1)")
+    block = section(out_of(capsys, "--full"), "Needs you (1)")
     assert "end" not in block and "(`requests` has it whole)" in block
 
 
@@ -159,7 +159,7 @@ def test_a_request_for_a_deployed_prompt_is_stale_and_close_stale_closes_it(tree
     add(tree, "Zeta", "D", "deployed")
     add(tree, "Zeta", "M", "on-main")
     stale, live = pq.add("zeta/D", "old", None), pq.add("zeta/M", "new", None)
-    assert "1 deploy request" in out_of(capsys).splitlines()[1]
+    assert "1 deploy request" in out_of(capsys).splitlines()[0]  # CC39: header line 1
     rows = out_of(capsys, "requests")
     assert "stale (prompt deployed)" in rows.split(stale["id"], 1)[1].splitlines()[0]
     assert "stale" not in rows.split(live["id"], 1)[1].splitlines()[0]
@@ -225,7 +225,7 @@ def test_top_does_not_call_a_dependency_or_proof_ask_needs_you(tree, capsys):
 
 def test_next_up_says_waits_on_for_a_dependency_ask(tree, capsys):
     add(tree, "Zeta", "W", needs_owner='"waits on K landing"')
-    line = next(ln for ln in out_of(capsys).splitlines() if "zeta" in ln and " W " in ln)
+    line = next(ln for ln in out_of(capsys, "--full").splitlines() if "zeta" in ln and " W " in ln)
     assert "⚑ waits on K landing" in line and "needs owner" not in line
 
 
@@ -261,13 +261,13 @@ def test_session_rows_carry_the_last_tool_and_drop_the_generic_reason(tree):
 
 def test_a_stalled_prompt_with_no_commits_says_set_it_pending(tree, capsys):
     add(tree, "Zeta", "R", "running", session_id="gone0000-1111")
-    block = section(out_of(capsys), "  Stalled (1)")
+    block = section(out_of(capsys, "--full"), "  Stalled (1)")
     assert "→ set zeta/R pending" in block
 
 
 def test_a_stalled_prompt_with_commits_says_claim_or_set_on_branch(tree, capsys):
     add(tree, "Zeta", "R", "running", session_id="gone0000-1111", commits="[abc1234]")
-    block = section(out_of(capsys), "  Stalled (1)")
+    block = section(out_of(capsys, "--full"), "  Stalled (1)")
     assert "→ claim zeta/R --session <yours> to resume, or set zeta/R on-branch" in block
 
 
@@ -280,7 +280,7 @@ def test_a_stale_branch_says_land_or_park_with_its_worktree(tree, capsys, monkey
                                session("ended000-3333", state="ended", prompt_file=rel, worktree=str(wt))])
     monkeypatch.setattr(cc, "stale_branches", lambda v: [("zeta", next(p for p in v.prompts if p.id == "B"),
                                                            "abc1234", 4 * 86400)])
-    block = section(out_of(capsys), "  Stalled (1)")
+    block = section(out_of(capsys, "--full"), "  Stalled (1)")
     assert f"→ land it (merge --no-ff) or park {wt} --archive" in re.sub(r"\n +", " ", block)  # the long path wraps
 
 
@@ -289,11 +289,11 @@ def test_a_stale_branch_says_land_or_park_with_its_worktree(tree, capsys, monkey
 
 def test_the_work_queue_holds_session_work_and_says_proofs_owed(tree, capsys):
     add(tree, "Zeta", "R", "running", session_id="gone0000-1111")
-    out = out_of(capsys)
+    out = out_of(capsys, "--full")
     queue = out.split("\nWork queue\n", 1)[1].split("\nModules\n", 1)[0]
     assert "  Stalled (1)" in queue and "  Proofs owed: 1 deployed prompt (`proofs`)" in queue
     assert out.index("\nWork queue\n") > out.index("\nSessions\n")
-    assert "1 stalled" in out.splitlines()[3] and "stalled" not in out.splitlines()[1]
+    assert "1 stalled" in out.splitlines()[1] and "stalled" not in out.splitlines()[0]  # CC39: Queue on line 2
 
 
 def test_no_line_of_the_view_passes_120_columns(tree, capsys):
@@ -341,7 +341,7 @@ def test_a_stale_branch_never_offers_to_park_a_main_tree(tree, capsys, monkeypat
                                session("ended000-3333", state="ended", prompt_file=rel, worktree=str(tree))])
     monkeypatch.setattr(cc, "stale_branches", lambda v: [("zeta", next(p for p in v.prompts if p.id == "B"),
                                                            "abc1234", 4 * 86400)])
-    block = section(out_of(capsys), "  Stalled (1)")
+    block = section(out_of(capsys, "--full"), "  Stalled (1)")
     assert "→ land it (merge --no-ff) or park <worktree> --archive" in block and str(tree) not in block
 
 

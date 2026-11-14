@@ -70,13 +70,13 @@ def test_all_three_renderers_read_view_sections(owner_items, capsys, monkeypatch
     def spy(view):
         calls.append(1)
         s = real(view)
-        s["needs_you"][0]["action"] = "SENTINEL-ACTION"
+        s["needs_you"][0]["id"] = "SENTINEL-ID"  # CC39: rows are data; each renderer words the action
         return s
 
     monkeypatch.setattr(cc, "view_sections", spy)
-    assert "→ SENTINEL-ACTION" in out_of(capsys)
-    assert view_json(capsys)["needs_you"][0]["action"] == "SENTINEL-ACTION"
-    assert "SENTINEL-ACTION" in page(capsys)
+    assert "SENTINEL-ID" in out_of(capsys)
+    assert view_json(capsys)["needs_you"][0]["action"] == "deploy-ready --answer SENTINEL-ID"
+    assert "deploy-ready --answer SENTINEL-ID" in page(capsys)
     assert calls == [1, 1, 1], "each renderer builds the sections once"
 
 
@@ -84,7 +84,7 @@ def test_all_three_renderers_read_view_sections(owner_items, capsys, monkeypatch
 
 
 def test_the_page_holds_the_same_needs_you_items_in_order_as_the_terminal(owner_items, capsys):
-    term = needs_you_of_terminal(out_of(capsys), 5)
+    term = needs_you_of_terminal(out_of(capsys, "--full"), 5)  # CC39: each row's action is --full's
     assert len(term) == 5
     assert needs_you_of_page(page(capsys)) == term
     assert term[0] == ("zeta/K", f"deploy-ready --answer {owner_items['id']}")
@@ -102,7 +102,7 @@ def test_the_header_chips_say_what_the_header_lines_say(owner_items, capsys):
     lines = out_of(capsys).splitlines()
     text = html.unescape(page(capsys))
     chips = text.split("<div class=chips>", 1)[1].split("</div>", 1)[0]
-    for line in lines[1:4]:  # Needs you / Sessions / Work queue
+    for line in ("Needs you: " + lines[0].split("Needs you: ", 1)[1], lines[1]):  # CC39: Needs you / Sessions + Queue
         assert line in chips, line
     assert "1 deploy request · 1 waiting · 1 held · 1 blocked · 1 decision" in chips
 

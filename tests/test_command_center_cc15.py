@@ -178,7 +178,7 @@ def test_an_on_branch_prompt_idle_3_days_is_stalled_not_parked(box, capsys):
                                                 "updated": "2026-10-26T09:00:00"})
     write_prompt(box, "agents/Agents-A4-X.md", {"id": "A4", "status": "on-branch", "commits": '["def123456"]',
                                                 "updated": "2026-10-29T09:00:00"})
-    run()
+    run("--full")
     out = capsys.readouterr().out
     stalled = out.split("Stalled")[1].split("\n\n")[0]
     parked = out.split("Parked (")[1].split("\n\n")[0]

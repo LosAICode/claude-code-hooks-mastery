@@ -147,8 +147,8 @@ def test_needs_you_shows_one_restart_plan_not_a_row_per_request(four, capsys):
     assert "also ships: voice" in it["detail"]
     assert it["action"] == 'deploy-run --owner-ok "<your words>"'
     assert [p.split(":")[0] for p in it["proofs"]] == ["bi/B8", "legal/LD2", "security/L3", "fileproc/FP2"]
-    text = out_of(capsys)
-    assert text.splitlines()[1].startswith("Needs you: 1 restart plan")
+    text = out_of(capsys, "--full")
+    assert "· Needs you: 1 restart plan" in text.splitlines()[0]  # CC39: header line 1
     assert "restart plan" in text and "proof: security/L3: probe L3; 0 credits" in text
     assert text.count("deploy-ready --answer") == 0
 

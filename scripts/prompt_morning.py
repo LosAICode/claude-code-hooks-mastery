@@ -479,6 +479,20 @@ def report_path(date: str) -> Path:
     return Path(os.environ.get("CC_MORNING_DIR") or REPORTS_DIR) / f"{date}.md"
 
 
+def report_rel(date: str, root: Path | None = None) -> str | None:
+    """CC39: today's report as a path relative to ``root`` (this repo), else to ``~``, else absolute; None when
+    there is none."""
+    rp = report_path(date)
+    if not rp.exists():
+        return None
+    for base, lead in ((root or Path(__file__).resolve().parent.parent, ""), (Path.home(), "~/")):
+        try:
+            return lead + str(rp.resolve().relative_to(base.resolve()))
+        except ValueError:
+            continue
+    return str(rp)
+
+
 def counts(view: Any, top: list[dict[str, Any]]) -> dict[str, int]:
     rows = sweep_rows(view)
     return {"owed": sum(1 for r in rows if r["owed"]), "deployed": len(rows),
@@ -545,14 +559,12 @@ def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[st
 
 
 def session_summary(view: Any, top: list[dict[str, Any]], date: str) -> str:
-    """At most ``SUMMARY_MAX_LINES`` lines: the counts, today's report when it exists, the top 3 to claim."""
+    """At most ``SUMMARY_MAX_LINES`` lines: the counts, then the top 3 to claim (repo-relative paths, CC39)."""
     c = counts(view, top)
-    rp = report_path(date)
     head = (f"Morning {date}: {c['deployed']} proofs owed ({c['owed']} with no live holder"
-            + (f", {c['legacy']} before tracking" if c["legacy"] else "") + f") · {c['fix']} fix tasks"
-            + (f" · report {rp}" if rp.exists() else ""))
-    repo = Path(str(view.spec["repo"]))
-    picks = [f"  {r['rank']}. run {repo / r['rel']}  ({r['why'][:70]})" for r in top[:3]]
+            + (f", {c['legacy']} before tracking" if c["legacy"] else "") + f") · {c['fix']} fix tasks")
+    # CC39 Do 10: repo-relative paths (`run` resolves them, CC35); the report path is /cc's first landing of the day
+    picks = [f"  {r['rank']}. run {r['rel']}  ({r['why'][:70]})" for r in top[:3]]
     lines = [head, "Top 3 to claim (`run <path>` as your first message):", *picks] if picks else [head]
     return "\n".join(lines[:SUMMARY_MAX_LINES])
 
@@ -565,4 +577,5 @@ def header_line(view: Any) -> str | None:
         return None
     rows = sweep_rows(view)
     legacy = sum(1 for r in rows if r["legacy"])
-    return f"Morning {date} · {len(rows)} proofs owed" + (f" ({legacy} before tracking)" if legacy else "") + f" · report {rp}"
+    return (f"Morning {date} · {len(rows)} proofs owed" + (f" ({legacy} before tracking)" if legacy else "")
+            + f" · report {report_rel(date) or rp}")

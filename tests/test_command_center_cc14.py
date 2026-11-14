@@ -389,7 +389,7 @@ def report(box, tmp_path):
 
 
 def test_cc_shows_the_disk_header_and_parked_gb_by_prompt_oldest_first(report, capsys):
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
     assert "Disk · / 74% · /tmp 96% ⚠ · report 10-30 04:30" in out.splitlines()
     assert "Parked, 3.5 GB (worktrees with unmerged commits, untouched 7 d+;" in out

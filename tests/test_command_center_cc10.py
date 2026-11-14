@@ -94,7 +94,7 @@ def test_deploy_run_refuses_a_held_prompt_even_with_the_owners_ok(box, capsys, t
 def test_view_lists_holds_under_needs_you(box, capsys):
     run("hold", "agents/A1", "--owner", "not today", "--no-commit")
     capsys.readouterr()
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
     section = out.split("\nNeeds you (", 1)[1]  # CC18 Do 2: Blocked on owner → Needs you
     assert "A1" in section.split("\n\n", 1)[0] and 'held by the owner ("not today")' in section
@@ -179,7 +179,7 @@ def test_view_inbox_shows_open_requests_oldest_first(box, capsys, tmp_path, monk
     run("--now", "2026-10-30T15:40:00", "request", "agents/A1", "--verify", "none", "--proof-cost", "0", "--note", "closed")
     pq.update(lambda r: r["note"] == "closed", {"state": "done"})
     capsys.readouterr()
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
     inbox = out.split("\nNeeds you (", 1)[1].split("\n\n", 1)[0]  # CC18 Do 2: the view's Inbox → Needs you
     assert inbox.index("first") < inbox.index("second") and "closed" not in inbox

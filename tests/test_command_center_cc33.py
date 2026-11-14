@@ -15,7 +15,7 @@ from test_prompt_status_folders import tree  # noqa: F401  (fixture)
 
 
 def stalled_block(capsys):
-    return re.sub(r"\n +", " ", section(out_of(capsys), "  Stalled (1)"))  # long paths wrap
+    return re.sub(r"\n +", " ", section(out_of(capsys, "--full"), "  Stalled (1)"))  # long paths wrap; CC39: --full
 
 
 def worktree(repo, path, branch):
@@ -87,7 +87,7 @@ def test_one_session_named_by_two_running_prompts_joins_both(tree):
 def test_the_module_line_names_each_prompt_and_flags_a_session_with_two(tree, capsys):
     add(tree, "Zeta", "R", "running", session_id="live0000-1111")
     add(tree, "Zeta", "S", "running", session_id="live0000-1111")
-    line = next(ln for ln in out_of(capsys).splitlines() if ln.startswith("zeta ") and "running" in ln)
+    line = next(ln for ln in out_of(capsys, "--full").splitlines() if ln.startswith("zeta ") and "running" in ln)  # CC39
     assert re.search(r"2 running \(R@live0000 \S+, S@live0000 \S+\) ⚠ live0000: 2 prompts", line), line
 
 

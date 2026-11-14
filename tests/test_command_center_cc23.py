@@ -109,9 +109,9 @@ def usage(box, tmp_path, fakebin):
 def test_cc_shows_the_plan_line_and_hygiene_from_the_cache_only(usage, capsys):
     usage["cache"].parent.mkdir(parents=True)
     usage["cache"].write_text(json.dumps(cache_of(21.4 * 70, NOW_TS)))
-    assert run() == 0
+    assert run("--full") == 0  # CC39: --full prints the disk line even below a warning
     lines = capsys.readouterr().out.splitlines()
-    plan = next(x for x in lines if x.startswith("Plan week:"))
+    plan = next(x for x in lines if "· Plan week:" in x)  # CC39: header line 3, after Deploy
     assert "≈ 70% used" in plan
     disk = next(x for x in lines if x.startswith("Disk ·"))
     assert "MEMORY.md 18 KB ⚠ (cap 10 KB)" in disk and "projects 3.9 GB" in disk
@@ -136,7 +136,7 @@ def test_cc_html_and_json_never_run_ccusage(usage, capsys):
 
 def test_no_cache_yet_shows_stale_not_a_crash(usage, capsys):
     assert run() == 0
-    plan = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("Plan week:"))
+    plan = next(x for x in capsys.readouterr().out.splitlines() if "· Plan week:" in x)  # CC39: header line 3
     assert "stale: usage refresher did not run" in plan
     assert not usage["marker"].exists()
 

@@ -43,11 +43,11 @@ def run(*args):
 
 
 def test_terminal_summary(center, capsys):
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
-    # CC18 Do 2/8: the header is four lines; stalled counts in the Work queue line; module lines carry a bar
-    assert out.startswith("Command center · 2026-10-30 16:00\nNeeds you: 1 waiting · 1 blocked\nSessions: ")
-    assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
+    # CC39: the header is three lines; stalled counts in the Queue part of line 2; module lines carry a bar
+    assert out.startswith("Command center 10-30 16:00 · Needs you: 1 waiting · 1 blocked\nSessions ")
+    assert " · Queue 2 running · 1 stalled" in out.splitlines()[1]
     assert "funnels       [██░░░░░░░░] 1/5 done · 1 on main (held) · 1 running (B4@d60450f0 5m) · 1 pending · 1 blocked" in out
     assert "history       [░░░░░░░░░░] 0/2 done · 1 running (H8b@c5588aac 41m) · 1 stalled" in out
     assert "\nSessions\n" in out and "B4" in out and "d60450f0  working" in out
@@ -289,7 +289,7 @@ def test_next_up_ranks_prompts_needing_no_owner_first(center, capsys):
     (center / "docs/Prompts/history/History-H8b-Paid-Paths-Without-Rows.md").write_text("---\nstatus: done\n---\n# H8b\n")
     (center / "docs/Prompts/funnels/Funnels-B12-4-Webinar.md").write_text(
         "---\nstatus: pending\norder: 9d\nneeds_owner: \"no\"\n---\n# B12-4: webinar honesty\n")
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
     nxt = out.split("Next up", 1)[1].split("\n\n", 1)[0].strip().splitlines()
     b12, h9 = (next(i for i, line in enumerate(nxt) if ident in line) for ident in ("B12-4", "H9"))
@@ -384,11 +384,10 @@ def test_every_live_session_is_listed_even_when_its_prompt_is_past_running(cente
         session("f2f2f2f2-6666", state="waiting_on_owner", seen=2, task="look at the logs"),
         session("ended000-7777", state="ended", prompt_file="docs/Prompts/funnels/Funnels-B11-Perf.md"),
     ])
-    assert run() == 0
+    assert run("--full") == 0
     out = capsys.readouterr().out
-    assert out.splitlines()[1] == "Needs you: 2 waiting · 1 blocked"  # CC18 Do 2/8: stalled → the Work queue line
-    assert out.splitlines()[2] == "Sessions: 4 live · 2 working · 1 without a prompt"
-    assert out.splitlines()[3].startswith("Work queue: 2 running · 1 stalled")
+    assert out.splitlines()[0].endswith(" · Needs you: 2 waiting · 1 blocked")  # CC39: stalled → the Queue part
+    assert out.splitlines()[1].startswith("Sessions 4 live · 2 working · 1 without a prompt · Queue 2 running · 1 stalled")
     rows = out.split("\nSessions\n", 1)[1].split("\n\n", 1)[0]
     assert "e1e1e1e1  working" in rows and "B11" in rows and "deployed" in rows
     assert "f2f2f2f2  WAITING ON YOU" in rows and "no prompt · look at the logs" in rows

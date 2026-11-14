@@ -12,9 +12,9 @@ def add(root, folder, ident, status="pending", **meta):
                 ident, when="2020-01-02T00:00:00")
 
 
-def view(capsys):
+def view(capsys, *args):
     capsys.readouterr()
-    assert run() == 0
+    assert run(*args) == 0
     return capsys.readouterr().out
 
 
@@ -22,7 +22,7 @@ def test_sections_run_from_what_needs_you_to_the_totals(tree, capsys):
     add(tree, "Zeta", "K", "blocked", needs_owner='"pick one"')
     add(tree, "Zeta", "R", "running", session_id="gone0000-1111")
     pq.add("zeta/K", "note", None)
-    out = view(capsys)
+    out = view(capsys, "--full")  # CC39: the old sections are --full's
     order = ["\nNeeds you (", "\nSessions\n", "\nWork queue\n", "Stalled", "Top 5", "Next up", "\nModules"]  # CC18 Do 2
     at = [out.index(s) for s in order]
     assert at == sorted(at), order
@@ -31,29 +31,29 @@ def test_sections_run_from_what_needs_you_to_the_totals(tree, capsys):
 def test_header_says_what_needs_you_first_and_drops_zeros(tree, capsys):
     add(tree, "Zeta", "K", "blocked")
     pq.add("zeta/K", "note", None)
-    head = view(capsys).splitlines()[1]  # CC18 Do 2: line 2 counts the Needs you items
+    head = view(capsys).splitlines()[0]  # CC39: line 1 counts the Needs you items
     assert "Needs you: 1 deploy request · 1 blocked" in head
     assert "waiting" not in head and "stalled" not in head
 
 
 def test_header_says_so_when_nothing_needs_you(tree, capsys):
-    head = view(capsys).splitlines()[1]  # CC18 Do 2
+    head = view(capsys).splitlines()[0]  # CC39: line 1
     assert "Nothing needs you" in head and "blocked" not in head
 
 
 def test_the_now_and_deploy_lines_sit_right_under_the_header(tree, capsys, monkeypatch):
     monkeypatch.setattr(cc, "deploy_line", lambda v: "Deploy: OK")
-    lines = view(capsys).splitlines()
-    # CC18 Do 2/8: Needs you, Sessions and Work queue lines, then Deploy
-    assert lines[2].startswith("Sessions: ") and lines[3].startswith("Work queue: ")
-    assert lines[4] == "Deploy: OK" and lines[5] == ""
+    lines = view(capsys, "--full").splitlines()
+    # CC39: Needs you line, then Sessions + Queue on one line, then Deploy
+    assert lines[0].startswith("Command center ") and lines[1].startswith("Sessions ") and " Queue " in lines[1]
+    assert lines[2] == "Deploy: OK" and lines[3] == ""
 
 
 def test_finished_modules_collapse_into_one_line(tree, capsys):
     for i in ("D1", "D2"):
         add(tree, "Omega", i, "done")
     add(tree, "Zeta", "P")
-    lines = view(capsys).splitlines()
+    lines = view(capsys, "--full").splitlines()  # CC39: the landing's Modules collapse; --full keeps the lines
     assert any(line.startswith("Finished:") and "omega 2" in line for line in lines)
     assert not any(line.startswith("omega") for line in lines)
     assert any(line.startswith("zeta") for line in lines)
@@ -62,7 +62,7 @@ def test_finished_modules_collapse_into_one_line(tree, capsys):
 def test_a_stale_branch_counts_as_stalled_in_the_header(tree, capsys, monkeypatch):
     add(tree, "Zeta", "B", "on-branch")
     monkeypatch.setattr(cc, "stale_branches", lambda v: [("zeta", v.prompts[0], "abc1234", 4 * 86400)])
-    head = view(capsys).splitlines()[3]  # CC18 Do 8: stalled is session work: the Work queue line
+    head = view(capsys).splitlines()[1]  # CC39: stalled is session work: the Sessions + Queue line
     assert "1 stalled" in head
 
 

@@ -138,7 +138,7 @@ def test_needs_you_sums_the_proof_costs_of_the_queued_requests(tree, names, caps
     sessions(session(ME))
     out_of(capsys, "request", "zeta/Q", "--verify", "PASS", "--proof-cost", "0")
     out_of(capsys, "request", "zeta/R", "--verify", "none", "--proof-cost", "0.05")
-    block = section(out_of(capsys), "Needs you (2)")
+    block = section(out_of(capsys, "--full"), "Needs you (2)")
     assert "proofs: 2, 0.05 credits in all" in block
 
 
@@ -150,7 +150,7 @@ def test_an_old_request_without_a_cost_is_counted_as_such(tree, names, capsys):
     sessions(session(ME))
     out_of(capsys, "request", "zeta/Q", "--verify", "PASS", "--proof-cost", "0.1")
     pq.add("zeta/R", "old", ME)
-    assert "proofs: 2, 0.1 credits in all, 1 without a cost" in section(out_of(capsys), "Needs you (2)")
+    assert "proofs: 2, 0.1 credits in all, 1 without a cost" in section(out_of(capsys, "--full"), "Needs you (2)")
 
 
 def test_proof_total_text():

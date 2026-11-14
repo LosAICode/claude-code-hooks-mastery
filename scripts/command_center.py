@@ -54,7 +54,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
-import html
 import json
 import os
 import re
@@ -69,9 +68,16 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import prompt_center as pc  # noqa: E402
 import prompt_issues as pi  # noqa: E402
 from session_tracker import _second_claim_warning, attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
+import cc_render  # noqa: E402  (CC39: every word the view prints)
+from cc_render import (  # noqa: E402,F401  (CC39: moved there; still importable from here)
+    WIDTH, _counted, _row, age, bar, cols, disk_header, doing, fit, item_label, model_short, module_line,
+    needs_you_lines, session_line, session_what, top_line, usage_card, usage_parts, work_queue_lines, wrap, wrap_text)
+
+cc_render.bind(sys.modules[__name__])
 
 BEGIN, END = "<!-- status:begin -->", "<!-- status:end -->"
 # CC18 Do 10: 114 columns + 6 single-space gaps = 120; the owner's ask, commits and notes go on a second line
@@ -83,43 +89,14 @@ BOARD_HEADER = "| Module | Done | Progress | Running | Pending | Blocked |\n|---
 # --- helpers ---------------------------------------------------------------------------------------
 
 
-def age(seconds: float) -> str:
-    seconds = max(0, int(seconds))
-    if seconds < 60:
-        return f"{seconds}s"
-    if seconds < 3600:
-        return f"{seconds // 60}m"
-    if seconds < 86400:
-        return f"{seconds // 3600}h"
-    return f"{seconds // 86400}d"
 
 
-def fit(text: str, width: int) -> str:
-    return text if len(text) <= width else text[: width - 1] + "…"
 
 
-WIDTH = 120  # CC18: the owner's terminal
 
 
-def wrap(line: str, width: int = WIDTH) -> list[str]:
-    """``line`` as lines of at most ``width``: an overflow continues on a line indented 4 past the first, cut at a
-    word (mid-word only when one word is wider than the room)."""
-    if len(line) <= width:
-        return [line]
-    lead = len(line) - len(line.lstrip(" "))
-    pad = " " * min(lead + 4, width // 3)
-    out, rest, floor = [], line, lead
-    while len(rest) > width:
-        cut = rest.rfind(" ", floor + 1, width + 1)
-        if cut <= floor:
-            cut = width
-        out.append(rest[:cut].rstrip())
-        rest, floor = pad + rest[cut:].lstrip(), len(pad)
-    return out + [rest]
 
 
-def wrap_text(text: str, width: int = WIDTH) -> str:
-    return "\n".join(part for line in text.split("\n") for part in wrap(line, width))
 
 
 def col_widths(view: Any) -> tuple[int, int]:
@@ -170,40 +147,10 @@ class View:
 # --- terminal ----------------------------------------------------------------------------------------
 
 
-def bar(done: int, total: int, cells: int = 10) -> str:
-    """CC18 Do 11: ``[██████░░░░]``, a cell per tenth, rounded half up."""
-    full = min(cells, int(done * cells / total + 0.5)) if total else 0
-    return "[" + "█" * full + "░" * (cells - full) + "]"
 
 
-def module_line(m: dict[str, Any], mod_w: int = 14) -> str:
-    c = m["counts"]
-    parts = [f"{bar(m['finished'], m['total'])} {m['finished']}/{m['total']} done"]
-    if c.get("on-main"):
-        parts.append(f"{c['on-main']} on main (held)")
-    if c.get("on-branch"):
-        parts.append(f"{c['on-branch']} on branch")
-    if m["running"]:
-        # CC33 Do 7: which prompt each session holds (live 11-13: "8d837ce4, 17m, 8d837ce4, 17m" hid HF14 and HF16)
-        who = ", ".join(f"{p.id or p.name}@{r['sid8']} {age(r['age_s'])}" if r else f"{p.id or p.name}@?"
-                        for p, r in m["running"])
-        sids = [r["sid8"] for _, r in m["running"] if r]
-        twice = "".join(f" ⚠ {sid}: {sids.count(sid)} prompts" for sid in dict.fromkeys(sids) if sids.count(sid) > 1)
-        parts.append(f"{len(m['running'])} running ({who}){twice}")
-    if m.get("active"):
-        who = ", ".join(f"{r['sid8']}, {age(r['age_s'])}" for _, r in m["active"])
-        parts.append(f"{len(m['active'])} active ({who})")
-    if c.get("pending"):
-        parts.append(f"{c['pending']} pending")
-    if c.get("blocked"):
-        parts.append(f"{c['blocked']} blocked")
-    if c.get("stalled"):
-        parts.append(f"{c['stalled']} stalled")
-    return f"{m['module']:<{mod_w}}" + " · ".join(parts)
 
 
-def _row(module: str, p: pc.Prompt, tail: str, mod_w: int = 14) -> str:
-    return f"  {module:<{mod_w}}{(p.id or ''):<7}{fit(p.title or p.name, 36):<36}  {tail}".rstrip()
 
 
 def session_rows(view: View) -> list[dict[str, Any]]:
@@ -255,62 +202,17 @@ def session_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
             "no_prompt": sum(r["prompt"] is None for r in rows)}
 
 
-def session_what(r: dict[str, Any]) -> str:
-    """The prompt part of a Sessions row: the prompt and its status, the claim to paste, or ``no prompt``."""
-    p, u = r["prompt"], r["unclaimed"]
-    if p:
-        tail = f" {p['progress']}" if p.get("progress") else ""
-        return f"{p['module']} {p['id'] or p['rel'].rsplit('/', 1)[-1]} {fit(p['title'], 36)} · {p['status']}{tail}"
-    if u:
-        ref = f"{u['module']}/{u['id']}" if u["id"] else u["rel"].rsplit("/", 1)[-1]
-        return f"unclaimed: {ref} → {u['claim']}"
-    return "no prompt" + (f" · {fit(str(r['task']), 40)}" if r.get("task") else "")
 
 
 GENERIC_WAIT = "Claude is waiting for your input"  # says no more than the row's WAITING ON YOU
 
 
-def doing(r: dict[str, Any]) -> str:
-    """What a WAITING session was doing: its last tool without the ``Tool: `` prefix, cut at 60 (CC18 Do 6)."""
-    tool = str(r.get("last_tool") or "").strip()
-    return fit(re.sub(r"^[\w.-]+:\s+", "", tool), 60) if tool else ""
 
 
-def model_short(model: str) -> str:
-    """``claude-opus-5-5`` → ``opus``; anything else as it is."""
-    m = re.match(r"claude-([a-z]+)", str(model or ""))
-    return m.group(1) if m else str(model or "")
 
 
-def usage_parts(u: dict[str, Any] | None) -> list[str]:
-    """CC24: ``ctx 182k``, ``opus``, ``$74`` from the usage cache's row, then the flags: past 300k of context (the
-    existing hand-off rule), and a Fable session that touched code (an Edit/Write on a non-doc path) this turn."""
-    import usage_cache as uc
-
-    if not u:
-        return []
-    parts, ctx, model = [], u.get("ctx"), str(u.get("model") or "")
-    if isinstance(ctx, int):
-        parts.append(f"ctx {ctx / 1000:.0f}k")
-    if model:
-        parts.append(model_short(model))
-    if isinstance(u.get("cost_today"), (int, float)):
-        parts.append(f"${u['cost_today']:,.0f}")
-    if isinstance(ctx, int) and ctx > uc.PAST_CONTEXT:
-        parts.append("⚠ past 300k: hand off and start fresh")
-    if "fable" in model.lower() and u.get("code_edits"):
-        parts.append("⚠ Fable editing code")
-    return parts
 
 
-def session_line(r: dict[str, Any]) -> str:
-    where = r.get("branch") or os.path.basename(str(r.get("worktree") or "")) or ""
-    real = r.get("waiting_on") and r["waiting_on"] != GENERIC_WAIT
-    on = doing(r) if r.get("state") == "WAITING ON YOU" and not real else ""
-    extras = [*usage_parts(r.get("usage")),
-              f"waits on: {r['waiting_on']}" if real else (f"on: {on}" if on else ""), f"@{where}" if where else "",
-              f"last {str(r['last_commit']).split()[0]}" if str(r.get("last_commit") or "").strip() else ""]
-    return f"  {r['sid8']}  {r['state']} {age(r['age_s'])}  {session_what(r)}" + "".join(f" · {x}" for x in extras if x)
 
 
 PARKED_AFTER_S = 24 * 3600
@@ -440,8 +342,8 @@ def request_rows(view: View) -> list[dict[str, Any]]:
 
 
 def memory_item(view: View) -> dict[str, Any] | None:
-    """CC37 Do 5: MEMORY.md over its cap (the usage cache's measure) as a Needs you item. Report only: nothing here
-    ever writes a memory file."""
+    """CC37 Do 5: MEMORY.md over its cap (the usage cache's measure) as a Needs you row (CC39: data: ``kb``, ``cap``).
+    Report only: nothing here ever writes a memory file."""
     import usage_cache as uc
 
     ucfg = view.spec.get("usage")
@@ -454,9 +356,205 @@ def memory_item(view: View) -> dict[str, Any] | None:
     if over is None:
         return None
     kb, cap = over
-    return {"kind": "memory", "ref": "MEMORY.md", "rel": None, "age_s": None,
-            "detail": f'MEMORY.md {kb:.0f} KB > {cap:.0f} KB: move the oldest "Current work" lines to memory_index_more.md',
-            "action": "a session moves them (/cc never edits memory)"}
+    return {"kind": "memory", "ref": "MEMORY.md", "rel": None, "age_s": None, "kb": kb, "cap": cap}
+
+
+def restart_plan_row(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """CC22 Do 2: the open requests as ONE Needs you row (the merged plan and its proofs, as data: CC39); None when
+    the unit map is missing or unreadable (the caller falls back to one row per request)."""
+    import prompt_deploy as pd
+    import prompt_plan as pp
+
+    try:
+        umap = pd.load_map(view.spec)
+        if umap is None:
+            return None
+        # CC32: plan only what the item shows, the requested prompts and every on-main one (deploy-run ships all of
+        # main: "also ships"); deploy-plan/-ready/-run keep the full check
+        asked = {str(r.get("prompt") or "").lower() for r in reqs}
+        only = {p.rel for p in view.prompts if p.status == "on-main" or f"{p.module}/{p.id or p.name}".lower() in asked}
+        plan = pp.deploy_plan(view.prompts, umap, pd.history_for(view.spec), repo=str(view.spec["repo"]), only=only)
+    except (OSError, ValueError, KeyError):
+        return None
+    m = pp.merged_plan(reqs, plan)
+    since = min((s for s in (pc._parse_iso(r.get("ts")) for r in reqs) if s is not None), default=None)
+
+    def proof(x: dict[str, Any]) -> dict[str, Any]:  # who asked and what they need: `requests` has each note whole
+        mine = [r for r in reqs if str(r.get("prompt") or "") == x["prompt"]]
+        return {"prompt": x["prompt"], "proof": x["proof"], "cost": x["proof_cost"],
+                "asked_by": list(dict.fromkeys(str(r.get("session") or "-")[:8] for r in mine)),
+                "notes": [str(r["note"]) for r in mine if r.get("note")]}
+
+    return {"kind": "restart plan", "ref": ", ".join(m["prompts"]), "rel": None, "n": len(reqs),
+            "requests": m["requests"], "units": m["units"], "unit_names": [short_unit(u, umap) for u in m["units"]],
+            "also_ships": [short_unit(u, umap) for u in m["also_ships"]], "no_restart": list(m["no_restart"]),
+            "guards": [g["name"] for g in m["guards"]], "proof_rows": [proof(x) for x in m["proofs"]],
+            "age_s": int(view.now - since) if since is not None else None}
+
+
+def restart_plan_item(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """``restart_plan_row`` with its ``detail``, ``action`` and ``proofs`` texts (the pre-CC39 item)."""
+    row = restart_plan_row(view, reqs)
+    return cc_render.legacy_item(row) if row else None
+
+
+def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """CC18 Do 2: what only the owner can move, in order: open deploy requests, WAITING sessions, owner holds, blocked
+    prompts, decisions (an open prompt's ``needs_owner`` of kind decision, not yet answered). A prompt shows once.
+    CC37: answered requests nobody ran come after the open ones; a decision past 7 days (``escalated``) rises above
+    the waiting sessions; a MEMORY.md over its cap is the last item. CC39: rows as data (``cc_render`` words them)."""
+    import prompt_ready as pr
+
+    rows = session_rows(view) if rows is None else rows
+    live = pc.live_session_ids(view.sessions, view.now)
+    items: list[dict[str, Any]] = []
+
+    def add(kind: str, ref: str, since: float | None, rel: str | None = None, **fields: Any) -> None:
+        items.append({"kind": kind, "ref": ref, "rel": rel,
+                      "age_s": int(view.now - since) if since is not None else None, **fields})
+
+    gap = _verify_gap(view)
+    if gap:  # CC21 Do 3: the one step that unblocks every queued restart, so it comes first
+        add("verify", "main", None, summary=pr.gap_summary(gap))
+    reqs = open_requests(view)
+    merged = restart_plan_row(view, reqs) if reqs else None
+    if merged:
+        items.append(merged)
+    for r in [] if merged else reqs:
+        add("deploy request", str(r.get("prompt")), pc._parse_iso(r.get("ts")), id=r["id"],
+            session=str(r.get("session") or "-")[:8], note=str(r.get("note") or ""), verify=r.get("verify"),
+            proof_cost=r.get("proof_cost"))
+    for r in answered_stale(view):  # CC37 Do 3: an answer nobody ran drops out of every other list
+        add("stale request", str(r.get("prompt")), pc._parse_iso(r.get("ts")), id=r["id"], stale=r["stale"],
+            verify=r.get("verify"), proof_cost=r.get("proof_cost"))
+    waiting_at = len(items)
+    for r in rows:
+        if r["state"] != "WAITING ON YOU":
+            continue
+        q = r["prompt"]
+        ref = f"{q['module']}/{q['id'] or q['rel'].rsplit('/', 1)[-1]}" if q else "(no prompt)"
+        add("waiting", ref, view.now - r["age_s"], q["rel"] if q else None, session=r["sid8"],
+            waiting_on=r.get("waiting_on"), last_tool=r.get("last_tool"))
+    open_ps = [p for p in view.prompts if p.status not in pc.CLOSED]
+    seen: set[str] = set()
+    for p in open_ps:
+        quote = pr.hold_quote(p.meta)
+        if quote is not None:
+            seen.add(p.rel)
+            add("held", ref_of(p), _since(p), p.rel, quote=quote)
+    for m in view.modules:
+        for p in m["blocked"]:
+            if p.rel in seen:
+                continue
+            seen.add(p.rel)
+            add("blocked", ref_of(p), _since(p), p.rel, reason=owner_ask(p) or meta_str(p, "notes"),
+                session=live_sid(view, p, live))
+    decisions = []
+    for p in open_ps:
+        ask = owner_ask(p)
+        if p.rel in seen or not ask or ANSWERED.match(ask) or ask_kind(ask) != "decision":
+            continue
+        st, sid = view.status_of(p), live_sid(view, p, live)
+        since = _since(p)
+        old = since is not None and view.now - since >= DECISION_ESCALATE_S
+        decisions.append((st == "deployed", -(view.now - since if since is not None else 0), {
+            "kind": "decision", "ref": ref_of(p), "rel": p.rel, "status": st, "ask": ask, "session": sid,
+            "age_s": int(view.now - since) if since is not None else None, "escalated": old}))
+    ordered = [d for _, _, d in sorted(decisions, key=lambda x: x[:2])]
+    # CC37 Do 2: a decision past 7 days rises above the waiting sessions (oldest first), the rest stay last
+    items[waiting_at:waiting_at] = [d for d in ordered if d["escalated"]]
+    items += [d for d in ordered if not d["escalated"]]
+    mem = memory_item(view)
+    if mem:  # CC37 Do 5: report only; /cc never edits memory
+        items.append(mem)
+    return items
+
+
+def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """``needs_you_rows`` with each row's ``detail`` and ``action`` texts (what ``inbox``, the morning and ``--json``
+    have always read)."""
+    return [cc_render.legacy_item(it) for it in needs_you_rows(view, rows)]
+
+
+def stalled_facts(view: View, p: pc.Prompt, on_branch: bool = False) -> dict[str, Any]:
+    """CC18 Do 7 / CC33: what a session can do with a stalled row, as data: ``land`` (on-branch 3 d+), ``pending``
+    (nothing on it) or ``resume`` (with the linked worktree to park and what each tree holds)."""
+    wt = next((str(r["worktree"]) for r in view.runs_of(p) if r.get("worktree")), None)
+    if on_branch:
+        # only a linked worktree (its .git is a file) is ever named: a session that worked in the live tree records
+        # that tree, and `park` must never be pointed at it (live 11-06: "park /opt/neurogenserver --archive")
+        return {"kind": "land", "linked": wt if wt and os.path.isfile(os.path.join(wt, ".git")) else None}
+    work = prompt_work(view, p, wt)
+    held = [w for w in work if w["ahead"] is None or w["edits"] is None or w["ahead"] or w["edits"]]
+    if not held and not pc.commits_of(p.meta):
+        return {"kind": "pending"}
+    # CC33: never `pending` over work (live 11-13: AE1 had 7 edits, HF20 a branch 3 ahead); name what is there
+    linked = next((w["path"] for w in held if w["path"] and os.path.isfile(os.path.join(w["path"], ".git"))), None)
+    return {"kind": "resume", "linked": linked, "work": held}
+
+
+def stalled_action(view: View, p: pc.Prompt, on_branch: bool = False) -> str:
+    """CC18 Do 7: what a session does with a stalled row."""
+    return cc_render.stalled_action_text(ref_of(p), stalled_facts(view, p, on_branch))
+
+
+def next_flag(p: pc.Prompt) -> str:
+    """The Next up tail: ⚑ for what the owner must answer, ``waits on …`` for a dependency note (CC18 Do 3)."""
+    ask = owner_ask(p)
+    return cc_render.next_flag(ask, ask_kind(ask) if ask else "")
+
+
+def view_sections(view: View) -> dict[str, Any]:
+    """CC19 Do 1: every section of the view, built once. CC39: as data; ``cc_render`` words the landing, ``work``,
+    ``--full``, ``--json`` and ``--html`` from it, so they never drift."""
+    rows = session_rows(view)
+    items = needs_you_rows(view, rows)
+    queue = work_queue(view)
+    counts = session_counts(rows)
+    rep = disk_report(view)
+    usage = usage_view(view)
+    for r in rows:  # CC24: context, model and cost today, as the refresher measured them
+        r["usage"] = ((usage or {}).get("sessions") or {}).get(r["sid"])
+    today_cost = ((usage or {}).get("summary") or {}).get("today_cost")
+    mods = view.modules
+    stalled = [{"module": m["module"], "prompt": p, "run": (view.runs_of(p) or [None])[0],
+                "session8": str(p.meta.get("session_id") or "")[:8], "on_branch": False}
+               for m in mods for p in m["stalled"]]
+    stalled += [{"module": mod, "prompt": p, "days": secs // 86400, "tip": tip, "on_branch": True}
+                for mod, p, tip, secs in stale_branches(view)]
+    for s in stalled:
+        s["facts"] = stalled_facts(view, s["prompt"], s["on_branch"])
+    top = _top_rows(view)
+    nxt = sorted(((m, owner_only_ask(m["next"])) for m in mods if m["next"]), key=lambda mo: bool(mo[1]))
+    groups, total = parked_disk(rep) if rep else ([], 0)
+    open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
+    busy = [m for m in mods if m["running"] or m["blocked"] or m["counts"].get("on-main")]
+    hyg = usage["hygiene"] if usage else []
+    reqs = open_requests(view)
+
+    def ask_of(p: pc.Prompt) -> tuple[str, str]:
+        ask = owner_ask(p)
+        return ask, ask_kind(ask) if ask else ""
+
+    return {
+        "header": {"deploy": deploy_line(view), "plan": usage["line"] if usage else None,
+                   "disk": {"report": rep, "hygiene": hyg}, "today_cost": today_cost,
+                   "morning": morning_header(view), "morning_report": morning_report(view)},
+        "needs_you": items,
+        "open_requests": reqs,
+        "sessions": rows,
+        "session_counts": counts,
+        "work_queue": {
+            "counts": queue, "stalled": stalled, "top": top["top"][:5], "top_all": top["top"], "top_total": top["total"],
+            "next": [{"module": m["module"], "prompt": m["next"], **dict(zip(("ask", "ask_kind"), ask_of(m["next"])))}
+                     for m, _ in nxt],
+            "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
+            "proofs_owed": queue["proofs_owed"], "owed": owed_rows(view),
+            "disk": {"groups": groups, "total": total}},
+        "modules": {"open": open_mods, "finished": [m for m in mods if m not in open_mods], "busy": busy},
+        "disk_report": rep,
+        "usage": usage,
+    }
 
 
 def _cost(c: Any) -> str:
@@ -583,156 +681,12 @@ def short_unit(name: str, umap: dict[str, Any]) -> str:
     return rest if rest and head in units else name
 
 
-def restart_plan_item(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """CC22 Do 2: the open requests as ONE Needs you item (the merged plan, its paste line, its proofs); None when
-    the unit map is missing or unreadable (the caller falls back to one row per request)."""
-    import prompt_deploy as pd
-    import prompt_plan as pp
-
-    try:
-        umap = pd.load_map(view.spec)
-        if umap is None:
-            return None
-        # CC32: plan only what the item shows, the requested prompts and every on-main one (deploy-run ships all of
-        # main: "also ships"); deploy-plan/-ready/-run keep the full check
-        asked = {str(r.get("prompt") or "").lower() for r in reqs}
-        only = {p.rel for p in view.prompts if p.status == "on-main" or f"{p.module}/{p.id or p.name}".lower() in asked}
-        plan = pp.deploy_plan(view.prompts, umap, pd.history_for(view.spec), repo=str(view.spec["repo"]), only=only)
-    except (OSError, ValueError, KeyError):
-        return None
-    m = pp.merged_plan(reqs, plan)
-    n = len(reqs)
-    names = ", ".join(short_unit(u, umap) for u in m["units"]) or "nothing to restart"
-    detail = " · ".join(x for x in (
-        f"{n} request{'s' if n != 1 else ''} → {names}",
-        m["also_ships"] and "also ships: " + ", ".join(short_unit(u, umap) for u in m["also_ships"]),
-        m["no_restart"] and "no restart for " + ", ".join(m["no_restart"]),
-        *(f"guard first: {g['name']}" for g in m["guards"])) if x)
-    since = min((s for s in (pc._parse_iso(r.get("ts")) for r in reqs) if s is not None), default=None)
-
-    def asked(ref: str) -> str:  # who asked and what they need: `requests` has each note whole
-        mine = [r for r in reqs if str(r.get("prompt") or "") == ref]
-        who = ", ".join(dict.fromkeys(str(r.get("session") or "-")[:8] for r in mine))
-        notes = " / ".join(fit(str(r["note"]), 100) for r in mine if r.get("note"))
-        return f" · asked by {who}" + (f" · {notes}" if notes else "")
-
-    return {"kind": "restart plan", "ref": ", ".join(m["prompts"]), "rel": None, "detail": detail,
-            "action": 'deploy-run --owner-ok "<your words>"', "requests": m["requests"], "units": m["units"],
-            "proofs": [f"{x['prompt']}: {x['proof'] or '(no proof line)'}"
-                       + (f" · {_cost(x['proof_cost'])} cr" if _is_cost(x["proof_cost"]) else "") + asked(x["prompt"])
-                       for x in m["proofs"]],
-            "age_s": int(view.now - since) if since is not None else None}
 
 
-def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """CC18 Do 2: what only the owner can move, in order: open deploy requests, WAITING sessions, owner holds, blocked
-    prompts, decisions (an open prompt's ``needs_owner`` of kind decision, not yet answered). A prompt shows once.
-    CC37: answered requests nobody ran come after the open ones; a decision past 7 days (``escalated``) rises above
-    the waiting sessions; a MEMORY.md over its cap is the last item."""
-    import prompt_ready as pr
-
-    rows = session_rows(view) if rows is None else rows
-    live = pc.live_session_ids(view.sessions, view.now)
-    items: list[dict[str, Any]] = []
-
-    def add(kind: str, ref: str, detail: str, action: str, since: float | None, rel: str | None = None) -> None:
-        items.append({"kind": kind, "ref": ref, "rel": rel, "detail": detail, "action": action,
-                      "age_s": int(view.now - since) if since is not None else None})
-
-    gap = _verify_gap(view)
-    if gap:  # CC21 Do 3: the one step that unblocks every queued restart, so it comes first
-        add("verify", "main", pr.gap_summary(gap),
-            'run /verify, then python3 /opt/claude-code-hooks-mastery/scripts/verify_record.py --summary "<verify result>"', None)
-    reqs = open_requests(view)
-    merged = restart_plan_item(view, reqs) if reqs else None
-    if merged:
-        items.append(merged)
-    for r in [] if merged else reqs:
-        note = str(r.get("note") or "")
-        since = pc._parse_iso(r.get("ts"))
-        cut = fit(note, 100) + (" (`requests` has it whole)" if len(note) > 100 else "")
-        detail = " · ".join(x for x in (str(r.get("session") or "-")[:8],
-                                        f"{age(view.now - since)} ago" if since is not None else "",
-                                        request_facts(r), cut) if x)
-        add("deploy request", str(r.get("prompt")), detail, f"deploy-ready --answer {r['id']}", since)
-    for r in answered_stale(view):  # CC37 Do 3: an answer nobody ran drops out of every other list
-        add("stale request", str(r.get("prompt")), f"{r['id']} · {r['stale']} · {request_facts(r)}",
-            f'requests --close {r["id"]} --owner "<your words>"', pc._parse_iso(r.get("ts")))
-    waiting_at = len(items)
-    for r in rows:
-        if r["state"] != "WAITING ON YOU":
-            continue
-        q = r["prompt"]
-        ref = f"{q['module']}/{q['id'] or q['rel'].rsplit('/', 1)[-1]}" if q else "(no prompt)"
-        what = f"waits on: {r['waiting_on']}" if r.get("waiting_on") else (f"on: {doing(r)}" if doing(r) else "waits for your answer")
-        add("waiting", ref, f"{r['sid8']} · {what}", f"answer in session {r['sid8']}", view.now - r["age_s"],
-            q["rel"] if q else None)
-    open_ps = [p for p in view.prompts if p.status not in pc.CLOSED]
-    seen: set[str] = set()
-    for p in open_ps:
-        quote = pr.hold_quote(p.meta)
-        if quote is not None:
-            seen.add(p.rel)
-            add("held", ref_of(p), f'held by the owner ("{quote}")', f"unhold {ref_of(p)}", _since(p), p.rel)
-    for m in view.modules:
-        for p in m["blocked"]:
-            if p.rel in seen:
-                continue
-            seen.add(p.rel)
-            sid = live_sid(view, p, live)
-            add("blocked", ref_of(p), owner_ask(p) or meta_str(p, "notes") or "no reason given",
-                f"answer in session {sid}" if sid else f"run {p.rel} (after your OK)", _since(p), p.rel)
-    decisions = []
-    for p in open_ps:
-        ask = owner_ask(p)
-        if p.rel in seen or not ask or ANSWERED.match(ask) or ask_kind(ask) != "decision":
-            continue
-        st, sid = view.status_of(p), live_sid(view, p, live)
-        since = _since(p)
-        old = since is not None and view.now - since >= DECISION_ESCALATE_S
-        decisions.append((st == "deployed", -(view.now - since if since is not None else 0), {
-            "kind": "decision", "ref": ref_of(p), "rel": p.rel, "detail": (f"({st}) " if st != "pending" else "") + ask,
-            "action": f"answer in session {sid}" if sid else f'set {ref_of(p)} --needs-owner "answered: <your words>"',
-            "age_s": int(view.now - since) if since is not None else None, "escalated": old}))
-    ordered = [d for _, _, d in sorted(decisions, key=lambda x: x[:2])]
-    # CC37 Do 2: a decision past 7 days rises above the waiting sessions (oldest first), the rest stay last
-    items[waiting_at:waiting_at] = [d for d in ordered if d["escalated"]]
-    items += [d for d in ordered if not d["escalated"]]
-    mem = memory_item(view)
-    if mem:  # CC37 Do 5: report only; /cc never edits memory
-        items.append(mem)
-    return items
 
 
-def item_label(it: dict[str, Any]) -> str:
-    """``waiting 5m``, ``decision 2d``; CC37 Do 2: a decision past 7 days reads ``decision ⏰ 8d``."""
-    if it["kind"] not in ("waiting", "decision") or it["age_s"] is None:
-        return it["kind"]
-    return it["kind"] + (" ⏰" if it.get("escalated") else "") + f" {age(it['age_s'])}"
 
 
-def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None = None) -> list[str]:
-    """The numbered Needs you block: one line per item, then its action (``→ …``); ``total`` (CC20: the queued
-    requests' proof cost) under the heading."""
-    if not items:
-        return []
-    out = ["", f"Needs you ({len(items)})"] + ([f"  {total}"] if total else [])
-    shown = hidden = 0
-    for n, it in enumerate(items, 1):
-        if it["kind"] == "decision":
-            shown += 1
-            if shown > DECISIONS_SHOWN:
-                hidden += 1
-                continue
-        label = item_label(it)
-        head = f"  {n:>2}  {label:<15} " + ("" if it["kind"] == "restart plan"  # its detail and proofs name each prompt
-                                             else f"{it['ref']:<{ref_w}} ")
-        detail = it["detail"] if it["kind"] in ("deploy request", "restart plan") else fit(it["detail"], max(20, WIDTH - len(head)))
-        out += [head + detail, f"       → {it['action']}"]  # a request note is cut at 100 already; it wraps
-        out += [f"         proof: {x}" for x in it.get("proofs") or []]
-    if hidden:
-        out.append(f"  + {hidden} more decision{'s' if hidden != 1 else ''}: `inbox` lists every one")
-    return out
 
 
 def _next(view: View) -> dict[str, list[dict[str, Any]]]:
@@ -757,32 +711,8 @@ def work_queue(view: View, startable: int | None = None) -> dict[str, int]:
             "startable": len(_next(view)["start"]) if startable is None else startable}
 
 
-def _counted(pairs: list[tuple[int, str, str]]) -> str:
-    return " · ".join(f"{n} {one if n == 1 else many}" for n, one, many in pairs if n)
 
 
-def header_lines(view: View, items: list[dict[str, Any]], sessions: dict[str, int], queue: dict[str, int],
-                 today_cost: float | None = None) -> list[str]:
-    """CC18: the stamp; what needs the owner (exactly the Needs you items, by kind); the sessions; the work queue.
-    A count of zero says nothing."""
-    k = {kind: sum(it["kind"] == kind for it in items)
-         for kind in ("verify", "restart plan", "deploy request", "stale request", "waiting", "held", "blocked",
-                      "decision", "memory")}
-    needs = _counted([(k["verify"], "verify to run", "verify to run"),
-                      (k["restart plan"], "restart plan", "restart plans"),
-                      (k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
-                      (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
-                      (k["decision"], "decision", "decisions"), (k["stale request"], "stale request", "stale requests"),
-                      (k["memory"], "MEMORY.md over cap", "MEMORY.md over cap")])
-    live = _counted([(sessions["live"], "live", "live"), (sessions["working"], "working", "working"),
-                     (sessions["idle"], "idle", "idle"), (sessions["no_prompt"], "without a prompt", "without a prompt")])
-    work = _counted([(queue["running"], "running", "running"), (queue["stalled"], "stalled", "stalled"),
-                     (queue["parked"], "parked", "parked"), (queue["proofs_owed"], "proof owed", "proofs owed"),
-                     (queue["startable"], "startable", "startable")])
-    stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    today = f" · today ${today_cost:,.0f}" if isinstance(today_cost, (int, float)) else ""  # CC24, from the cache
-    return [f"Command center · {stamp}", f"Needs you: {needs}" if needs else "Nothing needs you",
-            f"Sessions: {live or 'none live'}{today}", f"Work queue: {work or 'empty'}"]
 
 
 def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
@@ -794,38 +724,10 @@ def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
     return pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_only_ask, module)
 
 
-def top_line(r: dict[str, Any], ref_w: int = 21) -> str:
-    ref = r["module"] + "/" + (r["id"] or r["name"])
-    head = f"{r['rank']:>3}  {fit(ref, ref_w - 1):<{ref_w}}{pc.MARKS.get(r['status'], '?')} {r['status']:<10}"
-    return head + f"{fit(r['title'] or r['name'], 36):<37}" + fit(r["why"], max(30, WIDTH - 2 - len(head) - 37))
 
 
-def stalled_action(view: View, p: pc.Prompt, on_branch: bool = False) -> str:
-    """CC18 Do 7: what a session does with a stalled row."""
-    ref = ref_of(p)
-    wt = next((str(r["worktree"]) for r in view.runs_of(p) if r.get("worktree")), None)
-    if on_branch:
-        # only a linked worktree (its .git is a file) is ever named: a session that worked in the live tree records
-        # that tree, and `park` must never be pointed at it (live 11-06: "park /opt/neurogenserver --archive")
-        linked = wt if wt and os.path.isfile(os.path.join(wt, ".git")) else None
-        return f"land it (merge --no-ff) or park {linked or '<worktree>'} --archive"
-    work = prompt_work(view, p, wt)
-    held = [w for w in work if w["ahead"] is None or w["edits"] is None or w["ahead"] or w["edits"]]
-    if not held and not pc.commits_of(p.meta):
-        return f"set {ref} pending"
-    # CC33: never `pending` over work (live 11-13: AE1 had 7 edits, HF20 a branch 3 ahead); name what is there
-    linked = next((w["path"] for w in held if w["path"] and os.path.isfile(os.path.join(w["path"], ".git"))), None)
-    act = f"claim {ref} --session <yours> to resume, or " + (f"park {linked} --archive" if linked
-                                                             else f"set {ref} on-branch")
-    return act + "".join(f" · {_work_text(w)}" for w in held)
 
 
-def _work_text(w: dict[str, Any]) -> str:
-    if w["ahead"] is None or w["edits"] is None:
-        return f"{w['name']} commits: unreadable ⚠"
-    bits = ([f"+{w['ahead']}"] if w["ahead"] else []) + (
-        [f"{w['edits']} edit{'s' if w['edits'] != 1 else ''}"] if w["edits"] else [])
-    return f"{w['name']} " + ", ".join(bits)
 
 
 def _repo_trees(view: View) -> list[tuple[str, list[dict[str, Any]], list[str]]]:
@@ -875,60 +777,8 @@ def prompt_work(view: View, p: pc.Prompt, recorded: str | None = None) -> list[d
     return out
 
 
-def next_flag(p: pc.Prompt) -> str:
-    """The Next up tail: ⚑ for what the owner must answer, ``waits on …`` for a dependency note (CC18 Do 3)."""
-    ask = owner_ask(p)
-    if not ask:
-        return ""
-    kind = ask_kind(ask)
-    if kind == "dependency":
-        return f"⚑ {ask}" if ask.lower().startswith("waits on") else f"⚑ waits on: {ask}"
-    return f"⚑ proof: {ask}" if kind == "proof" else f"⚑ needs owner: {ask}"
 
 
-def view_sections(view: View) -> dict[str, Any]:
-    """CC19 Do 1: every section of the view, built once. ``render_terminal``, ``render_json`` and ``render_html``
-    only format it, so the three never drift."""
-    rows = session_rows(view)
-    items = needs_you(view, rows)
-    queue = work_queue(view)
-    counts = session_counts(rows)
-    rep = disk_report(view)
-    usage = usage_view(view)
-    for r in rows:  # CC24: context, model and cost today, as the refresher measured them
-        r["usage"] = ((usage or {}).get("sessions") or {}).get(r["sid"])
-    today_cost = ((usage or {}).get("summary") or {}).get("today_cost")
-    mods = view.modules
-    stalled = [{"module": m["module"], "prompt": p, "tail": _last_run(view.runs_of(p), p), "on_branch": False}
-               for m in mods for p in m["stalled"]]
-    stalled += [{"module": mod, "prompt": p, "tail": f"on-branch {secs // 86400}d, land or park · tip {tip}",
-                 "on_branch": True} for mod, p, tip, secs in stale_branches(view)]
-    for s in stalled:
-        s["action"] = stalled_action(view, s["prompt"], s["on_branch"])
-    top = _top_rows(view)
-    nxt = sorted(((m, owner_only_ask(m["next"])) for m in mods if m["next"]), key=lambda mo: bool(mo[1]))
-    groups, total = parked_disk(rep) if rep else ([], 0)
-    open_mods = [m for m in mods if m["finished"] < m["total"] or m["running"] or m.get("active")]
-    hyg = usage["hygiene"] if usage else []
-    return {
-        "header": {"lines": header_lines(view, items, counts, queue, today_cost), "deploy": deploy_line(view),
-                   "plan": usage["line"] if usage else None,
-                   "disk": disk_header(rep, view.now, hyg) if rep else ("Disk · " + " · ".join(hyg) if hyg else None),
-                   "morning": morning_header(view)},
-        "needs_you": items,
-        "proof_total": proof_total(open_requests(view)),
-        "sessions": rows,
-        "session_counts": counts,
-        "work_queue": {
-            "counts": queue, "stalled": stalled, "top": top["top"][:5], "top_total": top["total"],
-            "next": [{"module": m["module"], "prompt": m["next"], "flag": next_flag(m["next"])} for m, _ in nxt],
-            "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
-            "proofs_owed": queue["proofs_owed"], "owed": owed_rows(view),
-            "disk": {"groups": groups, "total": total}},
-        "modules": {"open": open_mods, "finished": [m for m in mods if m not in open_mods]},
-        "disk_report": rep,
-        "usage": usage,
-    }
 
 
 def owed_rows(view: View) -> list[dict[str, Any]]:
@@ -944,63 +794,8 @@ def owed_rows(view: View) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda r: r["at"])
 
 
-def work_queue_lines(s: dict[str, Any], mod_w: int, ref_w: int) -> list[str]:
-    """The Work queue: Stalled (each with its action), Top 5, Next up, Parked, Proofs owed, Parked GB."""
-    q = s["work_queue"]
-    blocks: list[list[str]] = []
-    if q["stalled"]:
-        blocks.append([f"  Stalled ({len(q['stalled'])}): running with its session gone, or on-branch 3 d+ with none"]
-                      + [x for r in q["stalled"]
-                         for x in ("  " + _row(r["module"], r["prompt"], r["tail"], mod_w), f"         → {r['action']}")])
-    if q["top"]:
-        blocks.append([f"  Top 5 of {q['top_total']} open prompts (`/cc-top` for more)"]
-                      + ["  " + top_line(r, ref_w) for r in q["top"]])
-    if q["next"]:
-        blocks.append([f"  Next up ({q['counts']['startable']} startable; `next` says why the rest wait)"]
-                      + ["  " + _row(r["module"], r["prompt"], r["flag"], mod_w) for r in q["next"]])
-    if q["parked"]:
-        blocks.append(["  Parked (on-branch, no live session, unmoved 24 h+)"]
-                      + ["  " + _row(r["module"], r["prompt"], f"tip {r['tip']} · {age(r['age_s'])}", mod_w)
-                         for r in q["parked"]])
-    if q["proofs_owed"]:
-        n = q["proofs_owed"]
-        blocks.append([f"  Proofs owed: {n} deployed prompt{'s' if n != 1 else ''} (`proofs`)"]
-                      + [f"    {r['module']}/{r['prompt']} · {r['days']} d · no live session · owes: {fit(r['proof'], 90)}"
-                         for r in q.get("owed") or []])
-    groups, total = q["disk"]["groups"], q["disk"]["total"]
-    if groups:
-        block = [f"  Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {PARKED_DISK_DAYS} d+; "
-                 "`park <path> --archive` = patch file, then remove)"]
-        for prompt, rows in groups:
-            block.append(f"    {os.path.basename(prompt) if prompt else '(no prompt names it)'}")
-            block += [f"      {r['age_days']:>5.0f} d  {(r['size'] or 0) / 1e9:5.2f} GB  {r['path']}"
-                      + (f" ({r['branch']}, {r['unmerged']} unmerged)" if r.get("branch") else f" ({r['unmerged']} unmerged)")
-                      for r in rows]
-        blocks.append(block)
-    out: list[str] = []
-    for i, block in enumerate(blocks):
-        out += ([""] if i else []) + block
-    return out
 
 
-def render_terminal(view: View) -> str:
-    s = view_sections(view)
-    mod_w, ref_w = col_widths(view)
-    lines = list(s["header"]["lines"])
-    lines += [x for x in (s["header"]["deploy"], s["header"]["plan"], s["header"]["disk"], s["header"].get("morning")) if x]
-    lines += needs_you_lines(s["needs_you"], ref_w, s["proof_total"])
-    if s["sessions"]:
-        lines += ["", "Sessions"] + [session_line(r) for r in s["sessions"]]
-    queue_lines = work_queue_lines(s, mod_w, ref_w)
-    if queue_lines:
-        lines += ["", "Work queue"] + queue_lines
-    closed = s["modules"]["finished"]
-    lines += ["", "Modules"] + [module_line(m, mod_w) for m in s["modules"]["open"]]
-    if closed:
-        lines.append("Finished: " + " · ".join(f"{m['module']} {m['total']}" for m in closed))
-    if not view.modules:
-        lines.append("(no prompts found; check the prompts block of the tracker config)")
-    return wrap_text("\n".join(lines))
 
 
 PARKED_DISK_DAYS = 7
@@ -1061,18 +856,6 @@ def session_usage_rows(cache: dict[str, Any] | None, now: float) -> dict[str, di
     return out
 
 
-def disk_header(rep: dict[str, Any], now: float, extra: list[str] | None = None) -> str:
-    """``Disk · / 74% · /tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /tmp >= 90 %; a report older than 36 h says so),
-    then CC23's hygiene parts (MEMORY.md, ~/.claude/projects) from the usage cache."""
-    parts = []
-    for mount, warn in DISK_WARN.items():
-        d = (rep.get("df") or {}).get(mount)
-        if d:
-            parts.append(f"{mount} {d['pct']:.0f}%" + (" ⚠" if d["pct"] >= warn else ""))
-    when = pc._parse_iso(str(rep.get("generated") or ""))
-    stamp = datetime.fromtimestamp(when).strftime("%m-%d %H:%M") if when else "?"
-    stale = " (stale: the 04:30 clean-up did not run)" if when and now - when > 36 * 3600 else ""
-    return "Disk · " + " · ".join(parts) + f" · report {stamp}{stale}" + "".join(f" · {x}" for x in extra or [])
 
 
 def parked_disk(rep: dict[str, Any]) -> tuple[list[tuple[str | None, list[dict[str, Any]]]], int]:
@@ -1173,45 +956,6 @@ def render_module(view: View, modules: list[dict[str, Any]], show_all: bool) -> 
     return wrap_text("\n".join(out).rstrip()) + "\n"
 
 
-def render_json(view: View, with_prompts: bool = False) -> str:
-    mods = view.modules
-    s = view_sections(view)
-
-    live = pc.live_session_ids(view.sessions, view.now)
-
-    def brief(p: pc.Prompt) -> dict[str, Any]:
-        sid = p.meta.get("session_id")
-        return {"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "session_id": sid,
-                "session_live": bool(sid) and str(sid) in live, "updated": p.meta.get("updated"),
-                "progress": p.meta.get("progress")}
-
-    data = {
-        "now": datetime.fromtimestamp(view.now).astimezone().isoformat(timespec="seconds"),
-        "modules": [{"module": m["module"], "total": m["total"], "finished": m["finished"], "counts": m["counts"],
-                     "next": m["next"].id if m["next"] else None} for m in mods],
-        "running": [{**brief(p), "session": r["sid8"] if r else None, "state": r["state"] if r else None,
-                     "age_s": r["age_s"] if r else None} for m in mods for p, r in m["running"]],
-        "stalled": [brief(p) for m in mods for p in m["stalled"]],
-        "blocked": [{**brief(p), "needs_owner": meta_str(p, "needs_owner")} for m in mods for p in m["blocked"]],
-        "sessions": s["sessions"],
-        "parked": [{**brief(r["prompt"]), "tip": r["tip"], "age_s": r["age_s"]} for r in s["work_queue"]["parked"]],
-        "stale_branches": [{**brief(p), "tip": tip, "age_s": secs} for _, p, tip, secs in stale_branches(view)],
-    }
-    data["session_counts"] = s["session_counts"]
-    data["needs_you"] = s["needs_you"]  # CC18: new keys only; every CC17 key above stays
-    data["work_queue"] = s["work_queue"]["counts"]
-    rep = s["disk_report"]
-    if rep:
-        groups, total = s["work_queue"]["disk"]["groups"], s["work_queue"]["disk"]["total"]
-        data["disk"] = {"df": rep.get("df"), "generated": rep.get("generated"), "parked_bytes": total,
-                        "parked": [r for _, rows in groups for r in rows]}
-    if s["usage"] and s["usage"]["summary"]:
-        data["usage"] = s["usage"]["summary"]  # CC23
-    if with_prompts:
-        data["prompts"] = [{"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "title": p.title,
-                            "status": p.status, "effective": view.status_of(p), "legacy": bool(p.legacy),
-                            "meta": p.meta} for p in view.prompts]
-    return json.dumps(data, indent=1, default=str)
 
 
 # --- markdown: module README tables + the root board ---------------------------------------------------
@@ -1271,11 +1015,11 @@ def render_board(view: View) -> str:
             except ValueError:
                 pass
         pct = int(round(100 * m["finished"] / m["total"])) if m["total"] else 0
-        bar = "█" * (pct // 20) + "░" * (5 - pct // 20)
+        cells_bar = "█" * (pct // 20) + "░" * (5 - pct // 20)  # CC39: not the imported ``bar``
         running = ", ".join(f"{r['sid8']} {p.id or p.name}" if r else (p.id or p.name) for p, r in m["running"])
         stalled = ", ".join(f"⚠ {p.id or p.name}" for p in m["stalled"])
         blocked = ", ".join(p.id or p.name for p in m["blocked"])
-        cells = [name, f"{m['finished']}/{m['total']}", f"{bar} {pct}%", " · ".join(x for x in (running, stalled) if x),
+        cells = [name, f"{m['finished']}/{m['total']}", f"{cells_bar} {pct}%", " · ".join(x for x in (running, stalled) if x),
                  str(m["counts"].get("pending", 0)) + (f" (next {m['next'].id})" if m["next"] and m["next"].id else ""), blocked]
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
@@ -1326,183 +1070,18 @@ def regenerate(view: View, modules: list[str] | None = None) -> tuple[list[Path]
 
 # --- html ----------------------------------------------------------------------------------------------
 
-_CSS = """
-:root{--bg:#f6f7f9;--card:#fff;--ink:#1b1f24;--muted:#6b7280;--line:#e5e7eb;--bar:#e5e7eb;
---done:#15803d;--deployed:#ca8a04;--onmain:#2563eb;--onbranch:#7c3aed;--running:#0891b2;--pending:#9ca3af;--blocked:#dc2626;--stalled:#ea580c}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--ink:#e6e8ec;--muted:#9aa3b2;--line:#2a2f3a;--bar:#2a2f3a}}
-*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif}
-h1{font-size:20px;margin:0 0 4px}.sub{color:var(--muted);margin:0 0 16px}
-.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
-.card h2{font-size:16px;margin:0 0 6px;display:flex;justify-content:space-between}.card h2 small{color:var(--muted);font-weight:400}
-.progress{height:8px;background:var(--bar);border-radius:4px;overflow:hidden;margin:6px 0 10px}.progress i{display:block;height:100%;background:var(--done)}
-table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:3px 6px;border-top:1px solid var(--line);vertical-align:top}
-th{color:var(--muted);font-weight:500;border-top:0}.s{white-space:nowrap;font-weight:600}
-.s-done{color:var(--done)}.s-deployed{color:var(--deployed)}.s-on-main{color:var(--onmain)}.s-on-branch{color:var(--onbranch)}
-.s-running{color:var(--running)}.s-pending{color:var(--pending)}.s-blocked{color:var(--blocked)}.s-stalled{color:var(--stalled)}
-.s-skipped,.s-superseded{color:var(--muted);text-decoration:line-through}.muted{color:var(--muted)}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px}.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:13px}
-.chip.warn{border-color:var(--blocked)}.wide{grid-column:1/-1}.card h3{font-size:14px;margin:10px 0 4px}
-ol.ny{margin:0;padding-left:28px}ol.ny li{margin:0 0 8px}.kind{font-weight:600}.kind-decision{color:var(--onbranch)}
-.kind-blocked,.kind-held{color:var(--blocked)}.kind-waiting{color:var(--running)}.kind-deploy-request{color:var(--deployed)}
-code{font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}code.act{display:block;margin-top:2px;padding:3px 6px;background:var(--bg);border-radius:6px}
-.tablewrap{overflow-x:auto}
-@media(max-width:520px){body{padding:12px}.grid{grid-template-columns:1fr}td,th{padding:3px 4px}}
-"""
 
 
-HTML_REFRESH_S = 120  # CC19 Do 4: the open page reloads itself this often
 
 
-def _h_prompt(p: pc.Prompt, module: str | None = None) -> str:
-    e = html.escape
-    return (f"{e(module) + ' ' if module else ''}<b>{e(p.id or '')}</b> {e(p.title or p.name)}")
 
 
-def usage_card(usage: dict[str, Any] | None) -> str:
-    """CC25: "Usage this week" from the hourly digest (``prompts.usage.digest``), with a link to its full text;
-    "" without a digest. A hand-edited digest that does not format is left out, never breaks the page."""
-    d = (usage or {}).get("digest")
-    if not isinstance(d, dict):
-        return ""
-    e = html.escape
-    try:
-        rows = [("calls", f"{d['calls']:,}"),
-                ("context per call", f"avg {d['avg_context'] / 1e3:.0f}k · largest {d['max_context'] / 1e3:.0f}k"),
-                ("calls over 300k / 400k", f"{d['pct_calls_over_300k']:.1f}% / {d['pct_calls_over_400k']:.1f}%"),
-                ("sessions past 300k", f"{d['sessions_past_300k']} of {d['sessions']}"),
-                ("helper-agent share of cache reads", f"{d['helper_share_of_cache_reads']:.0f}%")]
-        if d.get("cost") is not None:
-            rows.append(("cost", f"${d['cost']:,.0f} ≈ {d['plan_pct']:.0f}% of the plan week"))
-            if d.get("dollars_per_1m_output") is not None:
-                rows.append(("$ per 1M output", f"${d['dollars_per_1m_output']:,.0f}"))
-            rows += [(m, f"${c:,.2f}") for m, c in (d.get("cost_by_model") or {}).items()]
-        else:
-            rows.append(("cost", "not in the usage cache"))
-        sub = f"week of {d['week_start']} · as of {d['generated']}"
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return ""
-    link = usage.get("digest_text")
-    more = f"<p><a href='file://{e(link)}'>full text</a> <code>{e(link)}</code></p>" if link else ""
-    return _h_card("Usage this week", _h_table([f"<tr><td>{e(k)}</td><td>{e(v)}</td></tr>" for k, v in rows]) + more, sub)
 
 
-def _h_card(title: str, body: str, sub: str = "", cls: str = "") -> str:
-    small = f" <small>{html.escape(sub)}</small>" if sub else ""
-    return f"<section class='card{(' ' + cls) if cls else ''}'><h2>{html.escape(title)}{small}</h2>{body}</section>"
 
 
-def _h_table(rows: list[str]) -> str:
-    return "<div class=tablewrap><table>" + "".join(rows) + "</table></div>"
 
 
-def render_html(view: View) -> str:
-    """CC19 Do 2: the page at parity with /cc, from the same ``view_sections``: chips, Needs you (numbered, each action
-    in <code>), Sessions, Work queue, modules last (finished ones in one card). No external asset."""
-    e = html.escape
-    s = view_sections(view)
-    hdr = s["header"]
-    stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    chip_lines = hdr["lines"][1:] + [x for x in (hdr["deploy"], hdr["plan"], hdr["disk"], hdr.get("morning")) if x]
-    chips = "".join(f"<span class='chip{' warn' if ('WAIT' in x or '⚠' in x) else ''}'>{e(x)}</span>" for x in chip_lines)
-    cards: list[str] = []
-
-    items, lis, shown, hidden = s["needs_you"], [], 0, 0
-    for n, it in enumerate(items, 1):
-        if it["kind"] == "decision":
-            shown += 1
-            if shown > DECISIONS_SHOWN:
-                hidden += 1
-                continue
-        lis.append(f"<li value={n} data-ref='{e(it['ref'])}'><span class='kind kind-{e(it['kind'].replace(' ', '-'))}'>"
-                   f"{e(item_label(it))}</span> <b>{e(it['ref'])}</b> <span class=muted>{e(it['detail'])}</span>"
-                   f"<code class=act>{e(it['action'])}</code>"
-                   + "".join(f"<div class=muted>proof: {e(x)}</div>" for x in it.get("proofs") or []) + "</li>")
-    more = (f"<p class=muted>+ {hidden} more decision{'s' if hidden != 1 else ''}: <code>inbox</code> lists every one</p>"
-            if hidden else "")
-    body = f"<ol class=ny>{''.join(lis)}</ol>{more}" if lis else "<p class=muted>Nothing needs you.</p>"
-    total = f"<p class=muted>{e(s['proof_total'])}</p>" if s["proof_total"] else ""
-    cards.append(f"<section class='card needs wide'><h2>Needs you <small>{len(items)}</small></h2>{total}{body}</section>")
-
-    if s["sessions"]:
-        cards.append(_h_card("Sessions", _h_table([
-            f"<tr><td><code>{e(r['sid8'])}</code></td><td class=s>{e(r['state'])} {e(age(r['age_s']))}</td>"
-            f"<td>{e(session_what(r))}</td><td>{e(' · '.join(usage_parts(r.get('usage'))))}</td>"
-            f"<td>{e(r.get('waiting_on') or (doing(r) if r['state'] == 'WAITING ON YOU' else ''))}</td>"
-            f"<td>{e(r.get('branch') or '')}</td><td><code>{e(str(r.get('last_commit') or '').split(' ')[0])}</code></td></tr>"
-            for r in s["sessions"]]), "waiting on you first", "wide"))
-
-    q, parts = s["work_queue"], []
-    if q["stalled"]:
-        parts.append(f"<h3>Stalled ({len(q['stalled'])})</h3><p class=muted>running with its session gone, or on-branch "
-                     "3 d+ with none</p>" + _h_table([
-                         f"<tr><td>{_h_prompt(r['prompt'], r['module'])}<br><span class=muted>{e(r['tail'])}</span>"
-                         f"<code class=act>{e(r['action'])}</code></td></tr>" for r in q["stalled"]]))
-    if q["top"]:
-        parts.append(f"<h3>Top 5 of {q['top_total']} open prompts</h3>" + _h_table([
-            f"<tr><td class=muted>{r['rank']}</td><td>{e(r['module'])} <b>{e(r['id'] or r['name'])}</b> "
-            f"{e(r['title'] or r['name'])}</td><td class='s s-{e(r['status'])}'>{e(pc.MARKS.get(r['status'], ''))} "
-            f"{e(r['status'])}</td><td class=muted>{e(r['why'])}</td></tr>" for r in q["top"]]))
-    if q["next"]:
-        parts.append(f"<h3>Next up ({q['counts']['startable']} startable)</h3>" + _h_table([
-            f"<tr><td>{_h_prompt(r['prompt'], r['module'])}</td><td>{e(r['flag'])}</td></tr>" for r in q["next"]]))
-    if q["parked"]:
-        parts.append("<h3>Parked</h3><p class=muted>on-branch, no live session, unmoved 24 h+</p>" + _h_table([
-            f"<tr><td>{_h_prompt(r['prompt'], r['module'])}</td><td><code>{e(r['tip'])}</code></td>"
-            f"<td>{e(age(r['age_s']))}</td></tr>" for r in q["parked"]]))
-    if q["proofs_owed"]:
-        n = q["proofs_owed"]
-        parts.append(f"<h3>Proofs owed</h3><p>{n} deployed prompt{'s' if n != 1 else ''} (<code>proofs</code>)</p>"
-                     + (_h_table([f"<tr><td>{e(r['module'])} <b>{e(r['prompt'])}</b></td><td>{r['days']} d</td>"
-                                  f"<td>{e(r['proof'])}</td></tr>" for r in q.get("owed") or []])
-                        if q.get("owed") else ""))
-    if q["disk"]["groups"]:
-        parts.append(f"<h3>Parked, {q['disk']['total'] / 1e9:.1f} GB</h3><p class=muted>worktrees with unmerged commits, "
-                     f"untouched {PARKED_DISK_DAYS} d+; <code>park &lt;path&gt; --archive</code></p>" + _h_table([
-                         f"<tr><td>{e(os.path.basename(prompt) if prompt else '(no prompt names it)')}</td>"
-                         f"<td>{r['age_days']:.0f} d</td><td>{(r['size'] or 0) / 1e9:.2f} GB</td><td><code>{e(r['path'])}</code></td></tr>"
-                         for prompt, rows in q["disk"]["groups"] for r in rows]))
-    if parts:
-        cards.append(_h_card("Work queue", "".join(parts), cls="wide"))
-
-    card = usage_card(s["usage"])
-    if card:
-        cards.append(card)
-
-    for m in s["modules"]["open"]:
-        pct = int(round(100 * m["finished"] / m["total"])) if m["total"] else 0
-        rows = []
-        for p, status in m["prompts"]:
-            if status in pc.NOT_COUNTED:
-                continue
-            who = run_cell(view.runs_of(p))
-            if status == "stalled" and not who:
-                who = str(p.meta.get("session_id") or "")[:8]
-            rows.append(
-                f"<tr><td class=muted>{e(p.order or '')}</td><td>{_h_prompt(p)}</td>"
-                f"<td class='s s-{e(status)}'>{e(pc.MARKS.get(status, ''))} {e(status)}{e(progress_tail(p).replace('  ', ' '))}</td>"
-                f"<td>{e(who)}</td><td>{e(owner_ask(p))}</td><td><code>{e(commit_cell(p))}</code></td></tr>")
-        cards.append(
-            f"<section class='card mod'><h2>{e(m['module'])} <small>{m['finished']}/{m['total']} done · {pct}%</small></h2>"
-            f"<div class=progress role=progressbar aria-valuenow='{pct}' aria-valuemin=0 aria-valuemax=100><i style='width:{pct}%'></i></div>"
-            f"<p class=muted>{e(module_line(m, 0)[len(m['module']):].split(' ', 1)[-1])}</p>"
-            + (_h_table(["<tr><th>#</th><th>Prompt</th><th>Status</th><th>Session</th><th>Owner</th><th>Commit</th></tr>"] + rows)
-               if rows else "") + "</section>")
-    closed = s["modules"]["finished"]
-    if closed:
-        cards.append("<section class='card mod finished'><h2>Finished <small>"
-                     f"{len(closed)} module{'s' if len(closed) != 1 else ''}</small></h2><p>"
-                     + " · ".join(f"{e(m['module'])} {m['total']}" for m in closed) + "</p></section>")
-    if not view.modules:
-        cards.append("<p class=muted>(no prompts found; check the prompts block of the tracker config)</p>")
-    return ("<!doctype html>\n<html lang=en><head><meta charset=utf-8>"
-            "<meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<meta http-equiv=refresh content={HTML_REFRESH_S}>"
-            f"<title>Command center</title><style>{_CSS}</style></head><body>"
-            f"<h1>Command center</h1><p class=sub>{e(stamp)} · {len(view.prompts)} prompts · {len(view.modules)} modules · "
-            f"reloads every {HTML_REFRESH_S // 60} min · rewritten by <code>set</code>, <code>claim</code>, <code>hold</code>, "
-            f"<code>request</code>, deploys and each session turn</p><div class=chips>{chips}</div>"
-            f"<div class=grid>{''.join(cards)}</div></body></html>\n")
 
 
 
@@ -3484,6 +3063,41 @@ def morning_header(view: View) -> str | None:
         return None
 
 
+def morning_report(view: View) -> str | None:
+    """CC39 Do 3: today's morning report as a path relative to this repo (absolute when outside it), or None."""
+    import prompt_morning as pm
+
+    try:
+        return pm.report_rel(pm.day_of(view.now))
+    except Exception:  # noqa: BLE001 - one header line never breaks the view
+        return None
+
+
+# --- CC39: the renderers (cc_render words them) ---------------------------------------------------------------------
+
+
+def render_terminal(view: View, mode: str = "landing") -> str:
+    """``landing`` (the bare /cc: one screen), ``work`` (session work) or ``full`` (every pre-CC39 section)."""
+    s = view_sections(view)
+    if mode == "work":
+        return "\n".join(cc_render.work(s))
+    if mode == "full":
+        return cc_render.full(s, view.now, col_widths(view), not view.modules)
+    morning = bool(s["header"].get("morning_report")) and cc_render.morning_first_today(view.now)
+    lines = cc_render.landing(s, view.now, morning=morning)
+    if not view.modules:
+        lines.append("(no prompts found; check the prompts block of the tracker config)")
+    return "\n".join(lines)
+
+
+def render_json(view: View, with_prompts: bool = False) -> str:
+    return cc_render.render_json(view, view_sections(view), with_prompts)
+
+
+def render_html(view: View) -> str:
+    return cc_render.render_html(view, view_sections(view))
+
+
 # --- the morning: proof sweep and report (CC29) ---------------------------------------------------------------
 
 
@@ -3881,6 +3495,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         parser.add_argument("--prompts", action="store_true", help="with --json: every prompt with its frontmatter")
         parser.add_argument("--board", action="store_true", help="regenerate the module README tables and the board")
         parser.add_argument("--html", action="store_true", help="write the HTML dashboard and print its path")
+        parser.add_argument("--full", action="store_true", help="every section, as before CC39 (landing + work)")
+    sub.add_parser("work", help="session work: stalled, next up, proofs owed, parked (CC39; /cc work)")
     s = sub.add_parser("set", help="set a prompt's status",
                        usage="%(prog)s <module/ID|ID|file|path> <status> [options]  "
                              "(e.g. set ops/CC35 on-main --commit SHA --tests DIR; set ops/CC35 running --progress 3/6 text)")
@@ -4163,6 +3779,9 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_request(view, args)
     if args.cmd == "requests":
         return cmd_requests(view, args)
+    if args.cmd == "work":
+        print(render_terminal(view, "work"))
+        return 0
     if args.board:
         changed, notes = regenerate(view)
         repo = Path(str(view.spec["repo"]))
@@ -4186,7 +3805,7 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
             return 2
         print(render_module(view, mods, args.all), end="")
         return 0
-    print(render_terminal(view))
+    print(render_terminal(view, "full" if getattr(args, "full", False) else "landing"))
     return 0
 
 
