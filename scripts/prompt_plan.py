@@ -300,8 +300,9 @@ def read_verdict(path: Path) -> tuple[str | None, str | None]:
         except (ValueError, KeyError, TypeError, AttributeError):
             return None, f"{path}: not a run_tests.py --out file"
         bad = tally.get("NEW-FAILURES", 0) + tally.get("BROKEN", 0)
+        word = "FAIL" if bad else "LOCK TIMEOUT (not a test result)" if tally.get("LOCK-TIMEOUT") else "OK"  # CC36
         summary = ("SUMMARY " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items()))
-                   + f" | files={files} | {'FAIL' if bad else 'OK'}")
+                   + f" | files={files} | {word}")
     else:
         lines = [ln.strip() for ln in text.splitlines() if ln.startswith("SUMMARY ")]
         if not lines:

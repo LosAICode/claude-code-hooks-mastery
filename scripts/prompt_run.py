@@ -138,8 +138,10 @@ def last_deploy(directory: Path | None = None) -> float | None:
 
 
 def execute(plan: dict[str, Any], umap: dict[str, Any], repo: str, owner_ok: str, out: Callable[[str], None] = print,
-            run: Any = subprocess.run, sleep: Callable[[float], None] = time.sleep) -> tuple[int, dict[str, Any] | None]:
-    """Run the steps under the deploy lock. (exit code, the record) — 1 with no record when the lock is held."""
+            run: Any = subprocess.run, sleep: Callable[[float], None] = time.sleep,
+            before_step: Callable[[dict[str, Any]], str | None] | None = None) -> tuple[int, dict[str, Any] | None]:
+    """Run the steps under the deploy lock. (exit code, the record) — 1 with no record when the lock is held.
+    ``before_step(step)``: a reason not to start that step (CC36: the memory floor while a sandbox runs), or None."""
     dep = umap.get("deploy") or {}
     lock = lock_path(umap)
     try:
@@ -167,8 +169,8 @@ def execute(plan: dict[str, Any], umap: dict[str, Any], repo: str, owner_ok: str
             start = int(clock())
             row: dict[str, Any] = {"unit": st["unit"], "start": start, "end": None, "commands": [], "proofs": []}
             rec["steps"].append(row)
-            failed = None
-            for c in st["commands"]:
+            failed = before_step(st) if before_step else None
+            for c in ([] if failed else st["commands"]):
                 cmd = strip_lock(c, lock)
                 out(f"{st['unit']}: {cmd}")
                 try:

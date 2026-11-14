@@ -330,13 +330,15 @@ def test_deploy_run_opens_the_window_for_its_restarts_and_closes_it(box, window,
     assert "Tell: assistants · deploy done" in out
 
 
-def test_a_failed_deploy_run_still_closes_the_window(box, window, capsys, tmp_path):
+def test_a_failed_deploy_run_keeps_the_window_until_close_window(box, window, capsys, tmp_path):
+    """CC36 Do 4 (was: a failed run closed the window): steps remain, so it stays open; --close-window closes it."""
     window.unlink()
     (fake_of(tmp_path) / "restart_web.sh").write_text("#!/bin/sh\nexit 1\n")
     sessions(box, session(OTHER, name="assistants", seen=1))
     assert run("deploy-run", "--owner-ok", "go", "--no-commit") != 0
-    assert not window.exists()
-    assert "deploy stopped" in capsys.readouterr().out
+    assert window.exists() and "window stays open" in capsys.readouterr().out
+    assert run("deploy-run", "--close-window") == 0
+    assert not window.exists() and "restart window closed by hand" in capsys.readouterr().out
 
 
 # --- Do 3: sandbox copies named after their prompt --------------------------------------------------------
