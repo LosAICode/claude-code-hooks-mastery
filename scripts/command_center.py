@@ -11,13 +11,15 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py --html              # write the HTML dashboard, print its path
     python3 scripts/command_center.py set <id|module/id|file> <status> [--commit SHA] [--deployed TS]
                                           [--notes TEXT] [--needs-owner TEXT] [--comment] [--close] [--no-commit]
+                                          running: [--progress 3/6 text]
                                           done: [--proof TEXT] [--no-deploy WHY] [--dry-run] [--keep-worktree]
     python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]  # prompts × GitHub issues
     python3 scripts/command_center.py audit [--module M]       # exit 1 when it finds something
     python3 scripts/command_center.py map-check [--unit U] [--map FILE] [--json]  # imports no unit-map rule covers (exit 1)
     python3 scripts/command_center.py board-check             # the hand-written Status Board vs the prompts (read-only)
     python3 scripts/command_center.py board-markers [--no-commit]   # once: a generated Prompts: line per module row
-    python3 scripts/command_center.py claim <ref> --session SID [--no-commit]   # attach a live session (or take over an on-main one)
+    python3 scripts/command_center.py run <path|module/ID> [--no-commit]  # claim it for this session (CC35)
+    python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit]  # attach a live session (or take over an on-main one)
     python3 scripts/command_center.py sbx-path [module/ID]                # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy
     python3 scripts/command_center.py park <worktree> [--archive]         # commits + edits + stray files -> archive, then remove
     python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
@@ -26,7 +28,8 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py deploy-ready [--module M] [--json] # is a deploy safe now (reads only; exit 1 = WAIT)
     python3 scripts/command_center.py deploy-run --owner-ok "<quote>" [--only STEP] [--dry-run]  # the restarts, proven
     python3 scripts/command_center.py proofs [--module M] [--json]       # deployed prompts and what proves them, free first
-    python3 scripts/command_center.py next [--parallel] [--json]         # pending prompts that can start now, and why not the rest
+    python3 scripts/command_center.py next [module] [--parallel] [--json]  # pending prompts that can start now, and why not the rest
+    python3 scripts/command_center.py top [N] [module] [--json]         # the most important open prompts, with why
     python3 scripts/command_center.py proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]  # today's generated proof sweep (CC29)
     python3 scripts/command_center.py night-fixes [--date D|--night D] [--dry-run] [--no-issue] [--no-commit]  # fix prompts from the night (CC29b)
     python3 scripts/command_center.py tidy [--dry-run] [--no-commit]  # sort, landed worktrees, night sbx copies, stale requests (CC29b)
@@ -39,18 +42,26 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py requests [--all] [--json] [--close-stale]  # deploy requests (--all: done too)
     python3 scripts/command_center.py deploy-ready --answer <request id>  # records the verdict on that request
 
+Writes (set, claim, run, request) write and commit first and print ``written: …``; then each tail step (GitHub,
+stale requests, clean-up, the page) runs bounded and says how it went. What a killed tail still owes is kept in
+``<tracker>/cc-tails/``: re-run the same command to finish it (CC35).
+
 Config: the ``prompts`` block of the session tracker config (see docs/command-center.md).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import html
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -1384,8 +1395,21 @@ def render_html(view: View) -> str:
 
 
 def find_prompt(view: View, ref: str) -> pc.Prompt:
-    """By ``module/ID``, ``ID`` or file name. Raises LookupError (unknown or ambiguous)."""
-    ref = ref.strip().strip("`")
+    """By ``module/ID``, ``ID``, file name or path (CC35: absolute, repo-relative, or a path from before the prompt
+    moved: ``_moved.json``, then its file name). Raises LookupError (unknown or ambiguous)."""
+    ref = ref.strip().strip("`").strip("'\"")
+    if ref.endswith(".md") and "/" in ref:
+        repo = Path(str(view.spec["repo"]))
+        rel = ref
+        with contextlib.suppress(ValueError, OSError):
+            rel = str(Path(ref).resolve().relative_to(repo.resolve())) if Path(ref).is_absolute() else ref
+        rel = pc.moved_map(view.spec).get(rel, rel)
+        hits = [p for p in view.prompts if p.rel == rel] or [p for p in view.prompts if p.name == Path(ref).name]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise LookupError(f"{ref!r} is ambiguous: " + ", ".join(p.rel for p in hits) + " (use module/ID)")
+        raise LookupError(f"no prompt matches {ref!r} (use module/ID, the file name or its path)")
     module = None
     if "/" in ref and not ref.endswith(".md"):
         module, ref = ref.split("/", 1)
@@ -1399,12 +1423,145 @@ def find_prompt(view: View, ref: str) -> pc.Prompt:
     return hits[0]
 
 
+# --- CC35: write first, then the tail ---------------------------------------------------------------------
+# A write command writes and commits under held signals, prints ``written: …``, then runs each tail step bounded.
+# What a killed or timed-out tail still owes (issue comments, stale requests, clean-up) is kept in
+# ``<tracker>/cc-tails/<module>-<ID>.json``; the same command re-run finishes it and writes nothing new.
+
+TAIL_SECONDS: dict[str, float] = {"comment": 30, "requests": 15, "cleanup": 120, "plan-room": 15, "verify-gap": 30,
+                                  "page": 30}
+KILL_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+_TAIL: dict[str, Any] = {"step": None, "what": None, "rerun": None}
+
+
+class _StepTimeout(Exception):
+    pass
+
+
+def _main_thread() -> bool:
+    return threading.current_thread() is threading.main_thread()
+
+
+@contextlib.contextmanager
+def signals_held(*sigs: int):
+    """A kill (``timeout``'s SIGTERM, ^C) waits until the block is done: the frontmatter and its commit are never
+    half made. Main thread only; elsewhere it holds nothing."""
+    sigs = sigs or KILL_SIGNALS
+    if not _main_thread():
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, set(sigs))
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def rerun_line(args: argparse.Namespace) -> str | None:
+    argv = getattr(args, "argv", None)
+    return f"python3 {Path(__file__).resolve()} {shlex.join(argv)}" if argv is not None else None
+
+
+def tail_start(what: str, rerun: str | None) -> None:
+    """From here a kill says what was written and what it interrupted (call it while the signals are still held)."""
+    _TAIL.update(what=what, rerun=rerun, step=None)
+    if not _main_thread():
+        return
+    for s in KILL_SIGNALS:
+        signal.signal(s, _on_kill)
+
+
+def _on_kill(signum: int, frame: Any) -> None:
+    step = _TAIL.get("step") or "the tail"
+    print(f"killed during {step}: {_TAIL.get('what')} is written; rerun the same command to finish"
+          + (f": {_TAIL['rerun']}" if _TAIL.get("rerun") else ""), flush=True)
+    raise SystemExit(128 + signum)
+
+
+def _bounded(fn: Any, seconds: float) -> Any:
+    if not seconds or seconds <= 0 or not _main_thread():
+        return fn()
+
+    def on_alarm(signum: int, frame: Any) -> None:
+        raise _StepTimeout()
+
+    old = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return fn()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def tail_step(name: str, fn: Any, owed: bool = False, say_done: bool = True) -> bool:
+    """Run one tail step within ``TAIL_SECONDS[name]``: True when done. ``fn`` returning False = failed (it said why).
+    A timeout or an error is printed and never raised; ``owed`` = the journal keeps it for a re-run."""
+    seconds = TAIL_SECONDS.get(name, 30)
+    again = ("; still owed: rerun the same command to finish" + (f" ({_TAIL['rerun']})" if _TAIL.get("rerun") else "")
+             if owed else "")
+    _TAIL["step"] = name
+    try:
+        ok = _bounded(fn, seconds) is not False
+    except _StepTimeout:
+        print(f"{name}: timed out after {seconds:g} s{again}", flush=True)
+        return False
+    except Exception as e:  # a tail step never fails the write before it
+        print(f"{name}: FAILED ({type(e).__name__}: {str(e)[:200]}){again}", flush=True)
+        return False
+    finally:
+        _TAIL["step"] = None
+    if not ok and again:
+        print(f"{name}: not done{again}", flush=True)
+    elif ok and say_done:
+        print(f"{name}: done", flush=True)
+    return ok
+
+
+def journal_path(p: pc.Prompt) -> Path:
+    return tracker_dir() / "cc-tails" / f"{p.module}-{p.id or Path(p.name).stem}.json"
+
+
+def journal_load(p: pc.Prompt) -> dict[str, Any] | None:
+    try:
+        data = json.loads(journal_path(p).read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("owed"), dict) else None
+
+
+def journal_save(p: pc.Prompt, data: dict[str, Any]) -> None:
+    """Write the journal atomically; with nothing owed, remove it."""
+    path = journal_path(p)
+    owed = {k: v for k, v in (data.get("owed") or {}).items() if v}
+    if not owed:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({**data, "owed": owed}, indent=1))
+    os.replace(tmp, path)
+
+
+def _sha_word(sha: str | None, no_commit: bool) -> str:
+    return sha[:9] if sha else ("(not committed: --no-commit)" if no_commit else "(NOT committed)")
+
+
 def cmd_set(view: View, args: argparse.Namespace) -> int:
     try:
         p = find_prompt(view, args.ref)
     except LookupError as e:
         print(e, file=sys.stderr)
         return 2
+    argv = getattr(args, "argv", None)
+    before = journal_load(p)
+    if before and argv is not None and before.get("argv") == argv and before.get("status") == p.status:
+        # CC35: the same command again, after a killed or timed-out tail: finish what it owes, write nothing new
+        print(f"written already: {p.rel} {p.status} {str(before.get('sha') or '')[:9]}".rstrip()
+              + f": finishing what is owed ({', '.join(before['owed'])})")
+        tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
+        return run_owed(view, p, before)
     if args.close and args.status not in pc.CLOSED:
         print(f"--close closes the issue of a finished prompt ({', '.join(pc.CLOSED)}), not {args.status}", file=sys.stderr)
         return 2
@@ -1425,38 +1582,73 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     if args.tests is None and args.no_tests is None and args.status == "on-main" and not p.meta.get("tests"):
         print(f"warning: no --tests: {p.module} {p.id or p.name} lands on main with no test verdict "
               "(--tests <results file> or --no-tests \"<why>\"); deploy-plan lists it as not proven tested", file=sys.stderr)
-    try:
-        clear = list(args.clear or []) + (["needs_owner"] if args.needs_owner == "" else [])
-        if args.status in pc.CLOSED and p.meta.get("proof_owed"):
-            clear.append("proof_owed")  # CC26 Do 2: owed until done
-        deployed = args.deployed or (f"none: {args.no_deploy}" if args.no_deploy and args.status == "done" else None)
-        pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
-                      notes=args.notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
-                      proof=args.proof)
-        moved = pc.place(view.spec, p.rel, args.status)[1] if view.spec.get("status_folders") else []
-    except (ValueError, OSError) as e:
-        print(e, file=sys.stderr)
-        return 2
-    if args.notes is None and p.meta.get("notes"):
-        print(f"notes kept: {meta_str(p, 'notes')}  (--notes replaces them)")
-    if args.status in ("pending", "blocked"):
-        # The session that held it lets go, or the view still shows it running (live 10-31, A12)
-        for sid in {r["sid"] for r in view.runs_of(p)}:
-            release_prompt(sid, p.rel)
-    if moved:
-        print(f"moved to {moved[-2]}")
-    print(f"{p.module} {p.id or p.name}: {p.status} → {args.status}")
-    commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} → {args.status}",
-                  args.no_commit)
-    if args.status in ("deployed", *pc.CLOSED):
-        close_stale(view, ref_of(p), args.status)
-    if args.status in pc.CLOSED and not args.keep_worktree:
-        cleanup_after(view, p)
-    if args.comment or args.close:
-        return post_progress(view, p, args)
-    if auto_comment(p.status, args.status, getattr(args, "no_comment", False)):
-        post_progress(view, p, args)  # CC29 Do 7: a failed post says so and never fails the status change
-    return 0
+    with signals_held():  # CC35 Do 2: a kill waits until the file and its commit are written
+        try:
+            clear = list(args.clear or []) + (["needs_owner"] if args.needs_owner == "" else [])
+            if args.status in pc.CLOSED and p.meta.get("proof_owed"):
+                clear.append("proof_owed")  # CC26 Do 2: owed until done
+            deployed = args.deployed or (f"none: {args.no_deploy}" if args.no_deploy and args.status == "done" else None)
+            pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
+                          notes=args.notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
+                          proof=args.proof)
+            new_rel, moved = pc.place(view.spec, p.rel, args.status) if view.spec.get("status_folders") else (p.rel, [])
+        except (ValueError, OSError) as e:
+            print(e, file=sys.stderr)
+            return 2
+        if args.notes is None and p.meta.get("notes"):
+            print(f"notes kept: {meta_str(p, 'notes')}  (--notes replaces them)")
+        if args.status in ("pending", "blocked"):
+            # The session that held it lets go, or the view still shows it running (live 10-31, A12)
+            for sid in {r["sid"] for r in view.runs_of(p)}:
+                release_prompt(sid, p.rel)
+        if moved:
+            print(f"moved to {moved[-2]}")
+        print(f"{p.module} {p.id or p.name}: {p.status} → {args.status}")
+        sha = commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} → {args.status}",
+                            args.no_commit)
+        owed = dict((before or {}).get("owed") or {})  # an older write's unfinished tail is carried, never dropped
+        comments = list(owed.get("comments") or [])
+        if args.comment or args.close or auto_comment(p.status, args.status, getattr(args, "no_comment", False)):
+            numbers = pi.issues_of(p.meta)
+            if numbers:
+                comments.append({"issue": str(numbers[0]), "body": comment_body(p, args), "close": bool(args.close),
+                                 "explicit": bool(args.comment or args.close)})
+            else:
+                print(f"{pi.label(p)} has no issue in its frontmatter; nothing posted (`issues` lists its candidates)")
+        owed["comments"] = comments
+        if args.status in ("deployed", *pc.CLOSED):
+            owed["requests"] = {"ref": ref_of(p), "status": args.status}
+        if args.status in pc.CLOSED and not args.keep_worktree:
+            owed["cleanup"] = True
+        journal = {"rel": new_rel, "status": args.status, "argv": argv, "sha": sha, "at": _iso(time.time()), "owed": owed}
+        journal_save(p, journal)
+        print(f"written: {new_rel} {p.status} → {args.status} {_sha_word(sha, args.no_commit)}", flush=True)
+        tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
+    return run_owed(view, p, journal)
+
+
+def run_owed(view: View, p: pc.Prompt, journal: dict[str, Any]) -> int:
+    """The tail of a ``set``: stale requests, issue comments, clean-up, each bounded; each done one leaves the journal.
+    1 only when an asked-for ``--comment``/``--close`` was not posted (as before CC35)."""
+    owed = journal["owed"]
+    rc = 0
+    if owed.get("requests"):
+        req = owed["requests"]
+        if tail_step("requests", lambda: close_stale(view, req["ref"], req["status"]) is not None, owed=True,
+                     say_done=False):
+            owed.pop("requests")
+            journal_save(p, journal)
+    for c in list(owed.get("comments") or []):
+        if tail_step("comment", lambda: post_comment(view, c["issue"], c["body"], c.get("close")), owed=True):
+            owed["comments"].remove(c)
+            journal_save(p, journal)
+        elif c.get("explicit"):
+            rc = 1
+    if owed.get("cleanup"):
+        if tail_step("cleanup", lambda: cleanup_after(view, p), owed=True, say_done=False):
+            owed.pop("cleanup")
+            journal_save(p, journal)
+    return rc
 
 
 AUTO_COMMENT = ("on-main", "deployed", "done")  # CC29 Do 7 (`ready` was dropped by the owner 11-09 22:50)
@@ -1534,20 +1726,62 @@ def tests_value(p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
         return False
     path = Path(args.tests).expanduser()
     try:
+        is_dir = path.is_dir()
         is_file = path.is_file()
     except OSError:  # live 11-01: a long text was stat'ed as a file name (ENAMETOOLONG)
-        is_file = False
+        is_dir = is_file = False
+    if is_dir:
+        got = verdict_in_dir(path)
+        if isinstance(got, str):
+            print(f"--tests refused: {got}. {TESTS_EXPECTED}", file=sys.stderr)
+            return False
+        summary, path = got
+        age_m = max(0, int((time.time() - path.stat().st_mtime) // 60))
+        # a shared results dir can hold another session's run: say which file was read
+        print(f"--tests: read {path} ({'results.json' if path.name == 'results.json' else 'newest results file'} "
+              f"in {args.tests}, {age_m} min old)")
+        return f"{summary} · {path.resolve()} · {sha[:9]}"
     if not is_file:
         looks_like_path = not re.search(r"\s", args.tests) and len(args.tests) < 256
         if looks_like_path and ("/" in args.tests or path.suffix in (".txt", ".json")):
-            print(f"--tests refused: {args.tests} is not a file", file=sys.stderr)  # a missing results file
+            print(f"--tests refused: {args.tests} is not a file. {TESTS_EXPECTED}", file=sys.stderr)  # a missing results file
             return False
         return f"{args.tests[:300]} · {sha[:9]}"
     summary, why = pp.read_verdict(path)
+    twin = path.with_suffix(".json")
+    if summary is None and path.suffix == ".txt" and "no SUMMARY" in str(why) and twin.is_file():
+        summary, why = pp.read_verdict(twin)  # CC35: run_tests.py writes <ts>.txt and <ts>.json side by side
+        path = twin if summary else path
     if summary is None:
-        print(f"--tests refused: {why}", file=sys.stderr)
+        print(f"--tests refused: {why}" + (f". {TESTS_EXPECTED}" if "no SUMMARY" in str(why) or "--out" in str(why) else ""),
+              file=sys.stderr)
         return False
     return f"{summary} · {path.resolve()} · {sha[:9]}"
+
+
+TESTS_EXPECTED = ("--tests takes: a scripts/run_tests.py results .txt (its last `SUMMARY … | OK` line) or its --out "
+                  ".json, affected_tests.py's DIR/results.json, or a directory holding them (results.json, else the "
+                  "newest results file)")
+
+
+def verdict_in_dir(d: Path) -> tuple[str, Path] | str:
+    """CC35 Do 4: ``DIR/results.json`` (affected_tests), else the newest ``*.json``/``*.txt`` with a verdict
+    (run_tests.py's results dir). Its (SUMMARY, file), or why there is none (a failing newest run is refused)."""
+    import prompt_plan as pp
+
+    first = d / "results.json"
+    if first.is_file():
+        summary, why = pp.read_verdict(first)
+        return (summary, first) if summary else str(why)
+    files = sorted((f for f in d.iterdir() if f.suffix in (".json", ".txt") and f.is_file()),
+                   key=lambda f: f.stat().st_mtime, reverse=True)
+    for f in files:
+        summary, why = pp.read_verdict(f)
+        if summary:
+            return summary, f
+        if "FAIL" in str(why):
+            return str(why)  # the newest run failed: an older pass proves nothing about it
+    return f"{d}: no results file with a SUMMARY in it"
 
 
 def progress_value(p: pc.Prompt, value: str | None) -> str | None:
@@ -1567,23 +1801,31 @@ def progress_tail(p: pc.Prompt) -> str:
     return f"  {meta_str(p, 'progress')}" if p.meta.get("progress") else ""
 
 
+def comment_body(p: pc.Prompt, args: argparse.Namespace) -> str:
+    return " · ".join([f"{pi.label(p)}: {p.status} → {args.status}"] + [x for x in (
+        f"commit `{', '.join(args.commit)}`" if args.commit else "", f"deployed {args.deployed}" if args.deployed else "",
+        args.notes or "") if x])
+
+
+def post_comment(view: View, number: str, body: str, close: bool = False) -> bool:
+    """One comment on issue ``number`` (``close``: closing it with that comment); False when it was not posted."""
+    verb = ("close", "--comment") if close else ("comment", "--body")
+    try:
+        pi.gh(str(view.spec["repo"]), "issue", verb[0], str(number), verb[1], body)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"NOT posted to #{number} ({type(e).__name__}); post it yourself: {body}", file=sys.stderr)
+        return False
+    print(f"#{number}: " + ("closed with" if close else "commented") + f" \"{body}\"")
+    return True
+
+
 def post_progress(view: View, p: pc.Prompt, args: argparse.Namespace) -> int:
     """One comment on the prompt's (first) issue: the status change, commit, deploy time and notes; --close closes it."""
     numbers = pi.issues_of(p.meta)
     if not numbers:
         print(f"{pi.label(p)} has no issue in its frontmatter; nothing posted (`issues` lists its candidates)")
         return 0
-    body = " · ".join([f"{pi.label(p)}: {p.status} → {args.status}"] + [x for x in (
-        f"commit `{', '.join(args.commit)}`" if args.commit else "", f"deployed {args.deployed}" if args.deployed else "",
-        args.notes or "") if x])
-    verb = ("close", "--comment") if args.close else ("comment", "--body")
-    try:
-        pi.gh(str(view.spec["repo"]), "issue", verb[0], str(numbers[0]), verb[1], body)
-    except (OSError, subprocess.SubprocessError) as e:
-        print(f"NOT posted to #{numbers[0]} ({type(e).__name__}); post it yourself: {body}", file=sys.stderr)
-        return 1
-    print(f"#{numbers[0]}: " + ("closed with" if args.close else "commented") + f" \"{body}\"")
-    return 0
+    return 0 if post_comment(view, str(numbers[0]), comment_body(p, args), bool(getattr(args, "close", False))) else 1
 
 
 def cmd_issues(view: View, args: argparse.Namespace) -> int:
@@ -1644,38 +1886,62 @@ def commit_change(view: View, modules: list[str], rels: list[str], message: str,
     return sha
 
 
+def claim_session(given: str | None, live: set[str]) -> str | None:
+    """The session a claim is for: ``--session`` (an id or a unique prefix), else this process's own (CC35: the
+    caller's id, as ``request`` and ``sbx-path`` find it). None = printed why."""
+    import prompt_ready as pr
+
+    if given:
+        sids = sorted(s for s in live if s == given or s.startswith(given))
+        if len(sids) == 1:
+            return sids[0]
+        why = "is ambiguous: " + ", ".join(sids) if sids else "is not a live session (no tracker file active in the last 2 h)"
+        print(f"{given!r} {why}", file=sys.stderr)
+        return None
+    own = pr.own_session_ids()
+    sids = sorted(own & live)
+    if len(sids) == 1:
+        return sids[0]
+    why = ("this process runs under no Claude Code session I can find" if not own else
+           f"this session ({', '.join(s[:8] for s in sorted(own))}) has no live tracker file" if not sids else
+           f"this process runs under {len(sids)} live sessions ({', '.join(s[:8] for s in sids)})")
+    print(f"{why}: pass --session <id or prefix> (the sid8 /cc shows)", file=sys.stderr)
+    return None
+
+
 def cmd_claim(view: View, args: argparse.Namespace) -> int:
-    """Attach a live session to a prompt by hand: ``running`` + ``session_id``, and the session's Stop gate applies."""
+    """Attach a live session to a prompt by hand: ``running`` + ``session_id``, and the session's Stop gate applies.
+    ``run <path|module/ID>`` is the same for the caller's own session (CC35)."""
     try:
         p = find_prompt(view, args.ref)
     except LookupError as e:
         print(e, file=sys.stderr)
         return 2
     live = pc.live_session_ids(view.sessions, view.now)
-    sids = sorted(s for s in live if s == args.session or s.startswith(args.session))
-    if len(sids) != 1:
-        why = "is ambiguous: " + ", ".join(sids) if sids else "is not a live session (no tracker file active in the last 2 h)"
-        print(f"{args.session!r} {why}", file=sys.stderr)
+    sid = claim_session(getattr(args, "session", None), live)
+    if sid is None:
         return 2
-    sid = sids[0]
     if p.status in pc.TAKEOVER:
-        rc = take_over(view, p, sid, live, args.no_commit)
+        rc = take_over(view, p, sid, live, args.no_commit, rerun_line(args))
         if rc == 0:
-            warn_plan_room(view, len(live))
+            tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
         return rc
-    prev = pc.mark_running(view.spec, p.rel, sid, live - {sid})
-    if prev is None:
-        holder = str(p.meta.get("session_id") or "")[:8]
-        print(f"{p.module} {p.id or p.name} is {p.status}" + (f" ({holder}, live)" if p.status == "running" else "")
-              + ": only pending, blocked or a gone session's running prompt can be claimed, or an "
-              + "/".join(pc.TAKEOVER) + " one taken over", file=sys.stderr)
-        return 2
-    attach_prompt(sid, p.rel, prev)
-    moved = pc.place(view.spec, p.rel, "running")[1] if view.spec.get("status_folders") else []
-    print(f"{p.module} {p.id or p.name}: {prev} → running ({sid[:8]})")
-    commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} running ({sid[:8]}, by hand)",
-                  args.no_commit)
-    warn_plan_room(view, len(live))
+    with signals_held():  # CC35 Do 2: the claim and its commit are written whole
+        prev = pc.mark_running(view.spec, p.rel, sid, live - {sid})
+        if prev is None:
+            holder = str(p.meta.get("session_id") or "")[:8]
+            print(f"{p.module} {p.id or p.name} is {p.status}" + (f" ({holder}, live)" if p.status == "running" else "")
+                  + ": only pending, blocked or a gone session's running prompt can be claimed, or an "
+                  + "/".join(pc.TAKEOVER) + " one taken over", file=sys.stderr)
+            return 2
+        attach_prompt(sid, p.rel, prev)
+        new_rel, moved = pc.place(view.spec, p.rel, "running") if view.spec.get("status_folders") else (p.rel, [])
+        print(f"{p.module} {p.id or p.name}: {prev} → running ({sid[:8]})")
+        sha = commit_change(view, [p.module], [p.rel, *moved],
+                            f"docs(prompts): {p.module} {p.id or p.name} running ({sid[:8]}, by hand)", args.no_commit)
+        print(f"written: {new_rel} {prev} → running ({sid[:8]}) {_sha_word(sha, args.no_commit)}", flush=True)
+        tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
+    tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
     return 0
 
 
@@ -1688,19 +1954,23 @@ def warn_plan_room(view: View, running: int) -> None:
         print(line)
 
 
-def take_over(view: View, p: pc.Prompt, sid: str, live: set[str], no_commit: bool) -> int:
+def take_over(view: View, p: pc.Prompt, sid: str, live: set[str], no_commit: bool, rerun: str | None = None) -> int:
     """CC14: a new session carries on an on-branch/on-main/deployed prompt (handover). The status stays; deploy-run's
     and deploy-check's Tell: lines reach the new session (live 11-02: A12b and A04c said "(no live session)")."""
-    prev = pc.take_over(view.spec, p.rel, sid, live - {sid})
-    if prev is None:
-        holder = str(p.meta.get("session_id") or "")[:8]
-        print(f"{p.module} {p.id or p.name} is {p.status} and its session {holder} is live: it hands over "
-              "itself (or is gone first)", file=sys.stderr)
-        return 2
-    attach_prompt(sid, p.rel, prev)
-    old = str(p.meta.get("session_id") or "")
-    print(f"{p.module} {p.id or p.name}: {prev}, taken over by {sid[:8]}" + (f" from {old[:8]}" if old and old != sid else ""))
-    commit_change(view, [p.module], [p.rel], f"docs(prompts): {p.module} {p.id or p.name} taken over ({sid[:8]})", no_commit)
+    with signals_held():
+        prev = pc.take_over(view.spec, p.rel, sid, live - {sid})
+        if prev is None:
+            holder = str(p.meta.get("session_id") or "")[:8]
+            print(f"{p.module} {p.id or p.name} is {p.status} and its session {holder} is live: it hands over "
+                  "itself (or is gone first)", file=sys.stderr)
+            return 2
+        attach_prompt(sid, p.rel, prev)
+        old = str(p.meta.get("session_id") or "")
+        print(f"{p.module} {p.id or p.name}: {prev}, taken over by {sid[:8]}" + (f" from {old[:8]}" if old and old != sid else ""))
+        sha = commit_change(view, [p.module], [p.rel], f"docs(prompts): {p.module} {p.id or p.name} taken over ({sid[:8]})",
+                            no_commit)
+        print(f"written: {p.rel} {prev}, taken over by {sid[:8]} {_sha_word(sha, no_commit)}", flush=True)
+        tail_start(f"{p.module} {p.id or p.name}", rerun)
     return 0
 
 
@@ -2858,6 +3128,13 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
     except (OSError, ValueError):
         umap = None
     got = pp.next_prompts(view, umap, args.parallel)
+    module = (args.module or args.module_pos or "").lower() or None
+    if module:  # CC35: `next --module ops` and `next ops`, as sessions type them
+        if module not in {m["module"] for m in view.modules}:
+            print(f"no prompts in module {module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
+            return 2
+        got = {**got, "start": [r for r in got["start"] if r["module"] == module],
+               "held": [r for r in got["held"] if r["module"] == module]}
     if args.json:
         print(json.dumps({"now": _iso(view.now), **got}, indent=1, default=str))
         return 0
@@ -2878,9 +3155,9 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
 
 def cmd_top(view: View, args: argparse.Namespace) -> int:
     """The most important open prompts across all modules, each with why it ranked there (CC16). Reads only."""
-    module = args.module.lower() if args.module else None
+    module = (args.module or args.module_pos or "").lower() or None
     if module and module not in {m["module"] for m in view.modules}:
-        print(f"no prompts in module {args.module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
+        print(f"no prompts in module {module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
         return 2
     got = _top_rows(view, module)
     rows = got["top"][:args.n]
@@ -3144,11 +3421,14 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
         return 2
     me = pr.own_session()
     target = cc_holder(view, me)
-    row = pq.add(f"{p.module}/{p.id or p.name}", args.note, me, view.now,
-                 verify=args.verify, proof_cost=args.proof_cost, target=target)
-    quote = pr.hold_quote(p.meta)
-    if quote is not None:
-        row = pq.update(lambda r: r["id"] == row["id"], {"state": "held"})[0]
+    with signals_held():  # CC35 Do 2: the queued row first, the verify gap and the page after
+        row = pq.add(f"{p.module}/{p.id or p.name}", args.note, me, view.now,
+                     verify=args.verify, proof_cost=args.proof_cost, target=target)
+        quote = pr.hold_quote(p.meta)
+        if quote is not None:
+            row = pq.update(lambda r: r["id"] == row["id"], {"state": "held"})[0]
+        print(f"written: request {row['id']} {row['prompt']} {row['state']}", flush=True)
+        tail_start(f"request {row['id']}", None)
     print(f"request {row['id']}: {row['prompt']} ({p.status}) {row['state']} · {request_facts(row)}"
           + (f'; held by the owner ("{quote}")' if quote is not None else ""))
     if target:  # CC20 Do 1: one target, never whichever session happens to be open
@@ -3156,12 +3436,20 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
         print(f'SendMessage it: "deploy request {row["prompt"]} {row["id"]}"')
     else:
         print("queued: the owner reads /cc (no live session holds it; send nothing)")
-    gap = _verify_gap(view) if args.verify != "PASS" else []
-    if gap:  # CC21 Do 2: what the /verify this request lacks has to cover
+    if args.verify != "PASS":
+        tail_step("verify-gap", lambda: print_verify_gap(view), say_done=False)
+    return 0
+
+
+def print_verify_gap(view: View) -> None:
+    """CC21 Do 2: what the /verify a request lacks has to cover."""
+    import prompt_ready as pr
+
+    gap = _verify_gap(view)
+    if gap:
         print("verify gap: unreadable ⚠ (git failed); run /verify to be safe:" if gap[0]["prompt"] == pr.UNREADABLE
               else f"verify gap: {pr.commits_word(len(gap))} on main {'needs' if len(gap) == 1 else 'need'} /verify:")
         print("\n".join(pr.gap_lines(gap, indent="  ")))
-    return 0
 
 
 def cmd_requests(view: View, args: argparse.Namespace) -> int:
@@ -3229,7 +3517,33 @@ def _positive_int(text: str) -> int:
     return n
 
 
+def subcommand_help(name: str) -> str:
+    """One subcommand's ``--help`` text (CC35: it shows the forms the README and skills use)."""
+    return build_parser()[1][name].format_help()
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap, subs = build_parser()
+    args = ap.parse_args(argv)
+    if args.cmd == "top":  # CC35: `top 8 security`, `top security 8`, `top security`, `top 8`
+        nums = [w for w in args.words if re.fullmatch(r"\d+", w)]
+        names = [w for w in args.words if w not in nums]
+        if len(nums) > 1 or len(names) > 1:
+            subs["top"].error(f"top takes one count and one module at most, not {' '.join(args.words)!r}")
+        try:
+            args.n = _positive_int(nums[0]) if nums else 10
+        except argparse.ArgumentTypeError as e:
+            subs["top"].error(f"N {e}")
+        args.module_pos = names[0] if names else None
+    if args.cmd == "run":
+        args.session = None
+    if getattr(args, "progress", None) is not None:
+        args.progress = " ".join(args.progress)  # CC35: `--progress 1/15 tests red` as separate words
+    args.argv = list(argv)
+    return args
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--now", help=argparse.SUPPRESS)
     sub = ap.add_subparsers(dest="cmd")
@@ -3241,18 +3555,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.add_argument("--prompts", action="store_true", help="with --json: every prompt with its frontmatter")
         parser.add_argument("--board", action="store_true", help="regenerate the module README tables and the board")
         parser.add_argument("--html", action="store_true", help="write the HTML dashboard and print its path")
-    s = sub.add_parser("set", help="set a prompt's status")
-    s.add_argument("ref", help="ID, module/ID or file name")
+    s = sub.add_parser("set", help="set a prompt's status",
+                       usage="%(prog)s <module/ID|ID|file|path> <status> [options]  "
+                             "(e.g. set ops/CC35 on-main --commit SHA --tests DIR; set ops/CC35 running --progress 3/6 text)")
+    s.add_argument("ref", help="ID, module/ID, file name or path")
     s.add_argument("status", choices=pc.STATUSES)
     s.add_argument("--commit", action="append", help="a sha (repeatable: every one is appended)")
     s.add_argument("--deployed")
     s.add_argument("--proof", help="what proves it live (writes `proof:`)")
     s.add_argument("--notes")
     verdict = s.add_mutually_exclusive_group()
-    verdict.add_argument("--tests", metavar="FILE|TEXT", help="the run_tests.py results file (its SUMMARY must say OK), or a verdict")
+    verdict.add_argument("--tests", metavar="FILE|DIR|TEXT",
+                         help="a run_tests.py results .txt or --out .json (its SUMMARY must say OK), affected_tests' "
+                              "DIR/results.json, a directory holding them (results.json, else the newest), or a verdict")
     verdict.add_argument("--no-tests", dest="no_tests", metavar="WHY", help="a landing with nothing to test (docs, config)")
     s.add_argument("--tested", metavar="SHA", help="with --tests: the commit tested (default: --commit, else its last commit)")
-    s.add_argument("--progress", metavar="N[/M] [text]", help="how far a running prompt is; M defaults to its ## Do items")
+    s.add_argument("--progress", nargs="+", metavar="N[/M] [text]",
+                   help="how far a running prompt is, e.g. --progress 3/6 text (the words after it are its text); "
+                        "M defaults to its ## Do items")
     s.add_argument("--needs-owner", dest="needs_owner")
     s.add_argument("--clear", action="append", metavar="KEY", help="remove a frontmatter key (repeatable)")
     s.add_argument("--no-commit", action="store_true")
@@ -3285,10 +3605,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
-    c = sub.add_parser("claim", help="attach a live session to a prompt (running + session_id; arms its Stop gate)")
-    c.add_argument("ref", help="ID, module/ID or file name")
-    c.add_argument("--session", required=True, help="the session id (or a unique prefix)")
+    c = sub.add_parser("claim", help="attach a live session to a prompt (running + session_id; arms its Stop gate)",
+                       usage="%(prog)s <module/ID|path> [--session SID] [--no-commit]")
+    c.add_argument("ref", help="ID, module/ID, file name or path")
+    c.add_argument("--session", help="the session id or a unique prefix (default: this session, CC35)")
     c.add_argument("--no-commit", action="store_true")
+    ru = sub.add_parser("run", help="claim a prompt for this session: run <path|module/ID> (as the README's Start says)",
+                        usage="%(prog)s <path|module/ID> [--no-commit]")
+    ru.add_argument("ref", help="the prompt's path (absolute or repo-relative), module/ID or file name")
+    ru.add_argument("--no-commit", action="store_true")
     d = sub.add_parser("deploy-check", help="the units each on-main/deployed prompt needs, and which restarted since it landed")
     d.add_argument("--module")
     d.add_argument("--json", action="store_true")
@@ -3311,11 +3636,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         pl = sub.add_parser(name, help=text)
         pl.add_argument("--module")
         pl.add_argument("--json", action="store_true")
-    nx = sub.add_parser("next", help="pending prompts that can start now (deps done, no run-last, no overlap)")
+    nx = sub.add_parser("next", help="pending prompts that can start now (deps done, no run-last, no overlap)",
+                        usage="%(prog)s [module] [--module M] [--parallel] [--json]")
+    nx.add_argument("module_pos", nargs="?", metavar="module", help="one module's prompts (as --module)")
+    nx.add_argument("--module", help="one module's prompts")
     nx.add_argument("--parallel", action="store_true", help="every startable prompt, not just the first per module")
     nx.add_argument("--json", action="store_true")
-    tp = sub.add_parser("top", help="the most important open prompts across all modules, with why (reads only)")
-    tp.add_argument("n", nargs="?", type=_positive_int, default=10, help="how many (default 10)")
+    tp = sub.add_parser("top", help="the most important open prompts across all modules, with why (reads only)",
+                        usage="%(prog)s [N] [module] [--module M] [--json]  (e.g. top 8 security)")
+    tp.add_argument("words", nargs="*", metavar="N|module", help="how many (default 10) and/or one module, either order")
     tp.add_argument("--module")
     tp.add_argument("--json", action="store_true")
     ps = sub.add_parser("proof-sweep", help="write today's generated proof-sweep prompt (every deployed prompt) + its issue")
@@ -3367,10 +3696,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     m.add_argument("--module")
     m.add_argument("--dry-run", action="store_true")
     m.add_argument("--force", action="store_true")
-    return ap.parse_args(argv)
+    return ap, dict(sub.choices)
 
 
 def main(argv: list[str] | None = None) -> int:
+    saved = {s: signal.getsignal(s) for s in KILL_SIGNALS} if _main_thread() else {}
+    try:
+        rc = _main(argv)
+        sys.stdout.flush()
+        return rc
+    except BrokenPipeError:  # CC35 Do 5: `prompts pending | head` stops reading; end quietly
+        with contextlib.suppress(OSError):
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        return 0
+    finally:  # a tail's kill handlers end with the command (callers in-process keep theirs)
+        for s, h in saved.items():
+            with contextlib.suppress(TypeError, ValueError, OSError):
+                signal.signal(s, h)
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     now = datetime.fromisoformat(args.now).timestamp() if args.now else time.time()
     cfg = load_config()
@@ -3382,13 +3728,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return prompt_migrate.main(cfg, args.module, args.dry_run, args.force)
     rc = _dispatch(View(cfg, now), args)
-    if refreshes(args):
-        refresh_html(cfg, now if args.now else time.time())
+    if refreshes(args):  # CC35: bounded like every tail step; a slow page never holds a write's exit
+        tail_step("page", lambda: refresh_html(cfg, now if args.now else time.time()) or True, say_done=False)
     return rc
 
 
 # CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
-REFRESHING = ("set", "claim", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "night-fixes",
+REFRESHING = ("set", "claim", "run", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "night-fixes",
               "tidy")
 
 
@@ -3429,7 +3775,7 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_park(view, args)
     if args.cmd == "sbx-path":
         return cmd_sbx_path(view, args)
-    if args.cmd == "claim":
+    if args.cmd in ("claim", "run"):
         return cmd_claim(view, args)
     if args.cmd == "deploy-check":
         return cmd_deploy_check(view, args)

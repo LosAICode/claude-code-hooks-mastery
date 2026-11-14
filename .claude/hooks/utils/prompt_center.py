@@ -805,7 +805,9 @@ def set_status(spec: dict[str, Any], rel: str, status: str, clear: list[str] | t
     with _PromptLock(_lock_dir(spec), rel):
         old, _, _ = parse_frontmatter(_read_head(path))
         stages = old.get("stages") if isinstance(old.get("stages"), dict) else {}
-        updates["stages"] = {**stages, status: now}  # CC26 Do 5: when each stage was reached
+        # CC26 Do 5: when each stage was reached; CC35: a re-set of the same status keeps that time (a re-run is a no-op)
+        same = str(old.get("status") or "") == status and stages.get(status)
+        updates["stages"] = {**stages, status: stages[status] if same else now}
         if commit:
             new = commits_of({"commit": commit}) or [str(commit)]
             updates["commits"] = list(dict.fromkeys(commits_of(old) + new))

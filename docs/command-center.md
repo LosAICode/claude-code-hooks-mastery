@@ -69,11 +69,12 @@ python3 scripts/command_center.py --json          # for scripts (ops checks); --
 python3 scripts/command_center.py --board         # rewrite the status block of every module README + the root board; prints what changed
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
 python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT] [--needs-owner TEXT] [--proof TEXT]
-                                  [--tests FILE|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text]]
+                                  [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text …]]
                                   [--clear KEY]… [--comment] [--close] [--no-commit]
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
-python3 scripts/command_center.py claim <ref> --session SID [--no-commit]   # attach a live session by hand (running + session_id + its Stop gate),
-                                                                          # or take over an on-branch/on-main/deployed prompt (CC14)
+python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
+python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
+                                                                          # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
@@ -82,14 +83,14 @@ python3 scripts/command_center.py audit [--module M]      # exit 1 when it finds
 python3 scripts/command_center.py board-check             # the hand-written Status Board vs the prompts; exit 1 on a mismatch
 python3 scripts/command_center.py board-markers [--no-commit]   # once: a generated Prompts: line in each module's board row
 python3 scripts/command_center.py sort [--dry-run] [--no-commit]   # file every prompt under Completed/ or Pending/
-python3 scripts/command_center.py top [N] [--module M] [--json]           # the most important open prompts across modules, with why; default 10, reads only (/cc-top)
+python3 scripts/command_center.py top [N] [module] [--json]              # (`top 8 security`, either order, or --module M) the most important open prompts across modules, with why; default 10, reads only (/cc-top)
 python3 scripts/command_center.py prompts pending|completed [--module M] [--status S]  # full paths by module; 1 = a prompt misfiled (/cc-prompts-pending [module], /cc-prompts-completed [module])
 python3 scripts/command_center.py inbox [--module M] [--json]        # every open owner ask, by kind, longest waiting first
 python3 scripts/command_center.py deploy-plan [--module M] [--json]  # guards, migrations, restart order, proofs: prints, runs nothing
 python3 scripts/command_center.py deploy-ready [--module M] [--json] # OK or WAIT with every reason, and what would ship; exit 0/1
 python3 scripts/command_center.py deploy-run --owner-ok "<the owner's words>" [--only STEP] [--dry-run] [--no-commit]
 python3 scripts/command_center.py proofs [--module M] [--json]       # deployed prompts and what proves them, free first
-python3 scripts/command_center.py next [--parallel] [--json]         # pending prompts that can start now, and why the rest wait
+python3 scripts/command_center.py next [module] [--parallel] [--json] # pending prompts that can start now, and why the rest wait (`next ops` = `next --module ops`)
 python3 scripts/command_center.py migrate [--module M] [--dry-run] [--force]
 ```
 
@@ -718,6 +719,44 @@ edits, and HF20's branch was 3 commits ahead with 4 more edits. The fixes:
 - **Parked owners** (neurogenserver `scripts/cleanup_dev_copies.prompt_of`): a frontmatter `worktree`/`branch`/
   `session_id` match comes first (`session_id` = a session that recorded the tree). After that, the old "mentions the
   path or branch" match is used. READMEs never own a tree, and open prompts come before closed ones.
+
+## Writes finish, the commands sessions guess work (CC35, 2026-11-13)
+
+Sessions wrapped `set`, `claim` and `request` in `timeout 60..170` (×160 in 11-03..11-13). A kill after the commit left the
+GitHub comment, stale-request closing and clean-up undone (×4 seen). Sessions also made 347 `--help` calls on
+commands whose obvious form failed.
+
+- **Write first.** `set`, `claim`, `run`, a takeover and `request` write the frontmatter (atomic, `os.replace`),
+  regenerate the tables and commit. All of that happens with SIGTERM/SIGINT/SIGHUP held (`signals_held`), so a kill
+  waits until the commit is made. Then it prints `written: <path> <X → Y> <sha9>` (`request`: `written: request <id>
+  <module/ID> <state>`).
+- **Then the tail**, one bounded step at a time (`tail_step`, SIGALRM; `TAIL_SECONDS`: comment 30 s, requests 15,
+  cleanup 120, plan-room 15, verify-gap 30, page 30). Each step prints `<step>: done`, `<step>: timed out after N s`
+  or `<step>: FAILED (…)`, and the write's exit code stays as it was. The one exception: an asked-for `--comment`/`--close`
+  that was not posted exits 1, as before. A kill during the tail prints `killed during <step>: … written and
+  committed; rerun the same command to finish: <command>` and exits 128+signal.
+- **The journal.** Whatever a `set` still owes (issue comments, stale requests, clean-up) is kept in
+  `<tracker>/cc-tails/<module>-<ID>.json` and removed step by step as each one finishes. Re-running the same command
+  (same arguments, the prompt still at that status) prints `written already: …: finishing what is owed (…)`, writes
+  nothing and runs only those steps, so a comment is posted once. A different `set` carries an older unfinished
+  comment along. A same-status re-set keeps the stage's first time (`stages:`).
+- **CLI.**
+  - `run <path|module/ID>` claims for the caller's own session.
+  - `claim` finds the caller's id (`prompt_ready.own_session_ids`) when `--session` is left out.
+  - A prompt is found by its absolute or repo-relative path too, or by a path from before it moved (`_moved.json`,
+    then its file name).
+  - `next ops` / `next --module ops`.
+  - `top 8 security` / `top security 8` / `top security`.
+  - `--progress 1/15 tests red` (the words after it are its text).
+- **`--tests`** takes:
+  - a `run_tests.py` `.txt` (its last `SUMMARY … | OK`), or its `--out` `.json`;
+  - a `.txt` with no SUMMARY when a same-stem `.json` sits beside it;
+  - `affected_tests.py`'s `DIR/results.json`;
+  - a directory (its `results.json`, else the newest results file; when the newest run FAILed, it is refused).
+
+  A refusal names these forms. For a directory it prints which file it read (`--tests: read … N min old`):
+  `/var/lib/neurogen-test/results` is shared, so its newest run can be another session's.
+- **Pipes.** `… | head` ends quietly (exit 0) instead of a BrokenPipeError traceback.
 
 ## What the hooks do
 
