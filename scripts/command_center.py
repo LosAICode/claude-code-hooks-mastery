@@ -2866,6 +2866,10 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
     lines += [f"  {fit(r['module'] + '/' + (r['id'] or r['name']), ref_w - 1):<{ref_w}}{r['paste']}" for r in got["start"]] or ["  none"]
     lines += ["", f"Held back ({len(got['held'])})"]
     lines += [f"  {fit(r['module'] + '/' + (r['id'] or r['name']), ref_w - 1):<{ref_w}}{r['why']}" for r in got["held"]] or ["  none"]
+    vague = [(t, r["id"] or r["name"]) for r in got["start"] + got["held"] for t in r.get("unresolved") or []]
+    if vague:  # CC38: a name matching 2+ files is never guessed, so its overlaps are not checked; say so once
+        shown = ", ".join(f"{t} ({ref})" for t, ref in vague[:3]) + (f", +{len(vague) - 3} more" if len(vague) > 3 else "")
+        lines += ["", f"Not checked ({len(vague)} names match 2+ files): {shown}"]
     if umap is None:
         lines += ["", "no unit map: unit overlap not checked"]
     print(wrap_text("\n".join(lines)))

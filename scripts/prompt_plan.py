@@ -414,24 +414,33 @@ def touched(p: pc.Prompt, runs: list[dict[str, Any]], repo: str, branch: str) ->
     return files
 
 
-def mentioned_paths(body: str, repo: str, root: str, tracked: list[str]) -> set[str]:
-    """Backticked repo paths in a prompt's body that exist (a bare file name: its one tracked match)."""
+def resolve_mentions(body: str, repo: str, root: str, tracked: list[str]) -> tuple[set[str], set[str]]:
+    """Backticked repo paths in a prompt's body that exist, and the names that match more than one file.
+
+    A bare file name counts when one tracked file has it; a path with a slash when it is a file from the root, or else
+    when exactly one tracked file ends in ``/<path>`` (CC38: prompts write ``core/routes.py`` for
+    ``modules/blueprints/core/routes.py``). Two or more matches are never guessed: they come back as unresolved.
+    No match (a file still to be written) and folders say nothing."""
     by_name: dict[str, list[str]] = {}
     for f in tracked:
         by_name.setdefault(f.rsplit("/", 1)[-1], []).append(f)
-    out = set()
+    out: set[str] = set()
+    unresolved: set[str] = set()
     for tok in _TICKED.findall(body):
-        tok = re.sub(r"[:#]\d+$", "", tok.strip().rstrip(".,;:)"))
+        tok = re.sub(r"[:#][\d,-]+$", "", tok.strip().rstrip(".,;:)"))  # `x.py:12,40-44`
         if not tok or tok.startswith(("/", "~", "-")) or any(c in tok for c in "*?<>{}$=") or tok.startswith(root + "/"):
             continue
         if "/" not in tok:
             hits = by_name.get(tok, [])
-            if len(hits) == 1:
-                out.add(hits[0])
-            continue
-        if (Path(repo) / tok).is_file():  # a folder (`tests`) says where to look, not what changes
-            out.add(tok)
-    return out
+        elif (Path(repo) / tok).is_file():  # a folder (`tests`) says where to look, not what changes
+            hits = [tok]
+        else:
+            hits = [f for f in by_name.get(tok.rsplit("/", 1)[-1], []) if f.endswith("/" + tok)]
+        if len(hits) == 1:
+            out.add(hits[0])
+        elif hits:
+            unresolved.add(tok)
+    return out, unresolved
 
 
 def _overlap(a: set[str], b: set[str]) -> list[str]:
@@ -444,8 +453,12 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
     Held: a ``depends_on``/``after`` prompt not finished; run last while another prompt of its module is running or
     on a branch; a path (or, with a unit map, a unit) shared with a running/on-branch prompt, or a path shared with a
     prompt this list already starts. The map's ``parallel`` block names what sharing is no conflict: ``shared_units``
-    (units nearly every change restarts) and ``ignore`` (glob paths everyone edits or only reads, like docs).
-    A prompt's paths are the backticked files its body names. Without ``parallel``: the first startable per module.
+    (units nearly every change restarts), ``ignore`` (glob paths everyone edits or only reads, like docs: dropped from
+    every side) and ``ignore_mentions`` (CC38: tools prompts tell sessions to run, like the test runner: dropped from a
+    candidate's mentions when set against another mention, never from a busy prompt's real changes, so an edit of the
+    tool still holds). A prompt's paths are the backticked files its body names (``resolve_mentions``); a name that
+    matches two or more files is listed in the row's ``unresolved``. Without ``parallel``: the first startable per
+    module.
     """
     spec = view.spec
     repo, root = str(spec["repo"]), str(spec["root"]).strip("/")
@@ -453,9 +466,10 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
     groups = (umap or {}).get("groups") or {}
     shared_units = {u for name in par.get("shared_units") or [] for u in groups.get(name, [name])}
     ignore = [pd.glob_regex(g) for g in par.get("ignore") or []]
+    run_only = [pd.glob_regex(g) for g in par.get("ignore_mentions") or []]
 
-    def keep(files: set[str]) -> set[str]:
-        return {f for f in files if not any(r.fullmatch(f) for r in ignore)}
+    def keep(files: set[str], drop: list[Any] = ignore) -> set[str]:
+        return {f for f in files if not any(r.fullmatch(f) for r in drop)}
 
     def units_of(files: set[str]) -> set[str]:
         return (pd.needs(sorted(files), umap)[0] - shared_units) if umap else set()
@@ -484,10 +498,12 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
         mates = [q.id or q.name for q, _, _ in busy if q.module == p.module]
         if run_last and mates:
             why.append(f"run last, and {', '.join(mates)} of {p.module} is running or on a branch")
-        paths = keep(mentioned_paths(body, repo, root, tracked))
+        named, unresolved = resolve_mentions(body, repo, root, tracked)
+        named = keep(named)  # against a busy prompt's real changes: an edit of a tool it names still holds
+        paths = keep(named, run_only)  # against another mention: naming a tool both run is no conflict
         units = units_of(paths)
         for q, files, q_units in busy:
-            shared = _overlap(paths, files)
+            shared = _overlap(named, files)
             if shared:
                 why.append(f"overlaps {q.module} {q.id or q.name} ({status[q.rel]}): {', '.join(shared[:4])}")
             elif units & q_units:
@@ -500,6 +516,8 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
         if not why and not parallel and p.module in started_modules:
             continue
         row = {"module": p.module, "id": p.id, "name": p.name, "rel": p.rel}
+        if unresolved:
+            row["unresolved"] = sorted(unresolved)
         if why:
             held.append({**row, "why": "; ".join(why)})
             continue
