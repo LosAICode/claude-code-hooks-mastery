@@ -62,6 +62,20 @@ def _deployed_at(p: pc.Prompt) -> float | None:
     return None
 
 
+# CC37 Do 4: proofs were tracked from CC26's merge (hooks 9f25441): a prompt deployed before then with no `proof:`
+# line and no `proof_owed` has no proof to find; the owner closes those in one batch (`proofs --legacy`)
+TRACKED_SINCE = "2026-11-09T20:27:01-05:00"
+
+
+def is_legacy(p: pc.Prompt) -> bool:
+    """Deployed before proofs were tracked: deployed, no ``proof:``, no ``proof_owed``, and its deploy time unknown
+    or before ``TRACKED_SINCE``."""
+    if p.status != "deployed" or str(p.meta.get("proof") or "").strip() or p.meta.get("proof_owed"):
+        return False
+    at = _deployed_at(p)
+    return at is None or at < (pc._parse_iso(TRACKED_SINCE) or 0)
+
+
 def sweep_rows(view: Any) -> list[dict[str, Any]]:
     """Every deployed prompt, each once, oldest deploy first; ``owed`` when CC26 recorded ``proof_owed``."""
     import prompt_plan as pp
@@ -76,7 +90,7 @@ def sweep_rows(view: Any) -> list[dict[str, Any]]:
                      "deployed": str(p.meta.get("deployed") or (datetime.fromtimestamp(at).isoformat() if at else "?")),
                      "days": max(0, int((view.now - at) // 86400)) if at else None,
                      "owed": bool(p.meta.get("proof_owed")), "proof": pr["proof"] if pr["source"] == "proof" else "",
-                     "asks": _owner_ask(p)})
+                     "asks": _owner_ask(p), "legacy": is_legacy(p)})
     return sorted(rows, key=lambda r: (r["at"] is None, r["at"] or 0, r["rel"]))
 
 
@@ -468,21 +482,60 @@ def report_path(date: str) -> Path:
 def counts(view: Any, top: list[dict[str, Any]]) -> dict[str, int]:
     rows = sweep_rows(view)
     return {"owed": sum(1 for r in rows if r["owed"]), "deployed": len(rows),
-            "fix": sum(1 for r in top if r.get("lane") == 0)}
+            "fix": sum(1 for r in top if r.get("lane") == 0), "legacy": sum(1 for r in rows if r["legacy"])}
+
+
+def _proof_row_line(r: dict[str, Any]) -> str:
+    return (f"- {r['ref']}: deployed {r['deployed']}" + (f", {r['days']} d" if r["days"] is not None else "")
+            + (" · owed" if r["owed"] else "") + ("" if r["proof"] else " · no proof written down"))
+
+
+def deploy_request_lines(requests: list[dict[str, Any]]) -> list[str]:
+    """CC37 Do 3: ``- <id> <prompt> · <age> · <units> · <facts> · answered|open [· stale: …]``."""
+    return [" · ".join(x for x in (f"- {r['id']} {r['prompt']}", r["age"], r["units"], r["facts"], r["state"], r["stale"]) if x)
+            for r in requests] or ["- none"]
+
+
+def decision_lines(decisions: list[dict[str, Any]]) -> list[str]:
+    """CC37 Do 2: ``- <ref> (<age>): <question> → `set <ref> --needs-owner "answered: <your words>"` `` (its Needs you
+    action: ``answer in session <sid8>`` when a live session holds the prompt)."""
+    return [f"- {d['ref']} ({age_of(d['age_s'])}): {_cut(d['detail'], DECISION_CHARS)} → `{d['action']}`"
+            for d in decisions] or ["- none"]
+
+
+DECISION_CHARS = 240  # the report's question; `inbox` has each one whole
+
+
+def _cut(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def age_of(seconds: int | None) -> str:
+    return "?" if seconds is None else f"{max(0, int(seconds)) // 86400}d"
 
 
 def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[str, Any] | None,
-                 fixes: list[str] | None = None) -> str:
+                 fixes: list[str] | None = None, requests: list[dict[str, Any]] | None = None,
+                 decisions: list[dict[str, Any]] | None = None) -> str:
     rows = sweep_rows(view)
+    tracked, legacy = [r for r in rows if not r["legacy"]], [r for r in rows if r["legacy"]]
     repo = Path(str(view.spec["repo"]))
     sweep = repo / sweep_rel(view, date)
+    requests, decisions = requests or [], decisions or []
     lines = [f"# Morning report {date}", "",
              f"Generated {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} by `command_center.py morning` (CC29).",
+             "", f"## Open deploy requests ({len(requests)})", *deploy_request_lines(requests),
+             "", f"## Decisions over 7 days ({len(decisions)})", *decision_lines(decisions),
              "", "## Night", *night_lines(night), *(fixes or []), "",
              "## Deploys (last 24 h)", *deploy_lines(view.now),
-             "", f"## Proofs owed ({len(rows)} deployed, {sum(1 for r in rows if r['owed'])} with no live holder)"]
-    lines += [f"- {r['ref']}: deployed {r['deployed']}" + (f", {r['days']} d" if r["days"] is not None else "")
-              + (" · owed" if r["owed"] else "") + ("" if r["proof"] else " · no proof written down") for r in rows] or ["- none"]
+             "", f"## Proofs owed ({len(rows)} deployed, {sum(1 for r in rows if r['owed'])} with no live holder"
+                 + (f", {len(legacy)} before proofs were tracked" if legacy else "") + ")"]
+    lines += [_proof_row_line(r) for r in tracked] or ["- none"]
+    if legacy:
+        lines += ["", f"### Deployed before proofs were tracked ({len(legacy)})",
+                  "Deployed before CC26 (2026-11-09) with no `proof:`: `command_center.py proofs --legacy` lists them "
+                  "with the one command the owner OKs to close them."]
+        lines += [_proof_row_line(r) for r in legacy]
     lines += ["", "## Today's sweep",
               f"- `{sweep}`" + ("" if sweep.exists() else " (not generated yet: `command_center.py proof-sweep`)"),
               "", "## Today's queue (top 5)"]
@@ -495,7 +548,8 @@ def session_summary(view: Any, top: list[dict[str, Any]], date: str) -> str:
     """At most ``SUMMARY_MAX_LINES`` lines: the counts, today's report when it exists, the top 3 to claim."""
     c = counts(view, top)
     rp = report_path(date)
-    head = (f"Morning {date}: {c['deployed']} proofs owed ({c['owed']} with no live holder) · {c['fix']} fix tasks"
+    head = (f"Morning {date}: {c['deployed']} proofs owed ({c['owed']} with no live holder"
+            + (f", {c['legacy']} before tracking" if c["legacy"] else "") + f") · {c['fix']} fix tasks"
             + (f" · report {rp}" if rp.exists() else ""))
     repo = Path(str(view.spec["repo"]))
     picks = [f"  {r['rank']}. run {repo / r['rel']}  ({r['why'][:70]})" for r in top[:3]]
@@ -510,4 +564,5 @@ def header_line(view: Any) -> str | None:
     if not rp.exists():
         return None
     rows = sweep_rows(view)
-    return f"Morning {date} · {len(rows)} proofs owed · report {rp}"
+    legacy = sum(1 for r in rows if r["legacy"])
+    return f"Morning {date} · {len(rows)} proofs owed" + (f" ({legacy} before tracking)" if legacy else "") + f" · report {rp}"

@@ -405,6 +405,9 @@ the same item (`requests`, `units`, `proofs` keys). `requests` still lists each 
 still answers one. `set <ref> deployed|done|skipped|superseded` closes that prompt's open and answered requests
 (`state: done`, `deploy: "by set <status>"`) and prints ``deploy requests closed by `set`: <id> (<ref>)``; a held
 request stays held. `requests --close-stale` stays for strays.
+`requests --close <id> --owner "<words>"` (CC37) closes one request on the owner's words; an answered request
+over 24 h old reads `stale: answered <date>, never run`. `proofs --legacy [--close --owner-ok "<words>"]` (CC37): the
+proofs from before tracking, see "The owner's queue shrinks".
 Every write takes `deploys/requests.lock` (fcntl) and rewrites the file atomically.
 
 **`map-check [--unit U] [--map FILE] [--json]`** (CC10): does the unit map cover what each process loads. It reads
@@ -785,6 +788,37 @@ nothing but still pointed the session at it (Security I, F21, L28 on 11-13), `se
   new worktree is checked against (the hook runs before the claim does). With no claim anywhere the block says "run the
   claim as its own step first". A session `prompt_file` whose prompt now names another session is stale: it is dropped
   from the session record and not used for the suggestion.
+
+## The owner's queue shrinks (CC37, 2026-11-13)
+
+On 11-13 the owner's queue only grew: 66 decisions (the oldest 11 days old), none of them escalated; 9 deploy requests
+open, none of them in any morning report, and `20261108T121314-35c2` sat `answered` for 5 days; proofs owed mixed in
+prompts deployed before proofs were tracked; and MEMORY.md was flagged at 20 KB on every view with nothing to act on.
+Now:
+
+- **Decisions past 7 days** (`DECISION_ESCALATE_S`) move up in Needs you, above the waiting sessions, oldest first, and
+  read `decision ⏰ 8d` in the terminal and in `--html`. Their age is `_since` (`updated:`, else the file's mtime),
+  so any `set` resets it. `DECISIONS_SHOWN` still caps how many are listed, and the old ones are listed first.
+- **The morning report** opens with `## Open deploy requests (N)` and `## Decisions over 7 days (N)`, before
+  `## Night`. A request line gives the id, prompt, age, the units its prompt waits on, `verify … · proof … cr`, and
+  whether it is answered or open. A decision line gives the prompt, its age, its question (cut at 240 characters) and
+  the `set <ref> --needs-owner "answered: <your words>"` line.
+- **Answered but never run.** An `answered` request over 24 h old (`ANSWER_STALE_S`) reads
+  `stale: answered <date>, never run` in `requests` and the report. It is also its own Needs-you item (`stale
+  request`), with the action `requests --close <id> --owner "<your words>"`. That command closes the one request
+  (`state: done`, `deploy: closed by owner`, `owner: <words>`). It refuses without `--owner`, for an unknown id, and
+  for a request that is already done. Run it only on the owner's words in your own session.
+- **Proofs from before tracking** (`prompt_morning.is_legacy`): a prompt that is deployed, has no `proof:` and no
+  `proof_owed`, and was deployed before CC26's merge (`TRACKED_SINCE`, 2026-11-09 20:27, hooks `9f25441`) or has no
+  readable deploy date. The report lists these under `### Deployed before proofs were tracked (M)`. The SessionStart
+  summary and the /cc morning card count them too (`(11 before tracking)`).
+- **`proofs --legacy`** lists them, oldest deploy first, and prints the one command the owner OKs:
+  `proofs --legacy --close --owner-ok "<your words>"`. That runs `set <ref> done --proof "pre-tracking; owner OK
+  <date>: <words>" --expect-status deployed --close` for each one: its own status commit, and its issue is closed. It
+  refuses without `--owner-ok`. A prompt that moved since it was listed is skipped and named.
+- **MEMORY.md over its cap** (measured by the usage cache, `usage_cache.memory_over`) is the last Needs-you item:
+  `MEMORY.md 20 KB > 10 KB: move the oldest "Current work" lines to memory_index_more.md`. It is report only. /cc
+  never edits a memory file; a session moves the lines.
 
 ## What the hooks do
 
