@@ -464,6 +464,27 @@ def resolve_prompt(text: str, cfg: dict[str, Any], index: list[Prompt]) -> str |
     return None
 
 
+_MD_TOKEN = re.compile(r"[^\s`'\"()\[\]<>]+\.md\b", re.IGNORECASE)
+
+
+def resolve_prompts(text: str, cfg: dict[str, Any], index: list[Prompt]) -> list[str]:
+    """Every distinct prompt a message names, in order (CC34: a message naming two or more claims none). Each ``.md``
+    token resolves as ``resolve_prompt`` resolves a path; with none, ``resolve_prompt``'s answer (or nothing)."""
+    spec = prompts_cfg(cfg)
+    if not spec or not text:
+        return []
+    found: list[str] = []
+    for source in (text, unwrap(text)):
+        for m in _MD_TOKEN.finditer(source):
+            rel = _resolve_exact(m.group(0), spec, index)
+            if rel and rel not in found:
+                found.append(rel)
+        if found:
+            return found
+    one = resolve_prompt(text, cfg, index)
+    return [one] if one else []
+
+
 def _resolve_exact(text: str, spec: dict[str, Any], index: list[Prompt]) -> str | None:
     repo = os.path.normpath(str(spec["repo"]))
     by_rel = {p.rel: p for p in index}

@@ -68,7 +68,7 @@ python3 scripts/command_center.py --all           # every module, including skip
 python3 scripts/command_center.py --json          # for scripts (ops checks); --json --prompts adds every prompt with its frontmatter
 python3 scripts/command_center.py --board         # rewrite the status block of every module README + the root board; prints what changed
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
-python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT] [--needs-owner TEXT] [--proof TEXT]
+python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--add-note TEXT | --notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
                                   [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text …]]
                                   [--clear KEY]… [--comment] [--close] [--no-commit]
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
@@ -757,6 +757,34 @@ commands whose obvious form failed.
   A refusal names these forms. For a directory it prints which file it read (`--tests: read … N min old`):
   `/var/lib/neurogen-test/results` is shared, so its newest run can be another session's.
 - **Pipes.** `… | head` ends quietly (exit 0) instead of a BrokenPipeError traceback.
+
+## Claims and sets never undo work (CC34, 2026-11-13)
+
+A claim or a status change used to undo someone's work without a word: a `run` paste of a live session's prompt claimed
+nothing but still pointed the session at it (Security I, F21, L28 on 11-13), `set` wrote `running` over an owner's
+`superseded` (PS1 11-09), and `--notes` wiped L16's and L21E's migration and test facts (PS20261112). Now:
+
+- **`run <path>` in a message** (the hook, `session_tracker._claim_prompt`): a pending, blocked or gone session's
+  running prompt becomes `running` for this session, as before; an `on-branch`/`on-main`/`deployed` one whose session is
+  gone is **taken over** (`prompt_center.take_over`: the status stays, the old session goes into `previous_sessions`).
+  Anything else claims nothing and prints why into the session's context: `ops CC91 held by live 0027ace8 since
+  <updated>: claim refused` or `ops CC94 is done: not claimable`. The session's `prompt_file` is set only when the claim
+  took, so a later `run` of a free prompt still claims (the CC8 gate stays open).
+- **A message naming two or more prompts** (`prompt_center.resolve_prompts`: every `.md` token) claims none and lists
+  each with its `command_center.py claim <module>/<ID> --session <sid8>` line. One session runs one prompt.
+- **Backward moves.** `set` refuses `done|superseded|skipped|deployed|on-main → running|pending` and
+  `superseded → anything` unless `--force "<why>"`; the why is appended to notes as `YYYY-MM-DD: forced X → Y: why`.
+  `on-branch → pending`, `running → pending` and `blocked → running` are hand-backs, not undoing, and pass.
+- **`--expect-status S`** refuses when the prompt is no longer `S` (checked against the scan and again inside the
+  write, `set_status(expect=…)`). Use it when you decided on an older read. `X → Y` still prints on every change.
+- **Notes.** `--add-note "<text>"` appends `YYYY-MM-DD: text` (`; `-joined) and is the normal way to add evidence.
+  `--notes` still replaces, and prints `notes replaced; the old notes were: <old>` in full first. The two are exclusive.
+- **One running prompt per session.** `claim`/`run` (and the hook's claim) of a second prompt warns:
+  `warning: 8d837ce4 also runs zeta/HF14: … set zeta/HF14 on-branch … or pending`. Nothing is changed for you.
+- **Worktree hook.** A `command_center.py claim|run <ref>` earlier in the same Bash command names the prompt the
+  new worktree is checked against (the hook runs before the claim does). With no claim anywhere the block says "run the
+  claim as its own step first". A session `prompt_file` whose prompt now names another session is stale: it is dropped
+  from the session record and not used for the suggestion.
 
 ## What the hooks do
 

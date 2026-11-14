@@ -70,7 +70,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
 import prompt_center as pc  # noqa: E402
 import prompt_issues as pi  # noqa: E402
-from session_tracker import attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
+from session_tracker import _second_claim_warning, attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
 
 BEGIN, END = "<!-- status:begin -->", "<!-- status:end -->"
 # CC18 Do 10: 114 columns + 6 single-space gaps = 120; the owner's ask, commits and notes go on a second line
@@ -1565,7 +1565,7 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     if args.close and args.status not in pc.CLOSED:
         print(f"--close closes the issue of a finished prompt ({', '.join(pc.CLOSED)}), not {args.status}", file=sys.stderr)
         return 2
-    why_not = done_refusal(p, args)
+    why_not = done_refusal(p, args) or backward_refusal(p, args)
     if why_not:
         print(why_not, file=sys.stderr)
         return 2
@@ -1582,21 +1582,28 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     if args.tests is None and args.no_tests is None and args.status == "on-main" and not p.meta.get("tests"):
         print(f"warning: no --tests: {p.module} {p.id or p.name} lands on main with no test verdict "
               "(--tests <results file> or --no-tests \"<why>\"); deploy-plan lists it as not proven tested", file=sys.stderr)
+    notes = notes_value(view, p, args)
+    old_notes = str(p.meta.get("notes") or "")
+    expect = {"status": (p.meta.get("status"),)} if getattr(args, "expect_status", None) else None
     with signals_held():  # CC35 Do 2: a kill waits until the file and its commit are written
+        if args.notes is not None and old_notes and old_notes != args.notes:
+            print(f"notes replaced; the old notes were: {old_notes}")  # CC34 Do 4: in full, before they go
         try:
             clear = list(args.clear or []) + (["needs_owner"] if args.needs_owner == "" else [])
             if args.status in pc.CLOSED and p.meta.get("proof_owed"):
                 clear.append("proof_owed")  # CC26 Do 2: owed until done
             deployed = args.deployed or (f"none: {args.no_deploy}" if args.no_deploy and args.status == "done" else None)
             pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
-                          notes=args.notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
-                          proof=args.proof)
+                          notes=notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
+                          proof=args.proof, expect=expect)
             new_rel, moved = pc.place(view.spec, p.rel, args.status) if view.spec.get("status_folders") else (p.rel, [])
         except (ValueError, OSError) as e:
             print(e, file=sys.stderr)
             return 2
-        if args.notes is None and p.meta.get("notes"):
-            print(f"notes kept: {meta_str(p, 'notes')}  (--notes replaces them)")
+        if notes is None and old_notes:
+            print(f"notes kept: {meta_str(p, 'notes')}  (--add-note appends; --notes replaces them)")
+        elif notes is not None and args.notes is None:
+            print(f"notes: {notes}")
         if args.status in ("pending", "blocked"):
             # The session that held it lets go, or the view still shows it running (live 10-31, A12)
             for sid in {r["sid"] for r in view.runs_of(p)}:
@@ -1694,6 +1701,43 @@ def cleanup_after(view: View, p: pc.Prompt, dry_run: bool = False) -> None:
         freed = pcl.apply(rows)
         pcl.git(view.spec["repo"], "worktree", "prune")
         print(f"clean-up freed {freed / 1e9:.2f} GB")
+
+
+BACKWARD_FROM = ("done", "superseded", "skipped", "deployed", "on-main")
+BACKWARD_TO = ("running", "pending")
+
+
+def is_backward(old: str, new: str) -> bool:
+    """CC34 Do 3: a move that undoes finished or landed work (live 11-09 23:23: `ops PS1 superseded → running` two
+    minutes after the owner OK'd superseded). A re-set of the same status is not a move."""
+    return old != new and ((old in BACKWARD_FROM and new in BACKWARD_TO) or old == "superseded")
+
+
+def backward_refusal(p: pc.Prompt, args: argparse.Namespace) -> str | None:
+    """``--expect-status S`` refuses when the prompt is no longer S; a backward move needs ``--force "<why>"``."""
+    ref = ref_of(p)
+    want = getattr(args, "expect_status", None)
+    if want and p.status != want:
+        return (f"{ref} is {p.status}, not {want} (--expect-status): it changed since you read it; nothing written. "
+                f"Read it again (`cc --module {p.module}`) and decide on what it is now")
+    if is_backward(p.status, args.status) and not getattr(args, "force", None):
+        return (f"{ref} is {p.status}: `set {ref} {args.status}` would undo it, so it is refused. If that is what you "
+                f"mean (the owner said so, or it was set by mistake), add --force \"<why>\" (the why goes into notes)")
+    return None
+
+
+def notes_value(view: View, p: pc.Prompt, args: argparse.Namespace) -> str | None:
+    """The ``notes:`` to write: ``--notes`` replaces; ``--add-note`` and a ``--force`` reason append ``YYYY-MM-DD: …``
+    to the notes there are (or to ``--notes``); None = leave them as they are."""
+    day = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
+    extra = [f"{day}: {x}" for x in (
+        getattr(args, "add_note", None),
+        f"forced {p.status} → {args.status}: {args.force}" if getattr(args, "force", None)
+        and is_backward(p.status, args.status) else None) if x]
+    if not extra:
+        return args.notes
+    base = args.notes if args.notes is not None else str(p.meta.get("notes") or "")
+    return "; ".join([base, *extra] if base else extra)
 
 
 def done_refusal(p: pc.Prompt, args: argparse.Namespace) -> str | None:
@@ -1804,7 +1848,7 @@ def progress_tail(p: pc.Prompt) -> str:
 def comment_body(p: pc.Prompt, args: argparse.Namespace) -> str:
     return " · ".join([f"{pi.label(p)}: {p.status} → {args.status}"] + [x for x in (
         f"commit `{', '.join(args.commit)}`" if args.commit else "", f"deployed {args.deployed}" if args.deployed else "",
-        args.notes or "") if x])
+        args.notes or getattr(args, "add_note", None) or "") if x])
 
 
 def post_comment(view: View, number: str, body: str, close: bool = False) -> bool:
@@ -1924,6 +1968,7 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
     if p.status in pc.TAKEOVER:
         rc = take_over(view, p, sid, live, args.no_commit, rerun_line(args))
         if rc == 0:
+            warn_second_claim(view, p, sid)
             tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
         return rc
     with signals_held():  # CC35 Do 2: the claim and its commit are written whole
@@ -1941,8 +1986,17 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
                             f"docs(prompts): {p.module} {p.id or p.name} running ({sid[:8]}, by hand)", args.no_commit)
         print(f"written: {new_rel} {prev} → running ({sid[:8]}) {_sha_word(sha, args.no_commit)}", flush=True)
         tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
+    warn_second_claim(view, p, sid)
     tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
     return 0
+
+
+def warn_second_claim(view: View, p: pc.Prompt, sid: str) -> None:
+    """CC34 Do 5 (live 11-13: HF14 and HF16 both running under 8d837ce4): name every other prompt this session still
+    runs, from the scan before this claim; nothing is changed."""
+    for q in view.prompts:
+        if q.rel != p.rel and q.status == "running" and str(q.meta.get("session_id") or "") == sid:
+            print(_second_claim_warning(sid, ref_of(q)))
 
 
 def warn_plan_room(view: View, running: int) -> None:
@@ -3563,7 +3617,13 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     s.add_argument("--commit", action="append", help="a sha (repeatable: every one is appended)")
     s.add_argument("--deployed")
     s.add_argument("--proof", help="what proves it live (writes `proof:`)")
-    s.add_argument("--notes")
+    note_group = s.add_mutually_exclusive_group()
+    note_group.add_argument("--notes", help="REPLACE the notes (the old ones are printed in full first)")
+    note_group.add_argument("--add-note", dest="add_note", metavar="TEXT", help="append `YYYY-MM-DD: TEXT` to the notes (CC34)")
+    s.add_argument("--expect-status", dest="expect_status", choices=pc.STATUSES,
+                   help="refuse unless the prompt is still this status (CC34: decided on an older read)")
+    s.add_argument("--force", metavar="WHY", help="allow a backward move (done/superseded/skipped/deployed/on-main → "
+                   "running/pending, superseded → anything); WHY goes into notes (CC34)")
     verdict = s.add_mutually_exclusive_group()
     verdict.add_argument("--tests", metavar="FILE|DIR|TEXT",
                          help="a run_tests.py results .txt or --out .json (its SUMMARY must say OK), affected_tests' "
