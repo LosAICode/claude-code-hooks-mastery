@@ -56,8 +56,10 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
 
 A file without frontmatter is `pending`. Progress = done + deployed over everything except skipped and superseded.
-The view also derives two states: a `pending` prompt with a live session on it shows as `running`, and a `running`
-prompt whose session is gone shows as `stalled`.
+The view shows the status written (CC41): a live session on a prompt that is not `running` adds a marker,
+`deployed · session live`, and never changes the status; a `running` prompt whose session is gone shows as `stalled`.
+`--expect-status` and every guard read the frontmatter `status`. (Until CC41 a live session's `pending` prompt showed as
+`running`.)
 
 ## Commands
 
@@ -70,14 +72,14 @@ python3 scripts/command_center.py --all           # every module, including skip
 python3 scripts/command_center.py --json          # for scripts (ops checks); --json --prompts adds every prompt with its frontmatter
 python3 scripts/command_center.py --board         # rewrite the status block of every module README + the root board; prints what changed
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
-python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--add-note TEXT | --notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
+python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT | --add-note TEXT | --replace-notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
                                   [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text …]]
                                   [--clear KEY]… [--comment] [--close] [--no-commit]
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
 python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
-python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14)
+python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -667,7 +669,9 @@ branches, on-branch work nobody landed.
   <name>.untracked.tar.gz -C <path>` (only the files it has).
 - **Sandbox copies.** Name a frozen copy `$(command_center.py sbx-path)` (`/var/tmp/sbx-<module>-<ID>-<n>`):
   `run_sandboxed_tests.sh` removes it when its run ends (`--keep-root` keeps it for a rerun); `set … done` removes any
-  left.
+  left. Each call reserves its number (CC41): `os.mkdir` of `<tracker>/sbx-reservations/<name>` is the claim, so
+  parallel calls get `-1`, `-2`, `-3`. `set … done` removes the prompt's reservations; `tidy` removes any over a day
+  old whose copy does not exist, and such a number is handed out again.
 - **One restart window.** `deploy-run` writes `restart_window` (owner quote, units, expires +15 min) before its first
   restart and removes it when the run ends, also on failure. Its `Tell:` lines tell every live session "restart window
   open until HH:MM" and then "deploy done" (or "deploy stopped"). While the file is open and not expired, the
@@ -786,13 +790,18 @@ nothing but still pointed the session at it (Security I, F21, L28 on 11-13), `se
   took, so a later `run` of a free prompt still claims (the CC8 gate stays open).
 - **A message naming two or more prompts** (`prompt_center.resolve_prompts`: every `.md` token) claims none and lists
   each with its `command_center.py claim <module>/<ID> --session <sid8>` line. One session runs one prompt.
-- **Backward moves.** `set` refuses `done|superseded|skipped|deployed|on-main → running|pending` and
-  `superseded → anything` unless `--force "<why>"`; the why is appended to notes as `YYYY-MM-DD: forced X → Y: why`.
-  `on-branch → pending`, `running → pending` and `blocked → running` are hand-backs, not undoing, and pass.
+- **Backward moves.** Since CC41 one order, `prompt_center.ORDER`: pending < running < on-branch < on-main < deployed <
+  done. A move back along it (`on-main → on-branch`, `deployed → on-main`, `done → on-branch`, `on-branch → running`, …)
+  and `superseded → anything` and `skipped → running|pending` are refused unless `--force "<why>"`; the why is appended
+  to notes as `YYYY-MM-DD: forced X → Y: why`. `running → pending` (a claim given back, owner 11-14) passes, and so do
+  moves to the side statuses `blocked`, `skipped`, `superseded` and out of `blocked`. `prompt_center.is_backward` is the
+  rule, and `CLOSED` is derived from `STATUSES` (prompt_plan imports it; a deploy request's closed states are
+  `prompt_requests.REQUEST_CLOSED`).
 - **`--expect-status S`** refuses when the prompt is no longer `S` (checked against the scan and again inside the
   write, `set_status(expect=…)`). Use it when you decided on an older read. `X → Y` still prints on every change.
-- **Notes.** `--add-note "<text>"` appends `YYYY-MM-DD: text` (`; `-joined) and is the normal way to add evidence.
-  `--notes` still replaces, and prints `notes replaced; the old notes were: <old>` in full first. The two are exclusive.
+- **Notes.** `--notes "<text>"` appends `YYYY-MM-DD: text` (`; `-joined; CC41, it used to replace); `--add-note` is the
+  same, kept as an alias. `--replace-notes` is the only replace, and prints `notes replaced; the old notes were: <old>`
+  in full first. The three are exclusive.
 - **One running prompt per session.** `claim`/`run` (and the hook's claim) of a second prompt warns:
   `warning: 8d837ce4 also runs zeta/HF14: … set zeta/HF14 on-branch … or pending`. Nothing is changed for you.
 - **Worktree hook.** A `command_center.py claim|run <ref>` earlier in the same Bash command names the prompt the
@@ -1022,5 +1031,28 @@ folder, and creates the board if missing. Pre-flight refuses (override with `--f
 old folders, on live sessions running prompts that would move, and near the auto-sync. It never commits: it prints the
 pathspec commit command. Old paths keep resolving through `_moved.json` and by file name, so sessions started before
 the move still match.
+
+## A live holder's prompt; writes under locks (CC41, 2026-11-14)
+
+Live 11-14 (Security L33): while L33's session was live its frontmatter said `deployed`, yet /cc showed `running`,
+`set … --expect-status deployed` was refused as "pending", and a `set` rebuilt `stages`. The cause: prompt_center read only
+the first 4096 bytes (`HEAD_BYTES`), and L33's notes pushed the closing `---` past them (CRM2 the same day). The head
+parsed as no frontmatter, so the prompt read as `pending` (shown `running` with its live session), and `set_status`
+rebuilt `stages` and `commits` from an empty map. Now:
+
+- **The head reads on** to the closing `---` (up to 64 KB, `FRONTMATTER_MAX_BYTES`): every reader (scan, `set`, claims,
+  commit recording) sees the whole frontmatter, so `set` never drops `stages`, `commits`, `tests` or `deployed`.
+- **A live holder's prompt.** `set` and `claim --session <other>` on a prompt whose `session_id` is another live
+  session exit 2, write nothing and name the holder. `--force "<why>"` goes through: `YYYY-MM-DD: forced by <sid8>
+  over <holder8>: <why>` goes into the notes (with the claim itself, for `claim`), and the holder's inbox gets a
+  `forced` message. A refused attempt tells the holder nothing. A prompt with no live holder is settable by anyone.
+  The holder test is `prompt_center.live_holder(meta, live, me)` (CC42 swaps in its liveness rule there).
+- **Locks.** The Pending/Completed move runs inside the prompt's lock (`set_status(place_it=True)`; `place()` takes it
+  itself); `_moved.json` is read, merged and replaced under its own lock; the restart-window file under
+  `<window>.lock`; the landing cache's `save` under `<cache>.lock`; the worktree-name hook's session-file write under the
+  session's lock, re-read inside it.
+- **Wave lock first** (neurogenserver `scripts/affected_tests.py`): `run_full` adds the frozen copy only once it holds
+  the wave lock (`flock … sh -c 'git worktree add … && exec run_sandboxed_tests.sh …'`), so a lock timeout leaves no copy
+  and two runs never race on one path.
 
 Tests: `python3 -m pytest tests -q` (pure; fixtures are synthetic).

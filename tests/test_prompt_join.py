@@ -62,7 +62,8 @@ def test_effective_status(proj):
     ps = {p.name: p for p in prompts(proj)}
     pending = ps["History-H8b-Paid-Paths-Without-Rows.md"]
     assert pc.effective_status(pending, []) == "pending"
-    assert pc.effective_status(pending, [{"live": True}]) == "running"
+    assert pc.effective_status(pending, [{"live": True}]) == "pending"  # CC41 Do 7: a live session never changes it
+    assert pc.work_status(pending, [{"live": True}]) == "running"  # planning still counts it busy
     pending.status = "running"
     assert pc.effective_status(pending, [{"live": False}]) == "stalled"
     assert pc.effective_status(pending, []) == "stalled"
@@ -88,8 +89,8 @@ def test_progress_counts_and_next(proj):
     mods = {m["module"]: m for m in pc.progress(ps, runs)}
     f = mods["funnels"]
     assert (f["total"], f["finished"]) == (7, 2)          # 8 prompts minus the skipped one; done + deployed
-    assert f["counts"]["on-main"] == 1 and f["counts"]["running"] == 1 and f["counts"]["blocked"] == 1
-    assert [p.id for p, _ in f["running"]] == ["B4"]
+    assert f["counts"]["on-main"] == 1 and "running" not in f["counts"] and f["counts"]["blocked"] == 1
+    assert f["running"] == [] and [p.id for p, _ in f["active"]] == ["B4"]  # CC41 Do 7: pending, session active
     assert [p.id for p in f["blocked"]] == ["B8"]
     assert f["next"].id == "B12-4"                        # B13 waits for B12-4; B4 is running
     assert mods["history"]["next"].id == "H8b"
