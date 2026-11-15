@@ -123,8 +123,8 @@ def test_set_force_moves_back_and_records_why(tree, capsys):
     assert m["notes"].startswith("by B3; ") and "forced superseded → running: owner reopened it" in m["notes"]
 
 
-@pytest.mark.parametrize("old,new", [("on-main", "deployed"), ("on-branch", "pending"), ("running", "pending"),
-                                     ("blocked", "running")])
+@pytest.mark.parametrize("old,new", [("on-main", "deployed"), ("running", "pending"),
+                                     ("blocked", "running")])  # CC41: on-branch → pending is a move back now
 def test_set_lets_forward_and_handback_moves_through(tree, capsys, old, new):
     rel = add(tree, "Zeta", "B4", old)
     out_of(capsys, "set", "zeta/B4", new, "--no-commit")
@@ -159,7 +159,7 @@ def test_add_note_on_a_prompt_with_no_notes(tree, capsys):
 def test_a_replacing_notes_prints_the_old_notes_in_full(tree, capsys):
     old = "migration m42 applied; " + "x" * 200 + " END"
     rel = add(tree, "Zeta", "N3", "running", notes=old)
-    out = out_of(capsys, "set", "zeta/N3", "running", "--notes", "fresh", "--no-commit")
+    out = out_of(capsys, "set", "zeta/N3", "running", "--replace-notes", "fresh", "--no-commit")  # CC41
     assert f"notes replaced; the old notes were: {old}" in out
     assert meta(tree, rel)["notes"] == "fresh"
 

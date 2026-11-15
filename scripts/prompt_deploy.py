@@ -193,7 +193,14 @@ class AnswerCache:
         """Merge with what another run wrote meanwhile (its entries kept when its anchor is ours), then replace."""
         if not self.dirty:
             return
+        import fcntl
+
+        fd = -1
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # CC41 Do 6: read, merge and replace under the cache's own lock (two runs saving at once kept one)
+            fd = os.open(f"{self.path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
             disk = AnswerCache(self.path).data
             out: dict[str, Any] = {"repos": {}, "files": disk["files"]}
             for repo, mine in self.data["repos"].items():
@@ -207,7 +214,6 @@ class AnswerCache:
                 out["files"].setdefault(repo, {}).update(files)
             if self.used:
                 out["files"] = self._pruned(out)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(out, separators=(",", ":")))
             os.replace(tmp, self.path)
@@ -216,6 +222,9 @@ class AnswerCache:
             self.dirty = False
         except OSError:
             pass
+        finally:
+            if fd >= 0:
+                os.close(fd)
 
 
 _CACHES: dict[str, AnswerCache] = {}

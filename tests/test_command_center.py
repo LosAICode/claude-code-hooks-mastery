@@ -47,9 +47,10 @@ def test_terminal_summary(center, capsys):
     out = capsys.readouterr().out
     # CC39: the header is three lines; stalled counts in the Queue part of line 2; module lines carry a bar
     assert out.startswith("Command center 10-30 16:00 · Needs you: 1 waiting · 1 blocked\nSessions ")
-    assert " · Queue 2 running · 1 stalled" in out.splitlines()[1]
-    assert "funnels       [██░░░░░░░░] 1/5 done · 1 on main (held) · 1 running (B4@d60450f0 5m) · 1 pending · 1 blocked" in out
-    assert "history       [░░░░░░░░░░] 0/2 done · 1 running (H8b@c5588aac 41m) · 1 stalled" in out
+    assert " · Queue 2 running · 1 stalled" in out.splitlines()[1]  # CC41: a live session's pending prompt is busy
+    # CC41 Do 7: the status written (pending), its live session as `active`, never `running`
+    assert "funnels       [██░░░░░░░░] 1/5 done · 1 on main (held) · 1 active (d60450f0, 5m) · 2 pending · 1 blocked" in out
+    assert "history       [░░░░░░░░░░] 0/2 done · 1 active (c5588aac, 41m) · 1 pending · 1 stalled" in out
     assert "\nSessions\n" in out and "B4" in out and "d60450f0  working" in out
     assert "Stalled" in out and "H7" in out and "gone0000" in out
     assert "Needs you (" in out and "B8" in out and "PSL = owner" in out  # CC18 Do 2: Blocked on owner → Needs you
@@ -65,7 +66,7 @@ def test_terminal_module_rows(center, capsys):
     assert any(line.startswith("#    id     status           ") for line in lines)
     rows = [line for line in lines if line.startswith(("9c", "9d", "7 ", "5 ", "B4"))]
     assert any("9c   B12-3  on-main" in row for row in rows)
-    assert any("B4     running          " in row and "d60450f0" in row for row in rows)
+    assert any("B4     pending · live   " in row and "d60450f0" in row for row in rows)  # CC41 Do 7
     assert not any("H7" in line for line in lines)
 
 
@@ -79,7 +80,7 @@ def test_json_output(center, capsys):
     data = json.loads(capsys.readouterr().out)
     funnels = next(m for m in data["modules"] if m["module"] == "funnels")
     assert funnels["finished"] == 1 and funnels["total"] == 5
-    assert data["stalled"][0]["id"] == "H7" and data["running"][0]["session"] == "d60450f0"
+    assert data["stalled"][0]["id"] == "H7" and data["running"] == []  # CC41: B4 is pending, its session active
 
 
 def test_replace_between_markers():
@@ -96,7 +97,7 @@ def test_board_regenerates_readme_and_board_only_when_changed(center, capsys):
     assert "| # | Prompt | Status | Owner | Commit | Issue | Updated | Notes |" in readme
     assert "| 9c | `Funnels-B12-3-Step-Analytics-CSV.md` | 🔵 on-main |" in readme
     assert "| 7 | `Funnels-B11-Perf.md` | 🟡 deployed |  | `c4201b3d3` |" in readme
-    assert "▶ running (d60450f0)" in readme
+    assert "⚪ pending · session live" in readme  # CC41 Do 7: B4's live session, the status kept
     board = (center / "docs/Prompts/README.md").read_text()
     assert "| Module | Done | Progress | Running | Pending | Blocked |" in board
     assert "| [funnels](funnels/Funnels-00-README.md) | 1/5 |" in board
@@ -128,7 +129,8 @@ def test_set_updates_prompt_readme_board_and_commits(center, capsys):
     (center / "docs/unrelated.md").write_text("dirty\n")
     assert run("set", "B12-4", "on-main", "--commit", "abc1234", "--notes", "held for B13") == 0
     text = (center / "docs/Prompts/funnels/Funnels-B12-4-Webinar.md").read_text()
-    assert "status: on-main\n" in text and "commits: [abc1234]\n" in text and "notes: held for B13\n" in text
+    assert "status: on-main\n" in text and "commits: [abc1234]\n" in text
+    assert 'notes: "2026-10-30: held for B13"\n' in text  # CC41 Do 5: --notes appends
     assert "# B12-4: webinar honesty\n" in text
     assert "| 9d | `Funnels-B12-4-Webinar.md` | 🔵 on-main |" in (center / "docs/Prompts/funnels/Funnels-00-README.md").read_text()
     assert git(center, "log", "-1", "--format=%s") == "docs(prompts): funnels B12-4 → on-main"
@@ -312,7 +314,7 @@ def test_board_markers_go_in_once_per_module_and_set_refreshes_them(center, caps
     funnels = next(line for line in lines if line.startswith("| Funnels backlog"))
     assert funnels.startswith("| Funnels backlog B1-B12 | <!-- prompts:funnels -->**Prompts:** ")
     assert funnels.endswith("<!-- /prompts --> 🟢 B4-B9 live; 🔵 **B11 ON MAIN, deploy HELD** · B12-4 merged, held | `abc` | B13 | x |")
-    assert "🔴 blocked B8" in funnels and "⚪ 1 pending (next B12-4)" in funnels
+    assert "🔴 blocked B8" in funnels and "⚪ 2 pending (next B12-4)" in funnels  # CC41: B4 is pending, live
     assert "<!-- prompts:history -->" in next(line for line in lines if line.startswith("| History"))
     assert "prompts:" not in next(line for line in lines if line.startswith("| Magnus"))
     once = board.read_text()
@@ -402,12 +404,13 @@ def test_every_live_session_is_listed_even_when_its_prompt_is_past_running(cente
     assert "Sessions" in page and "f2f2f2f2" in page and "ended000" not in page
 
 
-def test_set_pending_or_blocked_releases_the_sessions_hold_on_the_prompt(center, capsys):
+def test_set_pending_or_blocked_releases_the_sessions_hold_on_the_prompt(center, capsys, monkeypatch):
     import session_tracker as st
 
     # Live 10-31: A12 was set back to pending, but the view kept it running: the claiming session's tracker
     # file still named it. A session that matched a prompt by its task text is released the same way.
     assert run("claim", "funnels/B12-4", "--session", "d60450f0", "--no-commit") == 0
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "d60450f0-1111")  # CC41: the holder hands it back itself
     assert run("set", "funnels/B12-4", "pending", "--clear", "session_id", "--no-commit") == 0
     h8b = next(p for p in pc.scan(cfg(center)) if p.id == "H8b")
     assert run("set", "history/H8b", "blocked", "--no-commit") == 0

@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-CLOSED = ("done",)
+REQUEST_CLOSED = ("done",)  # CC41 Do 2: a request's closed states (a prompt's are prompt_center.CLOSED)
 
 
 def deploys_dir() -> Path:

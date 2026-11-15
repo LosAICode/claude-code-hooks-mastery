@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -169,12 +170,15 @@ def _split_bytes(raw: bytes) -> tuple[bytes, bytes]:
 
 # --- the prompts of a project -----------------------------------------------------------------------
 
-STATUSES = ("pending", "running", "on-branch", "on-main", "deployed", "done", "blocked", "skipped", "superseded")
+# CC41 Do 2: one status order. ORDER moves forward only (a move back needs --force); SIDE statuses sit beside it
+ORDER = ("pending", "running", "on-branch", "on-main", "deployed", "done")
+SIDE = ("blocked", "skipped", "superseded")
+STATUSES = ORDER + SIDE
 MARKS = {"pending": "⚪", "running": "▶", "stalled": "▶?", "on-branch": "◐", "on-main": "🔵", "deployed": "🟡",
          "done": "🟢", "blocked": "🔴", "skipped": "—", "superseded": "—"}
 FINISHED = ("done", "deployed")
 NOT_COUNTED = ("skipped", "superseded")
-CLOSED = ("done", "skipped", "superseded")  # a prompt nobody runs again: filed under COMPLETED_FOLDER
+CLOSED = tuple(s for s in STATUSES if s in ("done", "skipped", "superseded"))  # nobody runs it again: COMPLETED_FOLDER
 TAKEOVER = ("on-branch", "on-main", "deployed")  # CC14: a new session can take these over; the status stays
 COMPLETED_FOLDER, PENDING_FOLDER = "Completed", "Pending"
 INDEX_NAME = re.compile(r"^(?:[A-Za-z-]+-)?00-README\.md$|^README\.md$", re.IGNORECASE)
@@ -245,9 +249,18 @@ def infer_module_and_id(name: str, folder_module: str | None, aliases: dict[str,
     return (module or "misc"), ident
 
 
+FRONTMATTER_MAX_BYTES = 64 * 1024
+
+
 def _read_head(path: Path) -> str:
+    """The first ``HEAD_BYTES`` of a prompt, read on to the frontmatter's closing ``---`` when it ends later (CC41:
+    live 11-14, L33's and CRM2's notes pushed it past byte 4096; the head parsed as no frontmatter, so the prompt read
+    as ``pending`` and ``set`` rebuilt ``stages`` and ``commits`` from nothing). Capped at ``FRONTMATTER_MAX_BYTES``."""
     with open(path, "rb") as f:
-        return f.read(HEAD_BYTES).decode("utf-8", "replace")
+        raw = f.read(HEAD_BYTES)
+        if raw.startswith(b"---") and len(raw) == HEAD_BYTES and not re.search(rb"\n---\r?\n", raw[3:]):
+            raw += f.read(FRONTMATTER_MAX_BYTES - HEAD_BYTES)
+    return raw.decode("utf-8", "replace")
 
 
 def _title(body: str) -> str:
@@ -370,15 +383,20 @@ def record_move(spec: dict[str, Any], old: str, new: str) -> str:
     """
     spec = _spec(spec)
     rel = str(Path(str(spec["root"])) / "_moved.json")
-    data = moved_map(spec)
-    data = {k: (new if v == old else v) for k, v in data.items()}
-    data[old] = new
-    data = {k: v for k, v in data.items() if k != v and k != new}
     path = Path(str(spec["repo"])) / rel
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(dict(sorted(data.items())), indent=1, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    # CC41 Do 6: read, merge and replace under the map's own lock (two `set … done` at once kept only one entry)
+    with _PromptLock(_lock_dir(spec), MOVED_LOCK_KEY):
+        data = moved_map(spec)
+        data = {k: (new if v == old else v) for k, v in data.items()}
+        data[old] = new
+        data = {k: v for k, v in data.items() if k != v and k != new}
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(dict(sorted(data.items())), indent=1, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
     return rel
+
+
+MOVED_LOCK_KEY = "\0_moved.json"  # the lock name of _moved.json itself (no prompt rel can be it)
 
 
 def place(spec: dict[str, Any], rel: str, status: str) -> tuple[str, list[str]]:
@@ -386,11 +404,16 @@ def place(spec: dict[str, Any], rel: str, status: str) -> tuple[str, list[str]]:
 
     Returns (its path now, the repo-relative paths a commit must name). Module READMEs, files outside the
     root's module folders and files already in place are left alone: (rel, []). Raises OSError when the
-    target exists.
+    target exists. CC41 Do 6: under the prompt's lock (``set_status(place_it=True)`` moves it inside its own).
     """
+    spec = _spec(spec)
+    with _PromptLock(_lock_dir(spec), rel):
+        return _place(spec, rel, status)
+
+
+def _place(spec: dict[str, Any], rel: str, status: str) -> tuple[str, list[str]]:
     import subprocess
 
-    spec = _spec(spec)
     repo = Path(str(spec["repo"]))
     root = repo / str(spec["root"])
     path = repo / rel
@@ -695,12 +718,51 @@ def prompt_named_in(subject: str, prompts: list[Prompt]) -> Prompt | None:
 
 
 def effective_status(p: Prompt, runs: list[dict[str, Any]]) -> str:
-    live = any(r.get("live") for r in runs)
+    """The status written, except a ``running`` prompt no live session holds reads ``stalled``. CC41 Do 7: a live
+    session never changes it (it was: pending/blocked + live → running); ``status_label`` adds the marker."""
     if p.status == "running":
-        return "running" if live else "stalled"
-    if p.status in ("pending", "blocked") and live:
-        return "running"
+        return "running" if any(r.get("live") for r in runs) else "stalled"
     return p.status
+
+
+def work_status(p: Prompt, runs: list[dict[str, Any]]) -> str:
+    """Who works on it, for planning only (next, top, overlap, the queue's running count): a pending or blocked prompt a
+    live session works on counts as ``running`` there, so it is never offered to another session. Never shown as its
+    status, never read by a guard (CC41 Do 7: that is ``effective_status``)."""
+    status = effective_status(p, runs)
+    return "running" if status in ("pending", "blocked") and any(r.get("live") for r in runs) else status
+
+
+def status_label(p: Prompt, runs: list[dict[str, Any]], live: set[str] | None = None, short: bool = False) -> str:
+    """The status as shown: ``effective_status`` plus `` · session live`` when a live session works on (or, by its
+    ``session_id``, holds) a prompt that is not ``running`` (CC41 Do 7: ``deployed · session live``, never
+    ``running``)."""
+    status = effective_status(p, runs)
+    holder = str(p.meta.get("session_id") or "")
+    on_it = any(r.get("live") for r in runs) or bool(live and holder and holder in live)
+    return status + (" · live" if short else " · session live") if status != "running" and on_it else status
+
+
+def is_backward(old: str, new: str) -> bool:
+    """CC41 Do 2 (was CC34's list): a move back along ``ORDER`` undoes work, so it needs ``--force``; ``running →
+    pending`` (giving a claim back) does not (owner 11-14). Sideways moves to blocked/skipped/superseded keep CC34's
+    rules: out of superseded is always backward, and out of skipped back to running or pending."""
+    if old == new:
+        return False
+    if old == "superseded":
+        return True
+    if old == "skipped":
+        return new in ("running", "pending")
+    if old in ORDER and new in ORDER:
+        return ORDER.index(new) < ORDER.index(old) and (old, new) != ("running", "pending")
+    return False
+
+
+def live_holder(meta: dict[str, Any], live: set[str], me: str | None) -> str | None:
+    """CC41 Do 3: the live session other than ``me`` that holds a prompt (its ``session_id``), else None. The one
+    liveness test the holder check uses (CC42 swaps ``live`` for its ``is_live`` here)."""
+    sid = str(meta.get("session_id") or "")
+    return sid if sid and sid in live and sid != (me or "") else None
 
 
 def progress(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -733,7 +795,8 @@ def progress(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]]) -> li
         for p, s in sorted(m["prompts"], key=lambda ps: (_order_key(ps[0].order), ps[0].name)):
             deps = p.meta.get("depends_on") or []
             deps = deps if isinstance(deps, list) else [deps]
-            if s == "pending" and all(str(d) in done_ids for d in deps):
+            if s == "pending" and all(str(d) in done_ids for d in deps) and not any(
+                    r.get("live") for r in runs.get(p.rel, [])):  # CC41: a live session works on it already
                 m["next"] = p
                 break
     return [mods[k] for k in sorted(mods)]
@@ -774,7 +837,8 @@ def _lock_dir(spec: dict[str, Any]) -> Path:
     return Path(str(spec.get("lock_dir") or base)) / ".locks"
 
 
-def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str]) -> str | None:
+def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
+                 extra: dict[str, Any] | None = None) -> str | None:
     """Claim a prompt for a session. Returns the previous status, or None when it was not claimable.
 
     Claimable: ``pending``, ``blocked``, no frontmatter, or ``running`` for a session that is no longer live.
@@ -789,12 +853,13 @@ def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str]) 
             return None
         if prev not in ("pending", "blocked", "running"):
             return None
-        new = write_meta(path, {"status": "running", "session_id": sid, "updated": _now_iso()},
+        new = write_meta(path, {"status": "running", "session_id": sid, "updated": _now_iso(), **(extra or {})},
                          expect={"status": (None, "", prev)})
     return prev if new is not None else None
 
 
-def take_over(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str]) -> str | None:
+def take_over(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
+              extra: dict[str, Any] | None = None) -> str | None:
     """Hand an on-branch/on-main/deployed prompt to a new session (CC14): ``session_id`` becomes ``sid``, the old one
     goes into ``previous_sessions``, the status stays. None when the status is not one of ``TAKEOVER`` or its
     session is still live (it hands over itself, or is gone first)."""
@@ -810,17 +875,20 @@ def take_over(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str]) -> 
         hist = [str(x) for x in before] if isinstance(before, list) else ([str(before)] if before else [])
         if old and old != sid and old not in hist:
             hist.append(old)
-        new = write_meta(path, {"session_id": sid, "previous_sessions": hist or None, "updated": _now_iso()},
+        new = write_meta(path, {"session_id": sid, "previous_sessions": hist or None, "updated": _now_iso(),
+                                **(extra or {})},
                          expect={"status": (prev,), "session_id": (meta.get("session_id"),)})
     return prev if new is not None else None
 
 
 def set_status(spec: dict[str, Any], rel: str, status: str, clear: list[str] | tuple[str, ...] = (),
-               expect: dict[str, tuple] | None = None, **fields: Any) -> dict[str, Any]:
+               expect: dict[str, tuple] | None = None, place_it: bool = False, **fields: Any) -> dict[str, Any]:
     """Write ``status`` and the given fields (None = leave alone); ``clear`` names keys to remove.
 
     ``commit`` appends to the ``commits`` list (the older ``commit`` key is folded in and dropped).
     ``expect`` (as in ``write_meta``) makes the write conditional, for callers that decided on an older read.
+    ``place_it`` (CC41 Do 6) also files it under Pending/ or Completed/ inside the same lock; the meta then carries
+    the result under the key ``_placed``: (its path now, the paths a commit must name).
     """
     if status not in STATUSES:
         raise ValueError(f"unknown status {status!r}; one of {', '.join(STATUSES)}")
@@ -844,6 +912,8 @@ def set_status(spec: dict[str, Any], rel: str, status: str, clear: list[str] | t
             updates["commits"] = list(dict.fromkeys(commits_of(old) + new))
             updates["commit"] = None
         meta = write_meta(path, updates, expect=expect)
+        if meta is not None and place_it:
+            meta["_placed"] = _place(spec, rel, status)
     if meta is None:
         raise OSError(f"{rel} changed while writing (or no longer {expect}); not written")
     return meta

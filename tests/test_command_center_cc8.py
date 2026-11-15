@@ -186,10 +186,11 @@ def test_one_sessions_list_every_live_session_waiting_first(busy, capsys):
     assert "last abcdef123" in rows["a6a6a6a6"]
     assert ("unclaimed: funnels/B12-4 → command_center.py claim funnels/B12-4 --session a4a4a4a4") in rows["a4a4a4a4"]
     assert "idle" in rows["1d1e1d1e"] and "no prompt" in rows["1d1e1d1e"]
-    assert "B4" in rows["d60450f0"] and "running" in rows["d60450f0"]
+    assert "B4" in rows["d60450f0"] and "pending" in rows["d60450f0"]  # CC41 Do 7: the status written
     assert "ended000" not in out
     flat = out.replace("\n    ", " ")  # CC18 Do 9: a module line past 120 columns continues on an indented line
-    assert "1 active (a6a6a6a6, 1m)" in next(line for line in flat.splitlines() if line.startswith("funnels"))
+    assert "2 active (d60450f0, 5m, a6a6a6a6, 1m)" in next(  # CC41: B4 (pending, live session) is active too
+        line for line in flat.splitlines() if line.startswith("funnels"))
 
 
 def test_sessions_in_json_and_html(busy, capsys):

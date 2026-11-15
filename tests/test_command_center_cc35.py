@@ -270,8 +270,9 @@ def test_top_refuses_two_counts_or_two_modules(cc35, capsys):
         run("top", "ops", "agents")
 
 
-def test_progress_takes_its_text_as_separate_words(cc35, capsys):
+def test_progress_takes_its_text_as_separate_words(cc35, capsys, monkeypatch):
     assert run("claim", "agents/A3", "--session", ME, "--no-commit") == 0
+    monkeypatch.setenv("CLAUDE_SESSION_ID", ME)  # CC41: the holder sets its own progress
     assert run("set", "agents/A3", "running", "--progress", "1/15", "tests", "red", "--no-commit") == 0
     assert meta_of(cc35, "docs/Prompts/agents/Agents-A3-X.md")["progress"] == "1/15 tests red"
     assert run("set", "agents/A3", "running", "--progress", "2", "--no-commit") == 0

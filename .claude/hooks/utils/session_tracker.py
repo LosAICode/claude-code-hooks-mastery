@@ -901,6 +901,16 @@ def _claim_warning(spec: dict[str, Any], running: int) -> str | None:
         return None
 
 
+def _mark_session(session_id: str, **fields: Any) -> None:
+    """CC41 Do 6: set ``fields`` in a session's file under its lock, re-read inside it (the worktree gate wrote the
+    copy it read earlier, so a hook that ran meanwhile was undone)."""
+    with _SessionLock(session_id):
+        data = load_session(session_id)
+        if data is not None:
+            data.update(fields)
+            write_session(data)
+
+
 def attach_prompt(session_id: str, rel: str, prev: str | None) -> bool:
     """Record a hand claim (``command_center.py claim``) in the session's file, so its Stop gate applies."""
     with _SessionLock(session_id):
@@ -1224,14 +1234,14 @@ def worktree_name_gate(payload: dict[str, Any], cfg: dict[str, Any]) -> str | No
                 if holder and holder != str(session.get("session_id")):
                     # CC34 Do 6: a stale hold (live 11-13 f38185c5 got `security-i-<what>` for an FP2 claim): dropped
                     session.update(prompt_file=None, prompt_claimed=False, prompt_prev_status=None)
-                    write_session(session)
+                    _mark_session(str(session["session_id"]), prompt_file=None, prompt_claimed=False,
+                                  prompt_prev_status=None)
                 elif meta.get("module") and meta.get("id"):
                     prefix = f"{meta['module']}-{meta['id']}".lower()
         bad = [p for p in paths if not os.path.basename(p).lower().startswith(("scratch-",) + ((prefix,) if prefix else ()))]
         if not bad:
             return None
-        session["worktree_gate_blocked"] = True
-        write_session(session)
+        _mark_session(str(session["session_id"]), worktree_gate_blocked=True)
         want = (f"{root}/{prefix}-<what> for this prompt's work, or {root}/scratch-<what> for a mutation, rehearsal "
                 f"or diag tree (archived after 1 day untouched)" if prefix else
                 f"{root}/scratch-<what> (this session holds no prompt; to use <module>-<id>-<what>, claim it first: "

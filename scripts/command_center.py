@@ -65,7 +65,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -191,7 +191,12 @@ class View:
         return self.runs.get(p.rel, [])
 
     def status_of(self, p: pc.Prompt) -> str:
+        """The status shown and guarded on (CC41: the status written; ``stalled`` for a gone session's running one)."""
         return pc.effective_status(p, self.runs_of(p))
+
+    def work_status_of(self, p: pc.Prompt) -> str:
+        """For planning only: ``running`` also for a pending/blocked prompt a live session works on (``pc.work_status``)."""
+        return pc.work_status(p, self.runs_of(p))
 
 
 # --- terminal ----------------------------------------------------------------------------------------
@@ -338,7 +343,7 @@ def follow_ups() -> list[dict[str, Any]]:
     """CC40 Do 7: the open follow-up requests (hand steps), oldest first."""
     import prompt_requests as pq
 
-    return [r for r in pq.load() if is_follow_up(r) and r.get("state") not in pq.CLOSED]
+    return [r for r in pq.load() if is_follow_up(r) and r.get("state") not in pq.REQUEST_CLOSED]
 
 
 ANSWER_STALE_S = 86400  # CC37 Do 3: an answered request this old was never run
@@ -815,7 +820,7 @@ def work_queue(view: View, startable: int | None = None) -> dict[str, int]:
     """CC18 Do 8: what sessions do: running, stalled (incl. on-branch 3 d+), parked, proofs owed, startable."""
     import prompt_plan as pp
 
-    return {"running": sum(len(m["running"]) for m in view.modules),
+    return {"running": sum(view.work_status_of(p) == "running" for p in view.prompts),  # CC41: incl. a live pending one
             "stalled": sum(len(m["stalled"]) for m in view.modules) + len(stale_branches(view)),
             "stale_claims": len(stale_claims(view, edits=False)),  # CC43 Do 6
             "parked": len(parked(view)), "proofs_owed": len(pp.proofs(view.prompts)),
@@ -832,7 +837,7 @@ def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
 
     # a request for a deployed prompt still lifts it here (CC16; `top_prompts` drops one answered OK): only the
     # Needs you count leaves stale requests out (CC18 Do 5)
-    return pp.top_prompts(view, [r for r in view.requests if r.get("state") not in pq.CLOSED], owner_only_ask, module)
+    return pp.top_prompts(view, [r for r in view.requests if r.get("state") not in pq.REQUEST_CLOSED], owner_only_ask, module)
 
 
 
@@ -1054,7 +1059,8 @@ def render_module(view: View, modules: list[dict[str, Any]], show_all: bool) -> 
             if status in pc.NOT_COUNTED and not show_all:
                 continue
             issues = ", ".join(str(n) for n in pi.issues_of(p.meta))
-            cells = [p.order or "", p.id or "", status + progress_tail(p).replace("  ", " "), run_cell(view.runs_of(p)),
+            label = pc.status_label(p, view.runs_of(p), view.live, short=True)  # CC41 Do 7: `deployed · session live`, never `running`
+            cells = [p.order or "", p.id or "", label + progress_tail(p).replace("  ", " "), run_cell(view.runs_of(p)),
                      meta_str(p, "updated")[:10], issues, p.title or p.name]
             out.append(" ".join(fit(c, w).ljust(w) for c, (_, w) in zip(cells, COLUMNS)).rstrip())
             wide = issues if len(issues) > dict(COLUMNS)["issue"] else ""  # two issues: whole on the second line
@@ -1084,7 +1090,7 @@ def render_module_table(view: View, m: dict[str, Any]) -> str:
     for p, status in m["prompts"]:
         runs = view.runs_of(p)
         live = [r for r in runs if r.get("live")]
-        st = f"{pc.MARKS.get(status, '')} {status}".strip()
+        st = f"{pc.MARKS.get(status, '')} {pc.status_label(p, runs, view.live)}".strip()
         if status in ("running", "stalled"):
             who = live[0]["sid8"] if live else str(p.meta.get("session_id") or (runs[0]["sid8"] if runs else ""))[:8]
             st += f" ({who})" if who else ""
@@ -1369,10 +1375,11 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     if args.close and args.status not in pc.CLOSED:
         print(f"--close closes the issue of a finished prompt ({', '.join(pc.CLOSED)}), not {args.status}", file=sys.stderr)
         return 2
-    why_not = done_refusal(p, args) or backward_refusal(p, args)
+    why_not = done_refusal(p, args) or backward_refusal(p, args) or holder_refusal(view, p, args)
     if why_not:
         print(why_not, file=sys.stderr)
         return 2
+    holder = forced_holder(view, p, args)
     if args.dry_run:
         if args.status not in pc.CLOSED:
             print(f"--dry-run shows the clean-up of a finished prompt ({', '.join(pc.CLOSED)})", file=sys.stderr)
@@ -1389,25 +1396,30 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     notes = notes_value(view, p, args)
     old_notes = str(p.meta.get("notes") or "")
     expect = {"status": (p.meta.get("status"),)} if getattr(args, "expect_status", None) else None
+    replace = getattr(args, "replace_notes", None)
     with signals_held():  # CC35 Do 2: a kill waits until the file and its commit are written
-        if args.notes is not None and old_notes and old_notes != args.notes:
+        if replace is not None and old_notes and old_notes != replace:
             print(f"notes replaced; the old notes were: {old_notes}")  # CC34 Do 4: in full, before they go
         try:
             clear = list(args.clear or []) + (["needs_owner"] if args.needs_owner == "" else [])
             if args.status in pc.CLOSED and p.meta.get("proof_owed"):
                 clear.append("proof_owed")  # CC26 Do 2: owed until done
             deployed = args.deployed or (f"none: {args.no_deploy}" if args.no_deploy and args.status == "done" else None)
-            pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
-                          notes=notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
-                          proof=args.proof, expect=expect)
-            new_rel, moved = pc.place(view.spec, p.rel, args.status) if view.spec.get("status_folders") else (p.rel, [])
+            # CC41 Do 6: the Pending/Completed move happens inside the prompt's lock, with the write
+            written = pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
+                                    notes=notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
+                                    proof=args.proof, expect=expect, place_it=bool(view.spec.get("status_folders")))
+            new_rel, moved = written.get("_placed") or (p.rel, [])
         except (ValueError, OSError) as e:
             print(e, file=sys.stderr)
             return 2
         if notes is None and old_notes:
-            print(f"notes kept: {meta_str(p, 'notes')}  (--add-note appends; --notes replaces them)")
-        elif notes is not None and args.notes is None:
+            print(f"notes kept: {meta_str(p, 'notes')}  (--notes appends; --replace-notes replaces them)")
+        elif notes is not None and replace is None:
             print(f"notes: {notes}")
+        if holder:
+            notify(holder, "forced", f"{ref_of(p)}: {p.status} → {args.status}, set over your live hold by "
+                   f"{(own_sid() or 'a command')[:8]}: {args.force}", ref=ref_of(p))
         if args.status in ("pending", "blocked"):
             # The session that held it lets go, or the view still shows it running (live 10-31, A12)
             for sid in {r["sid"] for r in view.runs_of(p)}:
@@ -1415,7 +1427,7 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
         if moved:
             print(f"moved to {moved[-2]}")
         print(f"{p.module} {p.id or p.name}: {p.status} → {args.status}")
-        notify(str(p.meta.get("session_id") or ""), "status", f"{ref_of(p)}: {p.status} → {args.status}, set by "
+        notify("" if holder else str(p.meta.get("session_id") or ""), "status", f"{ref_of(p)}: {p.status} → {args.status}, set by "
                f"{(own_sid() or 'a command')[:8]}" + (f" (proof: {args.proof})" if args.proof else ""), ref=ref_of(p))
         sha = commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} → {args.status}",
                             args.no_commit)
@@ -1496,8 +1508,10 @@ def cleanup_after(view: View, p: pc.Prompt, dry_run: bool = False) -> None:
         sid = others.get(str(r["path"]).rstrip("/"))
         if sid and r["action"] == "remove":
             r["action"], r["why"] = "keep", f"live session {sid} works in it"
+    released = release_sbx_reservations(p.module, str(p.id or p.name), dry_run=dry_run)  # CC41 Do 4
     if not rows:
-        print("clean-up: nothing left behind (no worktree, branch or sbx copy maps to it)")
+        if not released:
+            print("clean-up: nothing left behind (no worktree, branch or sbx copy maps to it)")
         return
     for r in rows:
         if r["action"] == "keep" or dry_run:
@@ -1509,14 +1523,23 @@ def cleanup_after(view: View, p: pc.Prompt, dry_run: bool = False) -> None:
         print(f"clean-up freed {freed / 1e9:.2f} GB")
 
 
-BACKWARD_FROM = ("done", "superseded", "skipped", "deployed", "on-main")
-BACKWARD_TO = ("running", "pending")
+is_backward = pc.is_backward  # CC41 Do 2: one status order (CC34's lists were here; live 11-09 23:23 PS1)
 
 
-def is_backward(old: str, new: str) -> bool:
-    """CC34 Do 3: a move that undoes finished or landed work (live 11-09 23:23: `ops PS1 superseded → running` two
-    minutes after the owner OK'd superseded). A re-set of the same status is not a move."""
-    return old != new and ((old in BACKWARD_FROM and new in BACKWARD_TO) or old == "superseded")
+def holder_refusal(view: View, p: pc.Prompt, args: argparse.Namespace, me: str | None = None) -> str | None:
+    """CC41 Do 3: a prompt another live session holds is changed only with ``--force "<why>"``. A prompt with no live
+    holder stays settable by anyone. The refused holder is told nothing."""
+    holder = pc.live_holder(p.meta, view.live, me if me is not None else own_sid())
+    if not holder or getattr(args, "force", None):
+        return None
+    return (f"{ref_of(p)} is held by live session {holder[:8]} ({p.status}): nothing written. Ask that session, or "
+            f"if the owner said so (or it is gone in all but its tracker file), add --force \"<why>\" (the why goes "
+            f"into notes and that session's inbox)")
+
+
+def forced_holder(view: View, p: pc.Prompt, args: argparse.Namespace, me: str | None = None) -> str | None:
+    """The live holder a ``--force`` write goes over (it gets an inbox message), else None."""
+    return pc.live_holder(p.meta, view.live, me if me is not None else own_sid()) if getattr(args, "force", None) else None
 
 
 def backward_refusal(p: pc.Prompt, args: argparse.Namespace) -> str | None:
@@ -1532,17 +1555,22 @@ def backward_refusal(p: pc.Prompt, args: argparse.Namespace) -> str | None:
     return None
 
 
-def notes_value(view: View, p: pc.Prompt, args: argparse.Namespace) -> str | None:
-    """The ``notes:`` to write: ``--notes`` replaces; ``--add-note`` and a ``--force`` reason append ``YYYY-MM-DD: …``
-    to the notes there are (or to ``--notes``); None = leave them as they are."""
+def notes_value(view: View, p: pc.Prompt, args: argparse.Namespace, me: str | None = None) -> str | None:
+    """The ``notes:`` to write (CC41 Do 5): ``--notes``/``--add-note`` and a ``--force`` reason append
+    ``YYYY-MM-DD: …`` to the notes there are; ``--replace-notes`` is the only replace; None = leave them."""
     day = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
+    force = getattr(args, "force", None)
+    holder = forced_holder(view, p, args, me)
+    status = getattr(args, "status", None) or "running"
     extra = [f"{day}: {x}" for x in (
+        getattr(args, "notes", None),
         getattr(args, "add_note", None),
-        f"forced {p.status} → {args.status}: {args.force}" if getattr(args, "force", None)
-        and is_backward(p.status, args.status) else None) if x]
+        f"forced {p.status} → {status}: {force}" if force and is_backward(p.status, status) and not holder else None,
+        f"forced by {(me or own_sid() or 'a command')[:8]} over {holder[:8]}: {force}" if holder else None) if x]
+    replace = getattr(args, "replace_notes", None)
     if not extra:
-        return args.notes
-    base = args.notes if args.notes is not None else str(p.meta.get("notes") or "")
+        return replace
+    base = replace if replace is not None else str(p.meta.get("notes") or "")
     return "; ".join([base, *extra] if base else extra)
 
 
@@ -1654,7 +1682,7 @@ def progress_tail(p: pc.Prompt) -> str:
 def comment_body(p: pc.Prompt, args: argparse.Namespace) -> str:
     return " · ".join([f"{pi.label(p)}: {p.status} → {args.status}"] + [x for x in (
         f"commit `{', '.join(args.commit)}`" if args.commit else "", f"deployed {args.deployed}" if args.deployed else "",
-        args.notes or getattr(args, "add_note", None) or "") if x])
+        args.notes or getattr(args, "add_note", None) or getattr(args, "replace_notes", None) or "") if x])
 
 
 def post_comment(view: View, number: str, body: str, close: bool = False) -> bool:
@@ -1771,8 +1799,22 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
     sid = claim_session(getattr(args, "session", None), live)
     if sid is None:
         return 2
+    # CC41 Do 3: a live holder's prompt is not handed to another session without --force "<why>" (live 11-14: L33's
+    # head read as pending, so `claim --session` could take it from its live session)
+    why_not = holder_refusal(view, p, args, me=sid)
+    if why_not:
+        print(why_not, file=sys.stderr)
+        return 2
+    holder = forced_holder(view, p, args, me=sid)
+    extra = None
+    if holder:
+        live = live - {holder}  # forced: the holder counts as gone for this claim
+        args.status = p.status if p.status in pc.TAKEOVER else "running"
+        extra = {"notes": notes_value(view, p, args, me=sid)}  # written with the claim itself, or not at all
     if p.status in pc.TAKEOVER:
-        rc = take_over(view, p, sid, live, args.no_commit, rerun_line(args))
+        rc = take_over(view, p, sid, live, args.no_commit, rerun_line(args), extra=extra)
+        if rc == 0 and holder:
+            tell_forced_claim(p, sid, holder, args.force)
         if rc == 0:
             notify(sid, "claim", f"{ref_of(p)} ({p.status}) taken over for this session by {(own_sid() or 'a command')[:8]}",
                    ref=ref_of(p))
@@ -1780,7 +1822,7 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
             tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
         return rc
     with signals_held():  # CC35 Do 2: the claim and its commit are written whole
-        prev = pc.mark_running(view.spec, p.rel, sid, live - {sid})
+        prev = pc.mark_running(view.spec, p.rel, sid, live - {sid}, extra=extra)
         if prev is None:
             holder = str(p.meta.get("session_id") or "")[:8]
             print(f"{p.module} {p.id or p.name} is {p.status}" + (f" ({holder}, live)" if p.status == "running" else "")
@@ -1796,9 +1838,17 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
         tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
     notify(sid, "claim", f"{ref_of(p)} claimed for this session ({prev} → running) by {(own_sid() or 'a command')[:8]}",
            ref=ref_of(p))
+    if holder:
+        tell_forced_claim(p, sid, holder, args.force)
     warn_second_claim(view, p, sid)
     tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
     return 0
+
+
+def tell_forced_claim(p: pc.Prompt, sid: str, holder: str, why: str) -> None:
+    """CC41 Do 3: the live holder a forced claim took a prompt from reads it in its inbox."""
+    notify(holder, "forced", f"{ref_of(p)} ({p.status}) claimed for {sid[:8]} over your live hold by "
+           f"{(own_sid() or 'a command')[:8]}: {why}", ref=ref_of(p))
 
 
 def warn_second_claim(view: View, p: pc.Prompt, sid: str) -> None:
@@ -1818,11 +1868,12 @@ def warn_plan_room(view: View, running: int) -> None:
         print(line)
 
 
-def take_over(view: View, p: pc.Prompt, sid: str, live: set[str], no_commit: bool, rerun: str | None = None) -> int:
+def take_over(view: View, p: pc.Prompt, sid: str, live: set[str], no_commit: bool, rerun: str | None = None,
+              extra: dict[str, Any] | None = None) -> int:
     """CC14: a new session carries on an on-branch/on-main/deployed prompt (handover). The status stays; deploy-run's
     and deploy-check's Tell: lines reach the new session (live 11-02: A12b and A04c said "(no live session)")."""
     with signals_held():
-        prev = pc.take_over(view.spec, p.rel, sid, live - {sid})
+        prev = pc.take_over(view.spec, p.rel, sid, live - {sid}, extra=extra)
         if prev is None:
             holder = str(p.meta.get("session_id") or "")[:8]
             print(f"{p.module} {p.id or p.name} is {p.status} and its session {holder} is live: it hands over "
@@ -1861,10 +1912,75 @@ def cmd_sbx_path(view: View, args: argparse.Namespace) -> int:
             return 2
         p = mine[0]
     root = str(view.spec.get("sbx_root") or pcl.SBX_ROOT)
-    taken = [c.rsplit("-", 1)[-1] for c in pcl.sbx_copies(p.module, str(p.id or p.name), root)]
-    n = max([int(x) for x in taken if x.isdigit()] + [0]) + 1
-    print(os.path.join(root, f"sbx-{p.module.lower()}-{p.id or p.name}-{n}"))
+    path = reserve_sbx(root, p.module, str(p.id or p.name))
+    if path is None:
+        return 2
+    print(path)
     return 0
+
+
+SBX_RESERVATION_S = 24 * 3600  # CC41 Do 4: a reservation with no copy this old is free again
+
+
+def sbx_reservations() -> Path:
+    return tracker_dir() / "sbx-reservations"
+
+
+def reserve_sbx(root: str, module: str, ident: str, attempts: int = 50) -> str | None:
+    """CC41 Do 4: the next ``<root>/sbx-<module>-<ID>-<n>``, claimed by ``os.mkdir`` of
+    ``<tracker>/sbx-reservations/<name>`` (atomic: a parallel call gets ``FileExistsError`` and tries n+1). Live 11-13:
+    three parallel builders all got ``-1`` and two crashed. A reservation older than a day with no copy is removed
+    first, so its number is free again."""
+    import prompt_cleanup as pcl
+
+    res = sbx_reservations()
+    res.mkdir(parents=True, exist_ok=True)
+    stem = f"sbx-{module.lower()}-{ident}"
+    copies = {os.path.basename(c) for c in pcl.sbx_copies(module, ident, root)}
+    for r in stale_sbx_reservations(root, stem):
+        with contextlib.suppress(OSError):
+            r.rmdir()
+    held = {r.name for r in res.glob(f"{stem}-*")} | copies
+    taken = [h.rsplit("-", 1)[-1] for h in held]
+    n = max([int(x) for x in taken if x.isdigit()] + [0]) + 1
+    for _ in range(attempts):
+        name = f"{stem}-{n}"
+        if name not in copies and not os.path.exists(os.path.join(root, name)):
+            try:
+                os.mkdir(res / name)
+                return os.path.join(root, name)
+            except FileExistsError:
+                pass
+        n += 1
+    print(f"no free sandbox path for {stem} after {attempts} tries ({res})", file=sys.stderr)
+    return None
+
+
+def stale_sbx_reservations(root: str, stem: str = "sbx-") -> list[Path]:
+    """Reservations older than ``SBX_RESERVATION_S`` whose copy does not exist."""
+    out = []
+    now = time.time()
+    with contextlib.suppress(OSError):
+        for r in sbx_reservations().glob(f"{stem}*"):
+            with contextlib.suppress(OSError):
+                if now - r.stat().st_mtime > SBX_RESERVATION_S and not os.path.exists(os.path.join(root, r.name)):
+                    out.append(r)
+    return out
+
+
+def release_sbx_reservations(module: str, ident: str, dry_run: bool = False) -> list[str]:
+    """``set … done`` (and tidy, for the stale ones): the prompt's reservations go; printed one by one."""
+    gone = []
+    with contextlib.suppress(OSError):
+        for r in sorted(sbx_reservations().glob(f"sbx-{module.lower()}-{ident}-*")):
+            if r.name.rsplit("-", 1)[-1].isdigit():
+                if not dry_run:
+                    with contextlib.suppress(OSError):
+                        r.rmdir()
+                gone.append(r.name)
+    for name in gone:
+        print(f"{'WOULD REMOVE' if dry_run else 'REMOVE'} sbx reservation {name}")
+    return gone
 
 
 def cmd_park(view: View, args: argparse.Namespace) -> int:
@@ -2555,6 +2671,19 @@ def window_minutes(plan: dict[str, Any]) -> int:
     return max(WINDOW_MIN_M, -(-total // 60) + WINDOW_PAD_M)
 
 
+@contextlib.contextmanager
+def window_lock(path: str) -> Iterator[None]:
+    """flock on ``<window>.lock`` (CC41 Do 6) around a write or removal of the restart-window file."""
+    import fcntl
+
+    fd = os.open(f"{path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WINDOW_MIN_M) -> str | None:
     """CC14 Do 4: write the restart window (owner quote, units, expires) that the hooks' landing guard reads: no code
     commit or merge to main until it closes. Tell every live session. Returns its path (None: not written)."""
@@ -2565,10 +2694,11 @@ def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WIND
     win = {"owner_ok": owner_ok, "units": list(units), "opened": datetime.now().astimezone().isoformat(timespec="seconds"),
            "expires": until.isoformat(timespec="seconds"), "pid": os.getpid()}
     try:
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(win, f)
-        os.replace(tmp, path)
+        with window_lock(path):  # CC41 Do 6: an open and a close never interleave
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(win, f)
+            os.replace(tmp, path)
     except OSError as e:
         print(f"restart window NOT opened ({e}): landings are not held during this run", file=sys.stderr)
         return None
@@ -2582,7 +2712,8 @@ def close_window(view: View, path: str | None, done: bool, word: str | None = No
     if path is None:
         return
     try:
-        os.unlink(path)
+        with window_lock(path):
+            os.unlink(path)
     except FileNotFoundError:
         pass
     except OSError as e:
@@ -3430,6 +3561,12 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
         if r["action"] == "keep" or args.dry_run:
             verb = "KEEP  " if r["action"] == "keep" else "WOULD REMOVE"
             print(f"{verb} {r['kind']} {r['path']}" + (f" ({r['branch']})" if r.get("branch") else "") + f": {r['why']}")
+    sbx_root = str(view.spec.get("sbx_root") or pcl.SBX_ROOT)
+    for r in stale_sbx_reservations(sbx_root):  # CC41 Do 4: a day old, no copy
+        print(f"{'WOULD REMOVE' if args.dry_run else 'REMOVE'} sbx reservation {r.name}: over a day old, no copy")
+        if not args.dry_run:
+            with contextlib.suppress(OSError):
+                r.rmdir()
     if not args.dry_run:
         freed = pcl.apply(rows)
         for repo in repos:
@@ -3556,7 +3693,7 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
     if args.reopen:
         return reopen_request(args.reopen)
     stale = stale_requests(view)
-    rows = [r for r in pq.load() if args.all or r.get("state") not in pq.CLOSED]
+    rows = [r for r in pq.load() if args.all or r.get("state") not in pq.REQUEST_CLOSED]
     if args.json:
         print(json.dumps({"now": _iso(view.now), "requests": [{**r, "stale": r["id"] in stale} for r in rows]},
                          indent=1, default=str))
@@ -3589,7 +3726,7 @@ def close_request(view: View, rid: str, owner: str | None, proof: str | None = N
               "in this session, never a peer's message", file=sys.stderr)
         return 2
     row = next((r for r in pq.load() if r["id"] == rid), None)
-    if row is None or row.get("state") in pq.CLOSED:
+    if row is None or row.get("state") in pq.REQUEST_CLOSED:
         print(f"request {rid}: " + ("no such request" if row is None else "already done"), file=sys.stderr)
         return 2
     step_proof = (proof or "").strip()
@@ -3597,7 +3734,7 @@ def close_request(view: View, rid: str, owner: str | None, proof: str | None = N
         print(f'request {rid} is a follow-up ({row.get("note") or "a hand step"}): --close needs --proof "<what proves '
               'the step>"', file=sys.stderr)
         return 2
-    pq.update(lambda r: r["id"] == rid and r.get("state") not in pq.CLOSED,
+    pq.update(lambda r: r["id"] == rid and r.get("state") not in pq.REQUEST_CLOSED,
               {"state": "done", "deploy": "closed by owner", "owner": words, "done_at": _iso(time.time()),
                **({"proof": step_proof} if step_proof else {})})
     print(f"written: request {rid} ({row.get('prompt')}) {row.get('state')} → done, closed by the owner (\"{words}\")")
@@ -3609,7 +3746,7 @@ def reopen_request(rid: str) -> int:
     import prompt_requests as pq
 
     row = next((r for r in pq.load() if r["id"] == rid), None)
-    if row is None or row.get("state") not in pq.CLOSED:
+    if row is None or row.get("state") not in pq.REQUEST_CLOSED:
         print(f"request {rid}: " + ("no such request" if row is None else f"is {row.get('state')}, not done"),
               file=sys.stderr)
         return 2
@@ -3640,7 +3777,7 @@ def close_requests(view: View, rels: list[str], deploy_id: str | None) -> None:
     refs = {f"{p.module}/{p.id or p.name}" for p in (by_rel.get(r) for r in rels) if p is not None}
     if not refs:
         return
-    done = pq.update(lambda r: r.get("prompt") in refs and r.get("state") not in pq.CLOSED and not is_follow_up(r),
+    done = pq.update(lambda r: r.get("prompt") in refs and r.get("state") not in pq.REQUEST_CLOSED and not is_follow_up(r),
                      {"state": "done", "deploy": deploy_id, "done_at": _iso(time.time())})
     if done:
         print(f"deploy requests done: {', '.join(r['id'] + ' (' + str(r['prompt']) + ')' for r in done)}")
@@ -3705,12 +3842,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     s.add_argument("--deployed")
     s.add_argument("--proof", help="what proves it live (writes `proof:`)")
     note_group = s.add_mutually_exclusive_group()
-    note_group.add_argument("--notes", help="REPLACE the notes (the old ones are printed in full first)")
-    note_group.add_argument("--add-note", dest="add_note", metavar="TEXT", help="append `YYYY-MM-DD: TEXT` to the notes (CC34)")
+    note_group.add_argument("--notes", metavar="TEXT", help="append `YYYY-MM-DD: TEXT` to the notes (CC41: was a replace)")
+    note_group.add_argument("--add-note", dest="add_note", metavar="TEXT", help="the same as --notes (CC34; kept)")
+    note_group.add_argument("--replace-notes", dest="replace_notes", metavar="TEXT",
+                            help="REPLACE the notes (the old ones are printed in full first)")
     s.add_argument("--expect-status", dest="expect_status", choices=pc.STATUSES,
                    help="refuse unless the prompt is still this status (CC34: decided on an older read)")
-    s.add_argument("--force", metavar="WHY", help="allow a backward move (done/superseded/skipped/deployed/on-main → "
-                   "running/pending, superseded → anything); WHY goes into notes (CC34)")
+    s.add_argument("--force", metavar="WHY", help="allow a backward move along pending < running < on-branch < on-main < "
+                   "deployed < done (not running → pending), out of superseded, or a change to a prompt another live "
+                   "session holds (CC41); WHY goes into notes (and the holder's inbox)")
     verdict = s.add_mutually_exclusive_group()
     verdict.add_argument("--tests", metavar="FILE|DIR|TEXT",
                          help="a run_tests.py results .txt or --out .json (its SUMMARY must say OK), affected_tests' "
@@ -3756,6 +3896,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                        usage="%(prog)s <module/ID|path> [--session SID] [--no-commit]")
     c.add_argument("ref", help="ID, module/ID, file name or path")
     c.add_argument("--session", help="the session id or a unique prefix (default: this session, CC35)")
+    c.add_argument("--force", metavar="WHY", help="take it from a live holder (CC41); WHY goes into notes and its inbox")
     c.add_argument("--no-commit", action="store_true")
     ru = sub.add_parser("run", help="claim a prompt for this session: run <path|module/ID> (as the README's Start says)",
                         usage="%(prog)s <path|module/ID> [--no-commit]")

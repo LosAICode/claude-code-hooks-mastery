@@ -212,9 +212,9 @@ def test_hold_and_unhold_write_the_holders_inbox(two, monkeypatch, capsys):
 
 
 def test_set_on_a_prompt_another_session_holds_tells_it(two, monkeypatch, capsys):
-    monkeypatch.setenv("CLAUDE_SESSION_ID", OTHER)
-    assert run("set", "agents/A1", "on-branch", "--no-commit") == 0, capsys.readouterr()
-    assert any(k == "status" and "agents/A1" in t and "on-branch" in t for k, t in kinds(LIVE_SID))
+    monkeypatch.setenv("CLAUDE_SESSION_ID", OTHER)  # CC41: over a live holder only with --force, told as `forced`
+    assert run("set", "agents/A1", "on-branch", "--force", "fixture", "--no-commit") == 0, capsys.readouterr()
+    assert any(k == "forced" and "agents/A1" in t and "on-branch" in t for k, t in kinds(LIVE_SID))
     monkeypatch.setenv("CLAUDE_SESSION_ID", LIVE_SID)
     before = len(inbox.load(LIVE_SID))
     assert run("set", "agents/A1", "on-main", "--no-commit", "--no-tests", "fixture") == 0

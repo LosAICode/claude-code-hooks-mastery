@@ -483,7 +483,7 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
         return (pd.needs(sorted(files), umap)[0] - shared_units) if umap else set()
 
     branch = str(spec.get("main_branch") or "main")
-    status = {p.rel: view.status_of(p) for p in view.prompts}
+    status = {p.rel: view.work_status_of(p) for p in view.prompts}  # CC41: a live session's prompt is busy
     finished = {(p.module, (p.id or "").lower()) for p in view.prompts if status[p.rel] in pc.FINISHED}
     busy = [(p, keep(touched(p, view.runs_of(p), repo, branch))) for p in view.prompts if status[p.rel] in BUSY]
     busy = [(p, files, units_of(files)) for p, files in busy]
@@ -537,7 +537,7 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
 
 # --- top: the most important open prompts across modules (CC16) ---------------------------------------------
 
-_CLOSED = ("done", "skipped", "superseded")
+_CLOSED = pc.CLOSED  # CC41 Do 2: one definition
 _PRIORITY = {"high": 0, "low": 2}
 
 
@@ -550,7 +550,7 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
     how many unfinished prompts of the module wait on it; then the oldest ``updated``, module and order.
     ``requests`` are the deploy requests not yet done; ``owner_ask(p)`` is what a prompt waits on the owner for.
     """
-    status = {p.rel: view.status_of(p) for p in view.prompts}
+    status = {p.rel: view.work_status_of(p) for p in view.prompts}  # CC41: a live session's prompt is busy
     live = [p for p in view.prompts if not p.legacy and p.has_frontmatter]  # no frontmatter: notes, not a prompt
     finished = {(p.module, (p.id or "").lower()) for p in live if status[p.rel] in pc.FINISHED}
     waits_on: dict[str, list[str]] = {}

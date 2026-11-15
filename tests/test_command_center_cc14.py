@@ -78,7 +78,8 @@ def test_done_with_no_deploy_needs_a_reason_and_a_proof(box, capsys):
     assert m["status"] == "done" and m["deployed"] == "none: docs only"
 
 
-def test_done_after_deployed_with_its_proof_line(box):
+def test_done_after_deployed_with_its_proof_line(box, monkeypatch):
+    monkeypatch.setenv("CLAUDE_SESSION_ID", LIVE_SID)  # CC41: its live holder sets it
     pc.set_status(pc.prompts_cfg(cc.load_config()), "docs/Prompts/agents/Agents-A1-X.md", "deployed")
     assert run("set", "agents/A1", "done", "--no-commit", "--keep-worktree") == 0
 

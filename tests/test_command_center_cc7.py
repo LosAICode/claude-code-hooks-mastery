@@ -165,7 +165,7 @@ def test_a_status_change_without_notes_says_the_notes_were_kept(plan, capsys):
     assert run("set", "agents/C11", "on-main", "--notes", "sandbox queued", "--no-commit") == 0
     capsys.readouterr()
     assert run("set", "agents/C11", "deployed", "--no-commit") == 0
-    assert "notes kept: sandbox queued" in capsys.readouterr().out
+    assert "notes kept: 2026-10-30: sandbox queued" in capsys.readouterr().out  # CC41: --notes appended it
     run("audit")
     out = capsys.readouterr().out
     assert any("C11" in line and "stale notes" in line for line in out.splitlines())
@@ -192,9 +192,10 @@ def test_a_migration_whose_commit_is_live_is_not_listed_to_apply(plan, capsys, m
 
 # --- 6. progress ------------------------------------------------------------------------------------------
 
-def test_progress_is_written_shown_and_defaults_its_total(plan, capsys):
+def test_progress_is_written_shown_and_defaults_its_total(plan, capsys, monkeypatch):
     prompt(plan, "engine/Engine-E1-X.md", {"id": "E1", "status": "running", "session_id": "e1e1e1e1-live"},
            "# E1\n\n## Do\n1. a\n2. b\n3. c\n4. d\n5. e\n6. f\n\n## Tests\n1. not an item\n")
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "e1e1e1e1-live")  # CC41: its holder writes its progress
     assert run("set", "engine/E1", "running", "--progress", "3", "--no-commit") == 0
     assert meta_of(plan / "docs/Prompts/engine/Engine-E1-X.md")["progress"] == "3/6"
     assert run("set", "engine/E1", "running", "--progress", "4/6 tests red", "--no-commit") == 0

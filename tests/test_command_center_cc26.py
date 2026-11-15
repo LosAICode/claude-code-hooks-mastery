@@ -162,7 +162,8 @@ def test_the_requester_is_found_by_its_process_too(box, names, monkeypatch):
 # --- 5. stage times ------------------------------------------------------------------------------------------------
 
 
-def test_set_stamps_each_stage(box, names):
+def test_set_stamps_each_stage(box, names, monkeypatch):
+    monkeypatch.setenv("CLAUDE_SESSION_ID", LIVE_SID)  # CC41: its live holder sets it
     assert run("set", "agents/A1", "deployed", "--no-commit") == 0
     st1 = meta_of(box, A1)["stages"]
     assert set(st1) == {"deployed"}
