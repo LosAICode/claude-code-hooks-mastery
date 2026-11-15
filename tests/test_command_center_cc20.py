@@ -48,17 +48,17 @@ REQ = ("--verify", "PASS", "--proof-cost", "0")
 # --- 1. one target ---------------------------------------------------------------------------------------------------
 
 
-def test_request_names_the_live_session_that_holds_cc(tree, names, capsys):
+def test_request_names_no_session_even_when_one_holds_cc(tree, names, capsys):
+    """CC40 Do 5 (was CC20's one target): a request only queues; the verdict comes to the requester's inbox."""
     add(tree, "Zeta", "Q", "on-main")
     sessions(session(ME), session(OTHER, cc_at=iso(30)), session(CC, cc_at=iso(10)))
     names(ME, "zeta-q-session")
     names(OTHER, "older cc")
     names(CC, "Command Center")
     out = out_of(capsys, "request", "zeta/Q", *REQ)
-    assert "send to: Command Center (session cccc3333)" in out
-    assert "queued" not in out
+    assert "queued" in out and "send to" not in out and "Command Center" not in out
     [r] = reqs()
-    assert r["target"] == {"session": CC, "name": "Command Center"}
+    assert "target" not in r
 
 
 def test_a_session_that_never_ran_cc_is_never_the_target(tree, names, capsys):
@@ -67,7 +67,7 @@ def test_a_session_that_never_ran_cc_is_never_the_target(tree, names, capsys):
     names(OTHER, "prompts pending only")
     out = out_of(capsys, "request", "zeta/Q", *REQ)
     assert "queued: the owner reads /cc" in out and "send to" not in out and "SendMessage" not in out
-    assert reqs()[0]["target"] is None
+    assert "target" not in reqs()[0]
 
 
 @pytest.mark.parametrize("why", ["ended", "stale", "dead pid", "no name entry", "the requester itself"])
@@ -96,7 +96,8 @@ def test_a_stale_holder_whose_process_runs_still_holds(tree, names, capsys):
     add(tree, "Zeta", "Q", "on-main")
     sessions(session(ME), session(CC, state="waiting_on_owner", seen=60 * 5, cc_at=iso(60 * 5)))
     names(CC, "Command Center")
-    assert "send to: Command Center (session cccc3333)" in out_of(capsys, "request", "zeta/Q", *REQ)
+    out = out_of(capsys, "request", "zeta/Q", *REQ)  # CC40: the holder is still live (cc_holder), but never named
+    assert "queued" in out and "send to" not in out
 
 
 # --- 2. required fields ----------------------------------------------------------------------------------------------
