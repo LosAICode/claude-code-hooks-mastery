@@ -860,6 +860,10 @@ re-exports the moved helpers. `--json` keeps every key and adds `needs_you_rows`
 
 Measured 11-14 on the live tree, one warm bare landing (before): 2.2-2.35 s; `requests.jsonl` opened 7 times, the unit
 map 2, `~/.claude/sessions` scanned 6 times, 561 tracker files opened (560 on disk, 161 written in the last 7 days).
+After (`ab4bf6b`): requests 1, unit map 1, sessions dir 2 scans, 187 tracker files; CPU per landing 2.29 → 1.97 s (median of 5, interleaved; wall time
+on a loaded box is noise). Most of what is left is `prompt_plan.next_prompts` (`resolve_mentions`, ~1.6 s).
+`prompt_ready._session_of` shares one sessions scan per 10 s; only an open prompt's `session_id` keeps an old tracker
+file open (done, deployed, superseded and skipped prompts name no holder).
 
 - **Once per `View`** (`command_center.View`): `view.requests` (re-read only when `requests.jsonl`'s mtime or size
   changed, so a write in the same command is seen), `view.unit_map()`, `view.claude_sessions` / `view.alive` /
@@ -873,8 +877,8 @@ map 2, `~/.claude/sessions` scanned 6 times, 561 tracker files opened (560 on di
   names (by its ref or its sha) and the run did not read or write (`touched()` caches running prompts' commits, which
   have no landing entry yet).
 - **Stale claims**: `stale_claims(view)` = running prompts whose holder is not live and was last seen over 24 h ago
-  (the prompt's `updated` when its tracker file is gone). `tidy` prints them (above); the landing's Queue line adds
-  `N holder(s) ended > 1 d (tidy)` and `work`'s Stalled heading the same count. Nothing releases a claim or touches a
+  (the prompt's `updated` when its tracker file is gone). `tidy` prints them (above); the landing's Queue line says
+  `31 stalled (7 ended)` and `work`'s Stalled heading `7 holders ended > 1 d: tidy names them`. Nothing releases a claim or touches a
   worktree: a session (`claim … --session <yours>`) or the owner acts.
 
 ## What the hooks do

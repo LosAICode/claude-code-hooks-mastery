@@ -412,10 +412,8 @@ def landing_header(s: dict[str, Any], now: float, w: int) -> list[str]:
                                                   (queue["parked"], "parked"),
                                                   (queue["proofs_owed"], "proofs owed" if queue["proofs_owed"] != 1 else "proof owed"),
                                                   (queue["startable"], "startable")) if n]
-    if queue.get("stale_claims"):  # CC43 Do 6: how many stalled claims' holders ended over a day ago (tidy names them)
-        k = queue["stale_claims"]
-        at = next((i + 1 for i, (t, _) in enumerate(work) if t.endswith(" stalled")), len(work))
-        work.insert(at, (f"{k} holder{'s' if k != 1 else ''} ended > 1 d (tidy)", False))
+    if queue.get("stale_claims"):  # CC43 Do 6: of the stalled, how many holders ended over a day ago (tidy names them)
+        work = [(f"{t} ({queue['stale_claims']} ended)" if t.endswith(" stalled") else t, need) for t, need in work]
     if work:
         work[0] = ("Queue " + work[0][0], True)
     two = _fit_parts(sess + (work or [("Queue empty", True)]), w)
