@@ -222,7 +222,10 @@ def test_landing_stalled_count_says_how_many_holders_ended(box, capsys):
     capsys.readouterr()
     assert cc.main(["--now", NOW]) == 0
     out = capsys.readouterr().out
-    assert "1 holder ended > 1 d" in out, out
+    assert "2 stalled (1 ended)" in out, out
+    capsys.readouterr()
+    assert cc.main(["--now", NOW, "work"]) == 0
+    assert "1 holder ended > 1 d: tidy names it" in capsys.readouterr().out
 
 
 def test_done_and_deployed_prompts_do_not_keep_old_tracker_files_open(box, monkeypatch):
