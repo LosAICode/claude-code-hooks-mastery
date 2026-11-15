@@ -300,7 +300,8 @@ def read_verdict(path: Path) -> tuple[str | None, str | None]:
         except (ValueError, KeyError, TypeError, AttributeError):
             return None, f"{path}: not a run_tests.py --out file"
         bad = tally.get("NEW-FAILURES", 0) + tally.get("BROKEN", 0)
-        word = "FAIL" if bad else "LOCK TIMEOUT (not a test result)" if tally.get("LOCK-TIMEOUT") else "OK"  # CC36
+        not_run = tally.get("NOT-RUN", 0) + tally.get("LOCK-TIMEOUT", 0)  # CC44 (LOCK-TIMEOUT: a CC36 file)
+        word = "FAIL" if bad else "NOT RUN (not a test result)" if not_run else "OK"
         summary = ("SUMMARY " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items()))
                    + f" | files={files} | {word}")
     else:
@@ -308,6 +309,9 @@ def read_verdict(path: Path) -> tuple[str | None, str | None]:
         if not lines:
             return None, f"{path}: no SUMMARY line (not a run_tests.py results file?)"
         summary = lines[-1]
+    if summary.endswith("| NOT RUN (not a test result)"):
+        return None, (f"{path}: {summary}: its full-app files NOT RUN (sandbox lock not taken): rerun them with "
+                      "affected_tests.py --out-dir <that dir> --full-only --sbx <path>")
     if not summary.endswith("| OK"):
         return None, f"{path}: {summary} (a failing run proves nothing)"
     return summary, None

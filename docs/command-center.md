@@ -615,6 +615,15 @@ Nightly-Cycle-Design-2026-11-09.md` § "Revision 2026-11-09 22:50".
   the top `tests/conftest.py`. `--run` classifies first (`scripts/classify_tests.py`: PURE / GUARDED / FULL), runs
   pure + guarded files in the jail and full files in a frozen copy of HEAD in the sandbox under the wave lock, and
   writes `results.json` that `set … --tests` reads. It refuses the live tree.
+  **When the sandbox half never runs (CC44, #1121):** `--lock-wait SECONDS` (default 3 h) bounds the wait on the wave
+  lock. When it runs out, one line says `sandbox lock not taken after <h> h (holder: <who>, queued: <n>): <N>
+  full-app files NOT RUN` (holder and queue as deploy-ready reads them, `prompt_ready.lock_queue`). Those files are
+  `NOT-RUN` in the tally and the results (never BROKEN), and the exit is 3. The frozen copy this run added is
+  removed, but only while it is still that worktree at that HEAD, so the same `--sbx` works again. `set … --tests`
+  refuses a NOT-RUN file and names the rerun: `affected_tests.py --out-dir D --full-only --sbx …` runs only the
+  manifest's full-app files (same HEAD, else refused) and merges them with `D/pure.json` into `D/results.json`. A
+  sandbox run with no results for any other reason prints its stderr tail. `--lock PATH` exists for tests and
+  proofs only.
 - **The night** (`scripts/nightly.py test`, root): `/run/lock/neurogen-nightly.lock`; worktree `nightly-<date>` at main;
   sandbox suite first, then pure + guarded files in chunks of 25 inside `scripts/nightly_jail.sh` (no network, no
   vault, no Postgres socket; `--selfcheck`); a BROKEN or `Connection refused` file reruns once; deadline 07:00 (what

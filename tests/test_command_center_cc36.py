@@ -231,6 +231,6 @@ def test_a_lock_timeout_results_file_is_no_pass(tmp_path):
     f = tmp_path / "results.json"
     f.write_text(json.dumps({"results": [], "tally": {"LOCK-TIMEOUT": 2}}))
     summary, why = pp.read_verdict(f)
-    assert summary is None and "LOCK TIMEOUT (not a test result)" in why
+    assert summary is None and "NOT RUN (not a test result)" in why
     f.write_text(json.dumps({"results": [{"file": "x"}], "tally": {"PASS": 1}}))
     assert pp.read_verdict(f)[0].endswith("| OK")
