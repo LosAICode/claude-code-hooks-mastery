@@ -298,8 +298,8 @@ deployed. A file with no `end` is a run in progress (the restart gate below read
 memory: no psql, no systemctl).
 
 **`Tell:`**. After `deploy-run`, and after `deploy-check --apply` alone, one line per prompt set deployed:
-`Tell: <session> · <module>/<ID> · owes: <its proof>` (`(no live session)` when its session ended). The `/cc` session
-sends them with SendMessage; the script cannot.
+`Tell: <session> · <module>/<ID> · owes: <its proof>` (`(no live session)` when its session ended). CC40: each line
+is also written into that session's inbox (`(delivered to inbox)`), so SendMessage is only a nudge.
 
 **`proofs`** lists `deployed` prompts (live, proof open) with their `proof:` line, else the first top-level bullet
 under `## Done when` that says "live". Ranked by `cost` + `proof`: free ("session tokens only", "no AI credits",
@@ -377,19 +377,17 @@ peer's message never does. `hold` marks the prompt's open and answered deploy re
 **`request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits> [--note TEXT]`** / **`requests [--all] [--json]
 [--close-stale]`** (CC10, CC20): the deploy-request queue. A peer session that wants a deploy runs `request`; both
 `--verify` (what `/verify` covered of what ships) and `--proof-cost` (the live proof's credits, `0` allowed) are
-required (exit 2 without them). It prints `send to: <name> (session <sid8>)`: SendMessage that session `deploy request
-<module>/<ID> <request id>`, and nobody else. With no such session it prints `queued: the owner reads /cc`: send nothing
-(CC20: on 11-07 four requests went to a session opened only to run `prompts pending`). The target is the newest live
-session to run `/cc` (or `/command-center`), `deploy-ready` or `deploy-run`: the session tracker stamps `cc_at` on
-it (a bare view or `set` never does), the requester itself is skipped, and it must be alive in
-`~/.claude/sessions/<pid>.json` (`CLAUDE_SESSIONS_DIR`), whose `name` is the SendMessage address. Each request is
-a line in `<tracker>/deploys/requests.jsonl` (`{id, ts, session, prompt, note, state, verify, proof_cost, target}`; the
+required (exit 2 without them). CC40: it always prints `queued: the owner reads /cc; send nothing`: no recipient
+session (the CC20 `send to:` target, chosen by `cc_at`, named the wrong session three times on 11-14), and the verdict
+comes back to the requester's inbox. Each request is
+a line in `<tracker>/deploys/requests.jsonl` (`{id, ts, session, prompt, note, state, verify, proof_cost, kind}`; the
 session from `CLAUDE_SESSION_ID` / `CLAUDE_CODE_SESSION_ID`). Its row in Needs you and `requests` reads `verify PASS ·
 proof 0.05 cr`; under the Needs you heading (terminal and page) and in `deploy-ready` the queued requests' total reads
 `proofs: 4, 0.05 credits in all` (`, N without a cost` for requests from before CC20). `deploy-ready --answer <id>` also
 prints that request's verify and proof cost. States: `open` → `answered` → `held` | `done`; a request for a held
 prompt starts `held`. `requests` lists every request not done (`--all` adds done). `deploy-ready --answer <id>` records
-its verdict on the request (`verdict`, `answered_at`, `answered_by`) and prints `request <id> answered: …` to send back.
+its verdict on the request (`verdict`, `answered_at`, `answered_by`), prints `request <id> answered: …` and writes it
+to the requester's inbox (CC40).
 A real `deploy-run` marks the requests of every prompt it set deployed `done` with its deploy id; a dry run changes
 nothing. A request still open or answered whose prompt is now `deployed` or `done` is stale (CC18): `requests` marks it
 `stale (prompt deployed)`, Needs you and its header count leave it out, and `requests --close-stale` or `deploy-check
@@ -516,13 +514,13 @@ external asset; light and dark; one column under 520 px.
 - **Names.** `Tell:` lines (deploy-run, deploy-check `--apply`, the restart window) name each session as SendMessage
   reaches it: its Claude Code name (`~/.claude/sessions/*.json`), else the tracker's `name`, else `[sid8]`.
 - **Owed proofs are recorded.** After `deploy-run` and `deploy-check --apply`, each prompt that run set `deployed`
-  whose holder is not live gets `proof_owed: <its deployed time>` (once, one docs commit), and the Tell line says
-  `(no live session: proof_owed recorded)`. `/cc` (terminal and `--html`) lists each one under **Proofs owed** with its
+  gets `proof_owed: <its deployed time>` (once, one docs commit; CC40: live holder or not), and the Tell line says
+  `(no live session: proof_owed recorded)` when its holder is gone. `/cc` (terminal and `--html`) lists each one under **Proofs owed** with its
   age in days and what it owes; `set … done` (or any closed status) clears the key.
 - **Liveness.** A tracker session that has not ended is live while its pid in `~/.claude/sessions` is alive, even
   past the 2 h `last_seen` cutoff (L16's holder waited on the owner and was counted dead).
-- **Holder.** `request` sends to `prompts.deploy_coordinator` (a session name) when it is set, live and not the
-  requester; else the newest live `/cc` user. The requester is the env var's session and every session whose pid is
+- **Holder.** (Until CC40) `request` sent to `prompts.deploy_coordinator` (a session name) when it is set, live and
+  not the requester; else the newest live `/cc` user. `request` no longer names one; `cc_holder` stays for CC42. The requester is the env var's session and every session whose pid is
   an ancestor of the process (`prompt_ready.own_session_ids`).
 - **Stage times.** Every status write adds `stages: {<status>: <iso>}` beside `updated`, keeping earlier stages.
 - **Window length.** The restart window lasts Σ each step's expected time + 10 min, at least 15; a step's expected
@@ -890,6 +888,40 @@ file open (done, deployed, superseded and skipped prompts name no holder).
   `31 stalled (7 ended)` and `work`'s Stalled heading `7 holders ended > 1 d: tidy names them`. Nothing releases a claim or touches a
   worktree: a session (`claim … --session <yours>`) or the owner acts.
 
+## The session inbox (CC40, 2026-11-14)
+
+Every `Tell:` line, request verdict and restart-window notice used to be only printed: a model had to SendMessage
+each one to a session name that changes (`formerNames`), and it landed only when the recipient's turn ended, so a
+session that was mid-turn, renamed or ended missed it (11-14: `request` named the wrong session three times). The
+commands now write the recipient's inbox themselves; SendMessage is an optional nudge.
+
+- **Store.** `<tracker>/inbox/<session id>.jsonl` (`scripts/prompt_inbox.py`), one JSON object per message: `id, at,
+  from, kind, ref, text, read_at`. Addressed by session id only. Every write takes the inbox's own `flock` and
+  rewrites the file atomically (tmp + replace); read messages older than 14 days are pruned on write.
+- **Senders.** `deploy-run` (`window`: restart window open, deploy done, deploy stopped, to every other live session;
+  `proof`: each shipped prompt's holder, live or not), `deploy-check --apply` (`proof`), `deploy-ready --answer`
+  (`request`: the verdict, to the requester), `hold` / `unhold` (`hold`: the prompt's holder and its requesters),
+  `claim --session <other>` (`claim`) and `set` on a prompt another session holds (`status`). A command never writes
+  its own session's inbox. The printed `Tell:` line stays and ends `(delivered to inbox)` when it was written.
+- **Readers.** UserPromptSubmit prints the unread messages (context), and SessionStart adds them to
+  `additionalContext` on startup, resume and clear: at most 10, newest last, then `+N more: command_center.py inbox
+  --mine`; all are marked read. PreToolUse (Bash) adds only unread `window` messages, mid-turn, as
+  `hookSpecificOutput.additionalContext` (never a permission decision). Every reader is fail-open: an unreadable or
+  corrupt inbox prints nothing and never blocks a prompt or a tool call.
+- **`inbox --mine [--json]`** lists this session's messages, read or not (and marks them read). `inbox` alone is still
+  the owner's open asks.
+- **Proof owed for every shipped prompt.** `deploy-run` and `deploy-check --apply` record `proof_owed` on each prompt
+  they set deployed, whether its holder is live or not, and the holder's inbox gets the proof line.
+- **Requests need no recipient.** `request` always queues and prints `queued`; it names no session and stores no
+  `target` (`cc_holder` stays for CC42's coordinator setting; `cc_at` is unchanged). `deploy-ready --answer <id>`
+  writes the verdict to the requester's inbox.
+- **Follow-up requests.** `request … --kind follow-up` (default `deploy`) is an ops step `deploy-run` cannot do (a
+  unit install). `set … deployed|done`, `--close-stale`, `deploy-check --apply` and `deploy-run` never close one, and
+  it is not part of the restart plan; `deploy-plan` lists open ones under "Follow-up steps (by hand)". Only `requests
+  --close <id> --owner "<words>" --proof "<what proves the step>"` closes it (11-14: L33's unit-install request
+  20261114T094113-bbbf was closed by `set … deployed` before the install). `requests --reopen <id>` turns a done
+  request back to open (its close is kept as `reopened_from`).
+
 ## What the hooks do
 
 - **Claim.** On any message that names a prompt file while the session holds no prompt (CC8: not only the first; a
@@ -925,7 +957,8 @@ file open (done, deployed, superseded and skipped prompts name no holder).
   `systemctl is-active` lets it through (logged). Otherwise (CC20 wording): "Queue a request: run
   `command_center.py request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits>` (it prints the request
   id and `send to: <session>`), then SendMessage that session `deploy request <module>/<ID> <request id>` (it answers
-  with `deploy-ready`), or send nothing when it prints `queued`."
+  with `deploy-ready`), or send nothing when it prints `queued`." (CC40: `request` always prints `queued`; the verdict
+  comes to the requester's inbox.)
 - **Verify gate** (owner 11-01, on whenever `board_gate.repo` is set). The same restarts, plus
   `command_center.py deploy-run` without `--dry-run` (it restarts units from Python, out of the hook's sight), are
   stopped while a `board_gate.code_paths` file changed on `board_gate.branch` since the newest record in

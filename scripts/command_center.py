@@ -317,15 +317,28 @@ def stale_requests(view: View) -> dict[str, str]:
     out = {}
     for r in view.requests:
         st = status.get(str(r.get("prompt") or "").lower())
-        if r.get("state") in ("open", "answered") and st in ("deployed", "done"):
+        if r.get("state") in ("open", "answered") and st in ("deployed", "done") and not is_follow_up(r):
             out[r["id"]] = st
     return out
 
 
+def is_follow_up(r: dict[str, Any]) -> bool:
+    """CC40 Do 7: an ops step ``deploy-run`` cannot do (a unit install); only ``requests --close`` closes one."""
+    return r.get("kind") == "follow-up"
+
+
 def open_requests(view: View) -> list[dict[str, Any]]:
-    """The deploy requests still waiting on the owner: open and not stale, oldest first."""
+    """The deploy requests still waiting on the owner: open and not stale, oldest first (a follow-up is no restart:
+    ``follow_ups`` lists those)."""
     stale = stale_requests(view)
-    return [r for r in view.requests if r.get("state") == "open" and r["id"] not in stale]
+    return [r for r in view.requests if r.get("state") == "open" and r["id"] not in stale and not is_follow_up(r)]
+
+
+def follow_ups() -> list[dict[str, Any]]:
+    """CC40 Do 7: the open follow-up requests (hand steps), oldest first."""
+    import prompt_requests as pq
+
+    return [r for r in pq.load() if is_follow_up(r) and r.get("state") not in pq.CLOSED]
 
 
 ANSWER_STALE_S = 86400  # CC37 Do 3: an answered request this old was never run
@@ -689,6 +702,27 @@ def who(sid: str, names: dict[str, str], by_sid: dict[str, dict[str, Any]]) -> s
     return names.get(sid) or str((by_sid.get(sid) or {}).get("name") or "") or f"[{sid[:8]}]"
 
 
+def notify(sid: str | None, kind: str, text: str, ref: str | None = None) -> bool:
+    """CC40: write one message into ``sid``'s inbox (by session id: a rename never loses it). False, and nothing
+    written, for no session, this process's own session, or a write that failed (the printed line still stands)."""
+    import prompt_inbox as pin
+    import prompt_ready as pr
+
+    sid = str(sid or "")
+    if not sid:
+        return False
+    try:
+        if sid in pr.own_session_ids():
+            return False
+        pin.send(sid, kind, text, ref=ref, frm=pr.own_session() or "command_center")
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+DELIVERED = " (delivered to inbox)"
+
+
 def cc_holder(view: View, exclude: str | None) -> dict[str, str] | None:
     """CC20 Do 1: the live session that holds /cc: the newest to run /cc, ``deploy-ready`` or ``deploy-run``
     (``cc_at``, set by the session tracker), alive and addressable, never the requester. None: nobody holds it.
@@ -723,7 +757,7 @@ def close_stale(view: View, ref: str | None = None, status: str | None = None) -
 
     if ref is not None:
         done = pq.update(lambda r: str(r.get("prompt") or "").lower() == ref.lower()
-                         and r.get("state") in ("open", "answered"),
+                         and r.get("state") in ("open", "answered") and not is_follow_up(r),
                          {"state": "done", "deploy": f"by set {status}", "done_at": _iso(time.time())})
         if done:
             print("deploy requests closed by `set`: " + ", ".join(f"{r['id']} ({r.get('prompt')})" for r in done))
@@ -1381,6 +1415,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
         if moved:
             print(f"moved to {moved[-2]}")
         print(f"{p.module} {p.id or p.name}: {p.status} → {args.status}")
+        notify(str(p.meta.get("session_id") or ""), "status", f"{ref_of(p)}: {p.status} → {args.status}, set by "
+               f"{(own_sid() or 'a command')[:8]}" + (f" (proof: {args.proof})" if args.proof else ""), ref=ref_of(p))
         sha = commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} → {args.status}",
                             args.no_commit)
         owed = dict((before or {}).get("owed") or {})  # an older write's unfinished tail is carried, never dropped
@@ -1738,6 +1774,8 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
     if p.status in pc.TAKEOVER:
         rc = take_over(view, p, sid, live, args.no_commit, rerun_line(args))
         if rc == 0:
+            notify(sid, "claim", f"{ref_of(p)} ({p.status}) taken over for this session by {(own_sid() or 'a command')[:8]}",
+                   ref=ref_of(p))
             warn_second_claim(view, p, sid)
             tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
         return rc
@@ -1756,6 +1794,8 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
                             f"docs(prompts): {p.module} {p.id or p.name} running ({sid[:8]}, by hand)", args.no_commit)
         print(f"written: {new_rel} {prev} → running ({sid[:8]}) {_sha_word(sha, args.no_commit)}", flush=True)
         tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
+    notify(sid, "claim", f"{ref_of(p)} claimed for this session ({prev} → running) by {(own_sid() or 'a command')[:8]}",
+           ref=ref_of(p))
     warn_second_claim(view, p, sid)
     tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
     return 0
@@ -2472,13 +2512,19 @@ def apply_live(view: View, results: list[dict[str, Any]], no_commit: bool) -> li
     return [e["rel"] for e in ready]
 
 
-def _live_others(view: View) -> list[str]:
-    """Every live session but this one, by the name SendMessage reaches (CC26 Do 1)."""
+def _live_others(view: View) -> list[tuple[str, str]]:
+    """Every live session but this one: (session id, the name SendMessage reaches) (CC26 Do 1, CC40)."""
     own = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     live = view.live
     by_sid = {str(s["session_id"]): s for s in view.sessions}
     names = session_names(view)
-    return [who(s, names, by_sid) for s in sorted(live) if not (own and s.startswith(own[:8]))]
+    return [(s, who(s, names, by_sid)) for s in sorted(live) if not (own and s.startswith(own[:8]))]
+
+
+def tell_all(view: View, text: str) -> None:
+    """CC40: ``text`` into every other live session's inbox (``kind: window``), and its Tell: line printed."""
+    for sid, name in _live_others(view):
+        print(f"Tell: {name} · {text}" + (DELIVERED if notify(sid, "window", text) else ""))
 
 
 WINDOW_MIN_M, WINDOW_PAD_M, STEP_DEFAULT_S, STEP_HISTORY = 15, 10, 180, 5
@@ -2527,8 +2573,7 @@ def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WIND
         print(f"restart window NOT opened ({e}): landings are not held during this run", file=sys.stderr)
         return None
     print(f"restart window open until {until:%H:%M} ({path}): code commits and merges to main are refused, docs pass")
-    for who in _live_others(view):
-        print(f"Tell: {who} · restart window open until {until:%H:%M}: no code commits to main until 'deploy done'")
+    tell_all(view, f"restart window open until {until:%H:%M}: no code commits to main until 'deploy done'")
     return path
 
 
@@ -2544,13 +2589,13 @@ def close_window(view: View, path: str | None, done: bool, word: str | None = No
         print(f"restart window NOT removed ({e}): remove {path} by hand; it expires by itself", file=sys.stderr)
     word = word or ("deploy done" if done else "deploy stopped (a step failed); window closed")
     print("")
-    for who in _live_others(view):
-        print(f"Tell: {who} · {word}: commits to main are open again")
+    tell_all(view, f"{word}: commits to main are open again")
 
 
 def tell_lines(view: View, rels: list[str]) -> list[str]:
-    """Who to tell that their prompt is live, and what proof it owes: the session in its frontmatter, if live.
-    The /cc session sends each line with SendMessage (CC9: peers asked "is it live?" by hand)."""
+    """Who to tell that their prompt is live, and what proof it owes: the session in its frontmatter (CC9). CC40: the
+    line is written into that session's inbox, live or not, so a mid-turn, renamed or ended session reads it at its
+    next prompt; SendMessage is only a nudge."""
     import prompt_plan as pp
 
     live = view.live
@@ -2566,20 +2611,20 @@ def tell_lines(view: View, rels: list[str]) -> list[str]:
         owes = pp.proof_row(p)["proof"] or "(no proof: line)"
         ref = f"{p.module}/{p.id or p.name}"
         to = who(sid, names, by_sid) if sid and sid in live else "(no live session: proof_owed recorded)"
-        out.append(f"Tell: {to} · {ref} · owes: {owes}")
+        sent = notify(sid, "proof", f"{ref} is deployed (live); proof owed: {owes}. When it passes: "
+                      f"command_center.py set {ref} done --close", ref=ref)
+        out.append(f"Tell: {to} · {ref} · owes: {owes}" + (DELIVERED if sent else ""))
     return out
 
 
 def mark_proof_owed(view: View, rels: list[str], no_commit: bool) -> list[str]:
-    """CC26 Do 2: each of ``rels`` (the prompts a deploy just set deployed) whose holder is not live gets
-    ``proof_owed: <when it deployed>`` (once), so its proof is listed in /cc until ``set … done``, not printed once
-    and lost (L16, L19B 11-09). One commit; the rels it marked."""
-    live = view.live
+    """CC26 Do 2: each of ``rels`` (the prompts a deploy just set deployed) gets ``proof_owed: <when it deployed>``
+    (once), so its proof is listed in /cc until ``set … done``, not printed once and lost (L16, L19B 11-09). CC40: live
+    holder or not (the relay was the only record for a live one). One commit; the rels it marked."""
     wanted = set(rels)
     marked: list[str] = []
     for p in view.prompts:
-        if p.rel not in wanted or p.status != "deployed" or p.meta.get("proof_owed") \
-                or str(p.meta.get("session_id") or "") in live:
+        if p.rel not in wanted or p.status != "deployed" or p.meta.get("proof_owed"):
             continue
         stages = p.meta.get("stages") if isinstance(p.meta.get("stages"), dict) else {}
         when = next((str(v) for v in (p.meta.get("deployed"), stages.get("deployed"))
@@ -2589,10 +2634,10 @@ def mark_proof_owed(view: View, rels: list[str], no_commit: bool) -> list[str]:
         if meta is not None:
             marked.append(p.rel)
     if marked:
-        print("proof_owed recorded (no live session to tell): "
+        print("proof_owed recorded: "
               + ", ".join(f"{p.module}/{p.id or p.name}" for p in view.prompts if p.rel in marked))
         mods = list(dict.fromkeys(p.module for p in view.prompts if p.rel in marked))
-        commit_change(view, mods, marked, f"docs(prompts): proof owed, no live session ({len(marked)})", no_commit)
+        commit_change(view, mods, marked, f"docs(prompts): proof owed ({len(marked)})", no_commit)
     return marked
 
 
@@ -2639,9 +2684,47 @@ INBOX_GROUPS = (("decision", "Decisions"), ("deploy-ok", "Deploy OKs"), ("depend
                 "another prompt)"), ("proof", "Proofs (session work)"))
 
 
+def own_sid() -> str | None:
+    """This process's session: the env var's, else the one Claude Code session it runs under."""
+    import prompt_ready as pr
+
+    own = pr.own_session()
+    if own:
+        return own
+    try:
+        ids = sorted(pr.own_session_ids())
+    except OSError:
+        return None
+    return ids[0] if len(ids) == 1 else None
+
+
+def inbox_mine(args: argparse.Namespace) -> int:
+    """CC40 Do 4: this session's inbox, oldest first, read or not; the unread ones are marked read."""
+    import prompt_inbox as pin
+
+    sid = own_sid()
+    if not sid:
+        print("inbox --mine: no session (CLAUDE_SESSION_ID unset and no Claude Code session above this process)",
+              file=sys.stderr)
+        return 2
+    rows = pin.load(sid)
+    if args.json:
+        print(json.dumps({"session": sid, "messages": rows}, indent=1, default=str))
+    else:
+        print(f"Inbox of {sid[:8]} · {len(rows)} messages, oldest first")
+        for r in rows:
+            print(f"  {'unread' if not r.get('read_at') else 'read  '} {r.get('at')} {r.get('kind')}: {r.get('text')}")
+        if not rows:
+            print("  none")
+    pin.mark_read(sid, [r["id"] for r in rows if not r.get("read_at")])
+    return 0
+
+
 def cmd_inbox(view: View, args: argparse.Namespace) -> int:
     """Every open owner ask, by kind (CC18 Do 3), oldest first in each; a deploy OK on a deployed prompt was answered
-    by that deploy and is listed last with the line that clears it."""
+    by that deploy and is listed last with the line that clears it. ``--mine`` (CC40): this session's own messages."""
+    if getattr(args, "mine", False):
+        return inbox_mine(args)
     asks = []
     for p in view.prompts:
         ask = owner_ask(p)
@@ -2757,7 +2840,8 @@ def cmd_deploy_plan(view: View, args: argparse.Namespace) -> int:
     plan, umap, prod, query = got
     head = ", ".join(prod or [])
     if args.json:
-        print(json.dumps({"now": _iso(view.now), "prod_revision": head or None, **plan}, indent=1, default=str))
+        print(json.dumps({"now": _iso(view.now), "prod_revision": head or None, **plan, "follow_ups": follow_ups()},
+                         indent=1, default=str))
         return 0
     lines = [f"Deploy plan · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(plan['prompts'])} prompts to ship "
              "· it prints, it runs nothing"]
@@ -2777,6 +2861,11 @@ def cmd_deploy_plan(view: View, args: argparse.Namespace) -> int:
         lines.append("  none: every needed unit already runs these commits")
     lines += ["", f"Then: python3 {Path(__file__).resolve()} deploy-check --apply, and the proofs owed:"]
     lines += [_proof_line(r) for r in plan["proofs"]] or ["  none"]
+    fus = follow_ups()
+    if fus:  # CC40 Do 7: the hand steps next to the restarts
+        lines += ["", "Follow-up steps (by hand: deploy-run cannot do them; `requests --close <id> --owner … --proof …`)"]
+        lines += [f"  {r['id']}  {r.get('prompt')} · {r.get('state')}" + (f" · {r['note']}" if r.get("note") else "")
+                  for r in fus]
     print("\n".join(lines))
     return 0
 
@@ -2821,6 +2910,9 @@ def cmd_deploy_ready(view: View, args: argparse.Namespace) -> int:
     ok, waits = pr.verdict(checks)
     gap = _verify_gap(view, checks)
     answer = answer_request(view, args.answer, "OK" if ok else "WAIT: " + "; ".join(waits)) if args.answer else None
+    if answer and asker:  # CC40 Do 5: the verdict reaches the requester without a relay
+        notify(str(asker), "request", f"request {answer['id']} {answer.get('prompt')}: {answer.get('verdict')}",
+               ref=str(answer.get("prompt") or ""))
     if args.json:
         print(json.dumps({"now": _iso(view.now), "verdict": "OK" if ok else "WAIT", "waits": waits, "checks": checks,
                           "verify_gap": gap, "prod_revision": ", ".join(prod or []) or None, "plan": plan,
@@ -2942,7 +3034,7 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         print("\n".join(["", *prun.dry_run_lines(plan, umap)]))
         if plan["steps"]:
             print(f"\nrestart window would be {window_minutes(plan)} min; would tell: "
-                  + (", ".join(_live_others(view)) or "nobody (no other live session)"))
+                  + (", ".join(n for _, n in _live_others(view)) or "nobody (no other live session)"))
             if sbx:
                 print(f"would take the sandbox lock {sbx} if free (now {sbx_now}); if held, restart anyway with the "
                       "memory floor checked before each step")
@@ -3391,6 +3483,10 @@ def cmd_hold(view: View, args: argparse.Namespace) -> int:
     ref = f"{p.module}/{p.id or p.name}"
     states, to = (("open", "answered"), "held") if holding else (("held",), "open")
     moved = pq.update(lambda r: r.get("prompt") == ref and r.get("state") in states, {"state": to})
+    said = f'{ref} held by the owner ("{quote}"): deploy-ready and deploy-run skip it' if holding \
+        else f"{ref} unheld by the owner: it can ship again"
+    for sid in dict.fromkeys([str(p.meta.get("session_id") or ""), *(str(r.get("session") or "") for r in moved)]):
+        notify(sid, "hold", said, ref=ref)
     print(f'{p.module} {p.id or p.name}: ' + (f'held by the owner ("{quote}")' if holding else "unheld")
           + (f"; {len(moved)} deploy requests → {to}" if moved else ""))
     commit_change(view, [p.module], [p.rel], f"docs(prompts): {p.module} {p.id or p.name} "
@@ -3418,10 +3514,9 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
         print(e, file=sys.stderr)
         return 2
     me = pr.own_session()
-    target = cc_holder(view, me)
     with signals_held():  # CC35 Do 2: the queued row first, the verify gap and the page after
         row = pq.add(f"{p.module}/{p.id or p.name}", args.note, me, view.now,
-                     verify=args.verify, proof_cost=args.proof_cost, target=target)
+                     verify=args.verify, proof_cost=args.proof_cost, kind=args.kind)
         quote = pr.hold_quote(p.meta)
         if quote is not None:
             row = pq.update(lambda r: r["id"] == row["id"], {"state": "held"})[0]
@@ -3429,11 +3524,10 @@ def cmd_request(view: View, args: argparse.Namespace) -> int:
         tail_start(f"request {row['id']}", None)
     print(f"request {row['id']}: {row['prompt']} ({p.status}) {row['state']} · {request_facts(row)}"
           + (f'; held by the owner ("{quote}")' if quote is not None else ""))
-    if target:  # CC20 Do 1: one target, never whichever session happens to be open
-        print(f"send to: {target['name']} (session {target['session'][:8]})")
-        print(f'SendMessage it: "deploy request {row["prompt"]} {row["id"]}"')
-    else:
-        print("queued: the owner reads /cc (no live session holds it; send nothing)")
+    # CC40 Do 5: no recipient session: /cc lists the queue, and deploy-ready --answer writes the verdict to your inbox
+    print("queued: the owner reads /cc; send nothing (the verdict comes to this session's inbox)"
+          + ("; a follow-up: `set … deployed` never closes it, `requests --close <id> --owner … --proof …` does"
+             if args.kind == "follow-up" else ""))
     if args.verify != "PASS":
         tail_step("verify-gap", lambda: print_verify_gap(view), say_done=False)
     return 0
@@ -3458,7 +3552,9 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
             print("no stale deploy requests")
         return 0
     if args.close:
-        return close_request(view, args.close, args.owner)
+        return close_request(view, args.close, args.owner, args.proof)
+    if args.reopen:
+        return reopen_request(args.reopen)
     stale = stale_requests(view)
     rows = [r for r in pq.load() if args.all or r.get("state") not in pq.CLOSED]
     if args.json:
@@ -3481,9 +3577,10 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
-def close_request(view: View, rid: str, owner: str | None) -> int:
+def close_request(view: View, rid: str, owner: str | None, proof: str | None = None) -> int:
     """CC37 Do 3: ``requests --close <id> --owner "<words>"``: one request → done, quoting the owner in this session.
-    Never without the words; an unknown id or one already done changes nothing."""
+    Never without the words; an unknown id or one already done changes nothing. CC40: a follow-up also needs
+    ``--proof "<what proves the step>"``."""
     import prompt_requests as pq
 
     words = (owner or "").strip()
@@ -3495,9 +3592,31 @@ def close_request(view: View, rid: str, owner: str | None) -> int:
     if row is None or row.get("state") in pq.CLOSED:
         print(f"request {rid}: " + ("no such request" if row is None else "already done"), file=sys.stderr)
         return 2
+    step_proof = (proof or "").strip()
+    if is_follow_up(row) and not step_proof:
+        print(f'request {rid} is a follow-up ({row.get("note") or "a hand step"}): --close needs --proof "<what proves '
+              'the step>"', file=sys.stderr)
+        return 2
     pq.update(lambda r: r["id"] == rid and r.get("state") not in pq.CLOSED,
-              {"state": "done", "deploy": "closed by owner", "owner": words, "done_at": _iso(time.time())})
+              {"state": "done", "deploy": "closed by owner", "owner": words, "done_at": _iso(time.time()),
+               **({"proof": step_proof} if step_proof else {})})
     print(f"written: request {rid} ({row.get('prompt')}) {row.get('state')} → done, closed by the owner (\"{words}\")")
+    return 0
+
+
+def reopen_request(rid: str) -> int:
+    """CC40 Do 7: ``requests --reopen <id>``: a done request → open again (its close is kept as ``reopened_from``)."""
+    import prompt_requests as pq
+
+    row = next((r for r in pq.load() if r["id"] == rid), None)
+    if row is None or row.get("state") not in pq.CLOSED:
+        print(f"request {rid}: " + ("no such request" if row is None else f"is {row.get('state')}, not done"),
+              file=sys.stderr)
+        return 2
+    was = {k: row.get(k) for k in ("deploy", "done_at", "owner", "proof") if row.get(k)}
+    pq.update(lambda r: r["id"] == rid, {"state": "open", "deploy": None, "done_at": None, "reopened_from": was,
+                                         "reopened_at": _iso(time.time())})
+    print(f"written: request {rid} ({row.get('prompt')}) done → open")
     return 0
 
 
@@ -3521,7 +3640,7 @@ def close_requests(view: View, rels: list[str], deploy_id: str | None) -> None:
     refs = {f"{p.module}/{p.id or p.name}" for p in (by_rel.get(r) for r in rels) if p is not None}
     if not refs:
         return
-    done = pq.update(lambda r: r.get("prompt") in refs and r.get("state") not in pq.CLOSED,
+    done = pq.update(lambda r: r.get("prompt") in refs and r.get("state") not in pq.CLOSED and not is_follow_up(r),
                      {"state": "done", "deploy": deploy_id, "done_at": _iso(time.time())})
     if done:
         print(f"deploy requests done: {', '.join(r['id'] + ' (' + str(r['prompt']) + ')' for r in done)}")
@@ -3668,6 +3787,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         pl = sub.add_parser(name, help=text)
         pl.add_argument("--module")
         pl.add_argument("--json", action="store_true")
+        if name == "inbox":  # CC40 Do 4
+            pl.add_argument("--mine", action="store_true", help="this session's own messages (the commands' Tell: lines)")
         if name == "proofs":  # CC37 Do 4
             pl.add_argument("--legacy", action="store_true", help="only the prompts deployed before proofs were tracked")
             pl.add_argument("--close", action="store_true", help="with --legacy: set each done; needs --owner-ok")
@@ -3710,7 +3831,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     uh = sub.add_parser("unhold", help="remove the owner's hold (only on the owner's word)")
     uh.add_argument("ref", help="module/ID, ID or file name")
     uh.add_argument("--no-commit", action="store_true")
-    rq = sub.add_parser("request", help="ask the /cc session for a deploy of a prompt (then message the session it names)")
+    rq = sub.add_parser("request", help="queue a deploy request for a prompt (CC40: no recipient; the verdict comes to your inbox)")
     rq.add_argument("ref", help="module/ID, ID or file name")
     rq.add_argument("--note", help="what you need (units, timing)")
     rq.add_argument("--verify", required=True, choices=("PASS", "none", "diff-only"),
@@ -3718,6 +3839,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     rq.add_argument("--proof-cost", required=True, type=_credits, metavar="CREDITS",
                     help="this deploy's live proof, in credits (0 allowed; a separate build or run needs its own "
                          "owner OK, so it is not this cost) (CC20, CC36)")
+    rq.add_argument("--kind", choices=("deploy", "follow-up"), default="deploy",
+                    help="follow-up: an ops step deploy-run cannot do (a unit install); `set` never closes it (CC40)")
     rs = sub.add_parser("requests", help="the deploy requests: open, answered, held (--all: done too)")
     rs.add_argument("--all", action="store_true")
     rs.add_argument("--json", action="store_true")
@@ -3725,6 +3848,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                     help="close every open/answered request whose prompt is deployed or done (state done, deploy: by status)")
     rs.add_argument("--close", metavar="ID", help="close this one request (state done); needs --owner (CC37)")
     rs.add_argument("--owner", metavar="WORDS", help="with --close: the owner's words in this session (CC37)")
+    rs.add_argument("--proof", metavar="TEXT", help="with --close on a follow-up: what proves the step (CC40)")
+    rs.add_argument("--reopen", metavar="ID", help="a done request → open again (CC40)")
     pp = sub.add_parser("prompts", help="full paths of the prompts filed in Pending/ or Completed/; 1 if any is misfiled")
     pp.add_argument("folder", choices=("pending", "completed"))
     pp.add_argument("--module")

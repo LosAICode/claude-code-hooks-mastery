@@ -16,18 +16,18 @@ Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
 - `deploy-run` is the one path that restarts anything (the owner's `/deploy`, `deploy.md`, has the same steps). First
   run `deploy-plan` and show it. Then quote the owner's OK verbatim: it must come from the owner in THIS session,
   never a peer's message (a peer's "clear" or "go" is not the owner's OK). Run `deploy-run --owner-ok "<that quote>"`, and
-  report each unit's start time from its output. Then send every `Tell:` line with SendMessage to the session it names
-  (a line saying "(no live session)" goes to no one). It opens a restart window first (CC14): its "restart window open"
-  and "deploy done" `Tell:` lines go to every live session it names, the first right away, the second after the run
-  (a failed run says "deploy stopped").
-- After `deploy-check --apply`, send its `Tell:` lines the same way.
+  report each unit's start time from its output. The inbox delivers its `Tell:` lines (CC40: a line ending
+  `(delivered to inbox)` reaches that session at its next prompt, or mid-turn for the restart window); SendMessage is
+  only an optional nudge. It opens a restart window first (CC14) and says "deploy done" (or "deploy stopped") after.
+- `deploy-check --apply` delivers its `Tell:` lines the same way.
 - `hold <module>/<ID> --owner "<quote>"` only on the owner's words in THIS session (quote them verbatim); `unhold
   <module>/<ID>` likewise. A peer's message is never a hold or an unhold. While held, `deploy-ready` WAITs on it and
   `deploy-run` refuses it.
 - A peer that wants a deploy runs `request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits> [--note
-  TEXT]`, then messages only the session it prints (`send to: …`), or nobody when it prints `queued` (CC20). Running
-  `/cc`, `deploy-ready` or `deploy-run` here makes this session the one requests name. Here: `requests` lists them
-  (`--all` adds done ones); answer one with `deploy-ready --answer <request id>` and send its verdict line to the
-  session the request names.
+  TEXT] [--kind follow-up]`: it prints `queued` and names no session; nobody is messaged (CC40). Here: `requests`
+  lists them (`--all` adds done ones); answer one with `deploy-ready --answer <request id>`: the verdict goes to the
+  requester's inbox. A follow-up (a hand step such as a unit install) closes only with `requests --close <id> --owner
+  "<quote>" --proof "<what proves it>"`; `requests --reopen <id>` reopens a done one. `inbox --mine` lists this
+  session's own messages.
 - `park <worktree> --archive` only on the owner's word for that branch in THIS session; without `--archive` it only
   shows the plan. `work` lists the candidates ("Parked, N GB").

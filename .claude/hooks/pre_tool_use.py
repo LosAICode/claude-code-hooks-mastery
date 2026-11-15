@@ -127,6 +127,19 @@ def large_whole_file_read(tool_name, tool_input):
         return 0
     return size if size > LARGE_READ_BYTES else 0
 
+def inbox_text(session_id, kinds=None):
+    """CC40: this session's unread inbox (scripts/prompt_inbox.py) as context text, marked read; "" on any error, so
+    the hook never fails or waits because of it."""
+    try:
+        scripts = str(Path(__file__).resolve().parent.parent.parent / "scripts")
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import prompt_inbox
+        return prompt_inbox.deliver(str(session_id or ""), kinds)
+    except Exception:
+        return ""
+
+
 def main():
     try:
         # Read JSON input from stdin
@@ -217,6 +230,12 @@ def main():
         # Write back to file with formatting
         with open(log_path, 'w') as f:
             json.dump(log_data, f, indent=2)
+
+        # CC40: a restart-window notice reaches a session mid-turn (other messages wait for its next prompt)
+        if tool_name == 'Bash':
+            window = inbox_text(input_data.get('session_id'), ("window",))
+            if window:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": window}}))
         
         sys.exit(0)
         

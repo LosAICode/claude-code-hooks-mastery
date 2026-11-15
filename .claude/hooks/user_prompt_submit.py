@@ -144,6 +144,19 @@ def validate_prompt(prompt):
     return True, None
 
 
+def inbox_text(session_id, kinds=None):
+    """CC40: this session's unread inbox (scripts/prompt_inbox.py) as context text, marked read; "" on any error, so
+    the hook never fails or waits because of it."""
+    try:
+        scripts = str(Path(__file__).resolve().parent.parent.parent / "scripts")
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import prompt_inbox
+        return prompt_inbox.deliver(str(session_id or ""), kinds)
+    except Exception:
+        return ""
+
+
 def main():
     try:
         # Parse command line arguments
@@ -184,6 +197,11 @@ def main():
         # CC24: a claim's plan-room warning; stdout at exit 0 is added to the session's context. Never refuses.
         if notice:
             print(notice)
+
+        # CC40: the command center's messages to this session (Tell: lines, verdicts, windows), once each
+        inbox = inbox_text(session_id)
+        if inbox:
+            print(inbox)
         
         # Success - prompt will be processed
         sys.exit(0)

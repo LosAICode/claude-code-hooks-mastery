@@ -166,6 +166,19 @@ def morning_summary(source):
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
+def inbox_text(session_id, kinds=None):
+    """CC40: this session's unread inbox (scripts/prompt_inbox.py) as context text, marked read; "" on any error, so
+    the hook never fails or waits because of it."""
+    try:
+        scripts = str(Path(__file__).resolve().parent.parent.parent / "scripts")
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import prompt_inbox
+        return prompt_inbox.deliver(str(session_id or ""), kinds)
+    except Exception:
+        return ""
+
+
 def main():
     try:
         # Parse command line arguments
@@ -188,10 +201,12 @@ def main():
         log_session_start(input_data)
         
         morning = morning_summary(source)
+        inbox = inbox_text(session_id)  # CC40: startup, resume and clear alike
 
         # Load development context if requested
-        if args.load_context or morning:
-            context = "\n\n".join(x for x in (load_development_context(source) if args.load_context else "", morning) if x)
+        if args.load_context or morning or inbox:
+            context = "\n\n".join(x for x in (load_development_context(source) if args.load_context else "", morning,
+                                               inbox) if x)
             if context:
                 # Using JSON output to add context
                 output = {

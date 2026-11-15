@@ -211,7 +211,7 @@ def test_cc_command_files_name_the_new_commands():
     assert a.split("---", 2)[2] == b.split("---", 2)[2]
     for word in ("hold", "unhold", "request", "requests", "--answer"):
         assert word in a
-    assert "then messages only the session it prints" in a  # CC20: never "the /cc session" in general
+    assert "names no session; nobody is messaged" in a  # CC40: the request queues; the verdict comes to the inbox
 
 
 # --- 5. the cross-prompt commit finding --------------------------------------------------------------------------
