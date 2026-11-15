@@ -66,7 +66,7 @@ def test_tell_lines_fall_back_to_the_id_in_brackets(box, names):
 def test_live_others_use_the_sendmessage_name(box, names):
     sessions(box, session(LIVE_SID, seen=1), session(OTHER, seen=1))
     names(OTHER, "assistants-lander")
-    assert set(cc._live_others(view())) == {"[aaaa1111]", "assistants-lander"}
+    assert set(cc._live_others(view())) == {(LIVE_SID, "[aaaa1111]"), (OTHER, "assistants-lander")}  # CC40: + sid
 
 
 # --- 2. owed proofs ------------------------------------------------------------------------------------------------
@@ -80,9 +80,9 @@ def test_a_deployed_prompt_with_no_live_holder_records_proof_owed(box, names):
     write_prompt(box, "agents/Agents-A5-X.md", {"id": "A5", "status": "deployed", "session_id": GONE})
     a3, a4, a5 = (f"docs/Prompts/agents/Agents-{i}-X.md" for i in ("A3", "A4", "A5"))
     marked = cc.mark_proof_owed(view(), [a3, a4], no_commit=True)  # A5: deployed earlier, not by this deploy
-    assert marked == [a3]
+    assert marked == [a3, a4]  # CC40: a live holder's prompt owes its proof too
     assert meta_of(box, a3)["proof_owed"] == "2026-10-28T16:00:00-04:00"
-    assert "proof_owed" not in meta_of(box, a4) and "proof_owed" not in meta_of(box, a5)
+    assert meta_of(box, a4)["proof_owed"] and "proof_owed" not in meta_of(box, a5)
     assert cc.mark_proof_owed(view(), [a3], no_commit=True) == []  # once only
 
 
