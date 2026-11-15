@@ -520,7 +520,8 @@ external asset; light and dark; one column under 520 px.
   `(no live session: proof_owed recorded)` when its holder is gone. `/cc` (terminal and `--html`) lists each one under **Proofs owed** with its
   age in days and what it owes; `set … done` (or any closed status) clears the key.
 - **Liveness.** A tracker session that has not ended is live while its pid in `~/.claude/sessions` is alive, even
-  past the 2 h `last_seen` cutoff (L16's holder waited on the owner and was counted dead).
+  past the 2 h `last_seen` cutoff (L16's holder waited on the owner and was counted dead). CC42: and a session whose
+  file names a dead or reused pid is not live at all (see the CC42 section).
 - **Holder.** (Until CC40) `request` sent to `prompts.deploy_coordinator` (a session name) when it is set, live and
   not the requester; else the newest live `/cc` user. `request` no longer names one; `cc_holder` stays for CC42. The requester is the env var's session and every session whose pid is
   an ancestor of the process (`prompt_ready.own_session_ids`).
@@ -957,10 +958,10 @@ commands now write the recipient's inbox themselves; SendMessage is an optional 
   another live session is skipped; a session learns its own trailer from its first subject-matched commit. Rejected
   commits go to the session's `skipped_commits` (last 20, with the reason). A command that only mentions `git commit`
   (in an echo or a grep) records nothing.
-- **Restart gate** (CC9, off until `prompts.deploy_coordinator` is set). A PreToolUse Bash hook stops
+- **Restart gate** (CC9, off until `prompts.deploy_coordinator` turns it on; CC42: on live as `{"mode": "command-center"}`). A PreToolUse Bash hook stops
   `scripts/restart_web.sh` and `systemctl restart|stop|start neurogenserver*` at the command word (top-level `restart_patterns`, beside `deploy_patterns`),
   so `systemctl show`/`status`/`is-active` and a mention in an argument pass. It lets the call through when the session
-  is the coordinator; when the restart's own segment sets `NEUROGEN_DEPLOY_RUN=<id>` and `deploys/<id>.json` has no
+  is the coordinator (`{"session": …}` only; in command-center mode no session is); when the restart's own segment sets `NEUROGEN_DEPLOY_RUN=<id>` and `deploys/<id>.json` has no
   `end`; when it sets `NEUROGEN_DEPLOY_OVERRIDE="<reason>"` (appended to `deploys/overrides.jsonl`); or when every unit
   it names is down (an outage restart is never stopped; `restart_web.sh` names the three web units). An error reading
   `systemctl is-active` lets it through (logged). Otherwise (CC20 wording): "Queue a request: run
@@ -1007,11 +1008,10 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `sync_lock`, `sync_every_hours` | an auto-commit daemon's lock file and cadence; `migrate` refuses to run near it |
 | `unit_map`, `main_branch` | `deploy-check`: the project's path → unit map (repo-relative JSON) and the branch it lands on (default `main`) |
 | `status_board` | `board-check`: the hand-written Status Board (repo-relative) |
-| `deploy_coordinator` | `{"session": "<id or ≥8-char prefix>"}`: the `/cc` session whose restarts pass the restart gate; unset = the gate is off |
+| `deploy_coordinator` | (CC42, one shape, read by `prompt_center.deploy_coordinator` for both the restart gate and `cc_holder`) `{"mode": "command-center"}`: the gate is on and no session is exempt (restarts go through `deploy-run`; the live setting since 2026-11-15); `{"session": "<id or ≥8-char prefix>"}`: the gate is on, that session is exempt and holds /cc while live; a plain string (before CC42: a session name) is matched by name in `cc_holder` only, the gate stays off; unset = the gate is off. Off switch: remove the key (`config.json.bak-cc42-*` beside the config is the pre-CC42 copy) |
 | `repos` | (CC11) other repos a prompt's `commits:` may name: `[{"name", "path", "live_at_merge", "branch"}]` (see Commits in a second repo) |
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
-| `deploy_coordinator` | (CC26) the session name `request` sends deploy requests to while it is live; unset = the newest live `/cc` user |
 | `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
@@ -1046,7 +1046,7 @@ rebuilt `stages` and `commits` from an empty map. Now:
   session exit 2, write nothing and name the holder. `--force "<why>"` goes through: `YYYY-MM-DD: forced by <sid8>
   over <holder8>: <why>` goes into the notes (with the claim itself, for `claim`), and the holder's inbox gets a
   `forced` message. A refused attempt tells the holder nothing. A prompt with no live holder is settable by anyone.
-  The holder test is `prompt_center.live_holder(meta, live, me)` (CC42 swaps in its liveness rule there).
+  The holder test is `prompt_center.live_holder(meta, live, me)`; `live` is `view.live`, CC42's `is_live` rule.
 - **Locks.** The Pending/Completed move runs inside the prompt's lock (`set_status(place_it=True)`; `place()` takes it
   itself); `_moved.json` is read, merged and replaced under its own lock; the restart-window file under
   `<window>.lock`; the landing cache's `save` under `<cache>.lock`; the worktree-name hook's session-file write under the
@@ -1056,3 +1056,46 @@ rebuilt `stages` and `commits` from an empty map. Now:
   and two runs never race on one path.
 
 Tests: `python3 -m pytest tests -q` (pure; fixtures are synthetic).
+
+## One liveness rule, the restart gate on, owner quotes checked (CC42, 2026-11-15)
+
+Found 11-14: `pid_alive` only sent signal 0, so a reused pid kept an ended session live and its claims never went
+stale; a crashed session stayed live up to 2 h; `/sessions` used the 2 h rule alone and disagreed with `/cc`. The
+restart gate was off (no `prompts.deploy_coordinator`), and the gate and `cc_holder` read that key in two shapes. Owner
+quotes were any non-empty text. `deploy-run` opened the restart window after its readiness check, and the auto-sync
+cron ignored the window. Now:
+
+- **Liveness: `prompt_center.is_live(session, now, alive)`**, the one rule for `/cc`, `/sessions`
+  (`scripts/sessions.py`), the CC41 holder check, `request`'s holder, the claim hook and `usage_cache`. Live = not
+  ended, and its process alive, or no `~/.claude/sessions` file for it and seen within 2 h. Process alive = the pid
+  answers signal 0 and its start time (`/proc/<pid>/stat` field 22) equals the file's `procStart`; when either cannot
+  be read, signal 0 alone decides (the old rule). `alive` is `process_states()`: `{sid: bool}` for every session
+  with a file (False: its pid is dead or reused). `claude_sessions()` lists only the live files (`with_dead=True`:
+  all of them, each with `_alive`), so a reused pid never maps to an old session in `own_session_ids` either.
+- **Coordinator config** (see Config): `prompts.deploy_coordinator` is `{"mode": "command-center"}` (gate on, no
+  session exempt: restarts go through `deploy-run`) or `{"session": "<id>"}` (gate on, that session exempt and the
+  /cc holder). `prompt_center.deploy_coordinator(spec)` reads it for both the gate and `cc_holder`. Missing = off.
+  The live config is `{"mode": "command-center"}` since 2026-11-15; to turn the gate off:
+  `python3 -c 'import json,pathlib;p=pathlib.Path.home()/".claude/session-tracker/config.json";c=json.loads(p.read_text());c["prompts"].pop("deploy_coordinator",None);p.write_text(json.dumps(c,indent=2)+"\n")'`.
+- **Owner quotes are checked** (`scripts/prompt_quote.py`). `deploy-run --owner-ok` (also with `--dry-run`),
+  `hold --owner`, `unhold --owner` (new, required), `requests --close --owner`, `proofs --legacy --close --owner-ok`
+  and `park --archive --owner` (new, required with `--archive`) exit 2 unless the words are in one of the owner's
+  own messages in the calling session's transcript. The calling session is `prompt_ready.own_session_ids()` (the env
+  var, or a session whose pid is an ancestor). Its transcript is the `transcript_path` the tracker now records
+  from every hook payload, else `~/.claude/projects/*/<sid>.jsonl` (`CLAUDE_PROJECTS_DIR`). Counted: `type: user`
+  lines with `origin.kind == "human"`, or no `origin` (older lines) and not hook or peer text, with
+  `<system-reminder>` blocks cut out. Not counted: tool results, `isMeta`, compaction summaries, task
+  notifications, peer messages. The match is case-folded with whitespace collapsed and curly quotes straightened.
+  With no calling session (cron, the deploy windows under the standing OK) or no transcript, the check prints
+  `owner quote not checked: … (standing-OK path)` and the command goes on as before.
+- **Window before the check.** `deploy-run` writes the restart window (silently) before `prompt_ready.ready`, so no
+  landing fits between the check and the restarts. A WAIT, migrations to apply or nothing to restart removes it again,
+  unless a window was already open before this run (a CC36 rerun), which stays. On OK it is rewritten and every live
+  session is told, as before. `--dry-run` writes none.
+- **Auto-sync respects the window** (neurogenserver `scripts/git-auto-sync.sh` + `scripts/autosync_window_check.py`):
+  while the window file exists and has not expired, staged non-docs paths are unstaged and left for the next run, and
+  docs still commit.
+
+Tests: `tests/test_command_center_cc42.py` (fake session files, a fake projects dir; the gate is fed its payload);
+neurogenserver `tests/test_autosync_window_check.py` (a scratch repo; the .sh is never run). `tests/conftest.py`
+points `CLAUDE_PROJECTS_DIR` at an empty dir for every test, so no test reads a real transcript.

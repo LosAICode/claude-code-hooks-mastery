@@ -620,50 +620,142 @@ def pid_alive(pid: Any) -> bool:
     return True
 
 
-def claude_sessions() -> list[dict[str, Any]]:
-    """Every Claude Code session file whose process is alive: ``{"sessionId", "pid", "name"?}``."""
+def proc_start(pid: Any) -> str | None:
+    """CC42 Do 2: the process's start time (``/proc/<pid>/stat`` field 22, clock ticks since boot), as Claude Code
+    writes it to ``procStart``; None when it cannot be read."""
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, TypeError, IndexError, OverflowError):
+        return None
+
+
+def record_alive(d: dict[str, Any]) -> bool:
+    """A session file's process is running and is that session's own: the pid answers signal 0 and, when both the
+    file's ``procStart`` and ``/proc`` can be read, the start times match (a reused pid is a different process)."""
+    pid = d.get("pid")
+    if not pid_alive(pid):
+        return False
+    want, got = d.get("procStart"), proc_start(pid)
+    return want in (None, "") or got is None or str(want) == got
+
+
+def _pid_domain() -> str | None:
+    """This box's pid namespace as Claude Code writes ``pidDomain`` (``linux:<machine-id>:pid:[<inode>]``)."""
+    try:
+        return f"linux:{Path('/etc/machine-id').read_text().strip()}:{os.readlink('/proc/self/ns/pid')}"
+    except OSError:
+        return None
+
+
+def _foreign(d: dict[str, Any], ours: str | None) -> bool:
+    """A session file from another pid namespace: its pid says nothing here (``is_live`` falls back to last_seen)."""
+    theirs = d.get("pidDomain")
+    return bool(theirs and ours and str(theirs) != ours)
+
+
+def claude_sessions(with_dead: bool = False) -> list[dict[str, Any]]:
+    """Every Claude Code session file whose process is alive (CC42: and is the same process, by ``procStart``):
+    ``{"sessionId", "pid", "name"?}``. ``with_dead``: every file, each with ``_alive`` set (one scan for both)."""
     out: list[dict[str, Any]] = []
     try:
         files = list(sessions_dir().glob("*.json"))
     except OSError:
         return out
+    ours = _pid_domain() if files else None
     for f in files:
         try:
             d = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(d, dict) and d.get("sessionId") and pid_alive(d.get("pid")):
+        if not isinstance(d, dict) or not d.get("sessionId") or _foreign(d, ours):
+            continue
+        ok = record_alive(d)
+        if with_dead:
+            out.append({**d, "_alive": ok})
+        elif ok:
             out.append(d)
     return out
 
 
-def alive_session_ids() -> set[str]:
-    """CC26 Do 3: the sessions whose process is alive, whatever their tracker file last saw."""
-    return {str(d["sessionId"]) for d in claude_sessions()}
+def states_of(records: list[dict[str, Any]]) -> dict[str, bool]:
+    """{session id: alive} from ``claude_sessions(with_dead=True)``; a session with any live file is alive."""
+    out: dict[str, bool] = {}
+    for d in records:
+        sid = str(d["sessionId"])
+        out[sid] = out.get(sid, False) or bool(d.get("_alive"))
+    return out
+
+
+def process_states() -> dict[str, bool]:
+    """CC42 Do 2: {session id: its process is alive} for every session with a session file. False: a file exists but
+    its process ended or the pid was reused. A session with no file is not a key (``is_live`` then uses last_seen)."""
+    return states_of(claude_sessions(with_dead=True))
+
+
+def alive_session_ids() -> dict[str, bool]:
+    """CC26 Do 3: the sessions whose process is alive, whatever their tracker file last saw. CC42: the full
+    ``process_states`` map (``sid in`` it no longer means alive: use ``is_live``)."""
+    return process_states()
+
+
+def _alive_map(alive: Any) -> dict[str, bool]:
+    if alive is None:
+        return process_states()
+    if isinstance(alive, dict):
+        return alive
+    return {str(sid): True for sid in alive}  # a plain set: its members are alive, the rest have no record
+
+
+def is_live(s: dict[str, Any], now: float, alive: Any = None, stale_after: float = STALE_AFTER_S) -> bool:
+    """CC42 Do 2, the one liveness rule (/cc, /sessions, holders): not ended, and its process alive (pid and
+    ``procStart`` match), or no session file for it and seen within ``stale_after``. A session whose file names a dead
+    or reused pid is not live, however recently it was seen."""
+    if s.get("state") == "ended":
+        return False
+    state = _alive_map(alive).get(str(s.get("session_id")))
+    if state is not None:
+        return state
+    return now - (_parse_iso(s.get("last_seen")) or 0) <= stale_after
 
 
 def session_display_state(s: dict[str, Any], now: float, stale_after: float = STALE_AFTER_S,
-                          alive: set[str] | None = None) -> str:
+                          alive: Any = None) -> str:
     state = str(s.get("state") or "?")
-    seen = _parse_iso(s.get("last_seen")) or 0
-    if state != "ended" and now - seen > stale_after:
-        if str(s.get("session_id")) not in (alive_session_ids() if alive is None else alive):
-            return "stale?"
+    if state != "ended" and not is_live(s, now, alive, stale_after):
+        return "stale?"
     return "WAITING ON YOU" if state == "waiting_on_owner" else state
 
 
 def live_session_ids(sessions: list[dict[str, Any]], now: float, stale_after: float = STALE_AFTER_S,
-                     alive: set[str] | None = None) -> set[str]:
-    """Not ended, and seen within ``stale_after`` or its process alive (CC26 Do 3: a session waiting on the owner
-    past 2 h was counted dead while it was open)."""
-    alive = alive_session_ids() if alive is None else alive
-    return {str(s["session_id"]) for s in sessions
-            if s.get("state") != "ended"
-            and (now - (_parse_iso(s.get("last_seen")) or 0) <= stale_after or str(s["session_id"]) in alive)}
+                     alive: Any = None) -> set[str]:
+    """The live sessions by ``is_live`` (CC26 Do 3: a session waiting on the owner past 2 h is live while its process
+    is; CC42: a dead or reused pid is not, even inside 2 h)."""
+    alive = _alive_map(alive)
+    return {str(s["session_id"]) for s in sessions if is_live(s, now, alive, stale_after)}
+
+
+def deploy_coordinator(spec: Any) -> dict[str, Any]:
+    """CC42 Do 3: ``prompts.deploy_coordinator``, read the one way the restart gate and ``cc_holder`` share.
+
+    ``{"mode": "command-center"}``: the gate is on and no session is exempt (restarts go through ``deploy-run``).
+    ``{"session": "<id or 8+ char prefix>"}``: the gate is on; that session is exempt and holds /cc while live.
+    A plain string (before CC42: a session name): ``cc_holder`` matches it by name; the gate stays off.
+    Missing or anything else: off."""
+    coord = spec.get("deploy_coordinator") if isinstance(spec, dict) else None
+    if isinstance(coord, str) and coord.strip():
+        return {"mode": "off", "session": None, "name": coord.strip()}
+    if isinstance(coord, dict):
+        sid = str(coord.get("session") or "").strip()
+        if len(sid) >= 8:
+            return {"mode": "session", "session": sid, "name": None}
+        if str(coord.get("mode") or "").strip().lower() == "command-center":
+            return {"mode": "command-center", "session": None, "name": None}
+    return {"mode": "off", "session": None, "name": None}
 
 
 def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, Any], now: float,
-         stale_after: float = STALE_AFTER_S, alive: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+         stale_after: float = STALE_AFTER_S, alive: Any = None) -> dict[str, list[dict[str, Any]]]:
     """{prompt rel: [run, …]} newest first. A session matches by ``prompt_file``, else by a ``task`` that says to run
     its prompt (a mention, ``look at X``, is no run: the view shows it unclaimed, CC8)."""
     runs: dict[str, list[dict[str, Any]]] = {}
@@ -674,7 +766,7 @@ def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, A
     for p in prompts:
         if p.status == "running" and p.meta.get("session_id"):
             by_sid.setdefault(str(p.meta.get("session_id")), []).append(p.rel)
-    alive = alive_session_ids() if alive is None else alive  # CC43: the view passes the set it scanned once
+    alive = _alive_map(alive)  # CC43: the view passes the map it scanned once
 
     def run_of(s: dict[str, Any], sid: str) -> dict[str, Any]:
         seen = _parse_iso(s.get("last_seen")) or now
@@ -760,7 +852,7 @@ def is_backward(old: str, new: str) -> bool:
 
 def live_holder(meta: dict[str, Any], live: set[str], me: str | None) -> str | None:
     """CC41 Do 3: the live session other than ``me`` that holds a prompt (its ``session_id``), else None. The one
-    liveness test the holder check uses (CC42 swaps ``live`` for its ``is_live`` here)."""
+    liveness test the holder check uses: ``live`` is ``view.live``, CC42's ``is_live`` rule."""
     sid = str(meta.get("session_id") or "")
     return sid if sid and sid in live and sid != (me or "") else None
 

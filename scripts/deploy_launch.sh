@@ -3,6 +3,8 @@
 # mid-restart (a full plan takes ~15 min). One run at a time (flock). Prints the log path and its first lines (the
 # readiness checks and the "restart window open" Tell: lines); the log ends with "EXIT=<code>" when the run is over.
 # Usage: deploy_launch.sh "<the owner's OK, verbatim>"
+# CC42: deploy-run checks the quote against this session's transcript. Claude Code writes the owner's `/deploy` line
+# there only after this launcher returns, so deploy-run waits for it (CC_QUOTE_WAIT_S) instead of refusing at once.
 set -u
 quote="${1:-}"
 if [ -z "$quote" ]; then
@@ -17,7 +19,7 @@ lock=/run/lock/cc-deploy-run.lock
 setsid nohup bash -c '
   exec 9>"$1"
   if ! flock -n 9; then echo "another deploy-run is still running (lock $1): nothing started"; echo "EXIT=75"; exit 75; fi
-  python3 -u "$2/command_center.py" deploy-run --owner-ok "$3"
+  CC_QUOTE_WAIT_S=180 python3 -u "$2/command_center.py" deploy-run --owner-ok "$3"
   echo "EXIT=$?"
 ' _ "$lock" "$here" "$quote" >"$log" 2>&1 < /dev/null &
 

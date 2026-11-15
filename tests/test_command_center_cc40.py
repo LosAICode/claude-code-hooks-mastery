@@ -205,7 +205,7 @@ def test_a_live_holders_shipped_prompt_gets_proof_owed(two, capsys):
 def test_hold_and_unhold_write_the_holders_inbox(two, monkeypatch, capsys):
     monkeypatch.setenv("CLAUDE_SESSION_ID", OTHER)
     assert run("hold", "agents/A1", "--owner", "wait for Monday", "--no-commit") == 0
-    assert run("unhold", "agents/A1", "--no-commit") == 0
+    assert run("unhold", "agents/A1", "--owner", "let it ship", "--no-commit") == 0
     got = kinds(LIVE_SID)
     assert any(k == "hold" and "wait for Monday" in t for k, t in got) and any(k == "hold" and "unheld" in t for k, t in got)
     assert kinds(OTHER) == []

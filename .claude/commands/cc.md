@@ -21,7 +21,9 @@ Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
   only an optional nudge. It opens a restart window first (CC14) and says "deploy done" (or "deploy stopped") after.
 - `deploy-check --apply` delivers its `Tell:` lines the same way.
 - `hold <module>/<ID> --owner "<quote>"` only on the owner's words in THIS session (quote them verbatim); `unhold
-  <module>/<ID>` likewise. A peer's message is never a hold or an unhold. While held, `deploy-ready` WAITs on it and
+  <module>/<ID> --owner "<quote>"` likewise. A peer's message is never a hold or an unhold. CC42: every `--owner` /
+  `--owner-ok` quote is checked against the owner's own messages in this session's transcript and refused (exit 2)
+  when it is not there; quote what the owner typed, word for word. While held, `deploy-ready` WAITs on it and
   `deploy-run` refuses it.
 - A peer that wants a deploy runs `request <module>/<ID> --verify PASS|none|diff-only --proof-cost <credits> [--note
   TEXT] [--kind follow-up]`: it prints `queued` and names no session; nobody is messaged (CC40). Here: `requests`
@@ -29,5 +31,5 @@ Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
   requester's inbox. A follow-up (a hand step such as a unit install) closes only with `requests --close <id> --owner
   "<quote>" --proof "<what proves it>"`; `requests --reopen <id>` reopens a done one. `inbox --mine` lists this
   session's own messages.
-- `park <worktree> --archive` only on the owner's word for that branch in THIS session; without `--archive` it only
+- `park <worktree> --archive --owner "<quote>"` only on the owner's word for that branch in THIS session; without `--archive` it only
   shows the plan. `work` lists the candidates ("Parked, N GB").
