@@ -222,4 +222,26 @@ def test_landing_stalled_count_says_how_many_holders_ended(box, capsys):
     capsys.readouterr()
     assert cc.main(["--now", NOW]) == 0
     out = capsys.readouterr().out
-    assert "1 holder ended > 1 d" in out, out
+    assert "2 stalled (1 ended)" in out, out
+    capsys.readouterr()
+    assert cc.main(["--now", NOW, "work"]) == 0
+    assert "1 holder ended > 1 d: tidy names it" in capsys.readouterr().out
+
+
+def test_done_and_deployed_prompts_do_not_keep_old_tracker_files_open(box, monkeypatch):
+    write_prompt(box["repo"], "Ops", "X5", "done", session_id="ancient0-4444")
+    git(box["repo"], "add", "-A")
+    git(box["repo"], "commit", "-q", "-m", "x5")
+    seen = opened_tracker_files(monkeypatch, box["tracker"])
+    view()
+    assert "ancient0-4444.json" not in seen
+
+
+def test_lock_holders_share_one_session_scan(box, monkeypatch):
+    import prompt_ready as pr
+
+    scans = counting(monkeypatch, pc, "claude_sessions")
+    monkeypatch.setattr(pr, "_SESSIONS_MEMO", [0.0, None, None])
+    for pid in (1, 2, 3, 4):
+        pr._session_of(pid)
+    assert len(scans) == 1
