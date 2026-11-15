@@ -128,12 +128,14 @@ class AnswerCache:
     ``resolve`` (ref → ``[full sha, the main commit it became]``). A section whose anchor is off main's first-parent
     line (main rewritten) is dropped whole. ``files[<path>][ref]``: a commit's own files (``git show``), which no
     rewrite changes. A "not landed", "not in this repo" or unreadable answer is never stored. Every read or write
-    error is a miss: it is only a cache (drop it by deleting the file)."""
+    error is a miss: it is only a cache (drop it by deleting the file). CC43 Do 5: a save by a run that used ``files``
+    drops each entry no ``landing`` entry names (by its ref or its sha) and this run did not use."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.data = self._read()
         self.dirty = False
+        self.used: dict[str, set[str]] = {}  # CC43: the ``files`` entries this run read or wrote
 
     def _read(self) -> dict[str, Any]:
         try:
@@ -166,12 +168,26 @@ class AnswerCache:
         self.dirty = True
 
     def files(self, repo: str, ref: str) -> list[str] | None:
+        self.used.setdefault(repo, set()).add(ref)
         got = self.data["files"].get(repo, {}).get(ref)
         return list(got) if isinstance(got, list) else None
 
     def put_files(self, repo: str, ref: str, files: list[str]) -> None:
+        self.used.setdefault(repo, set()).add(ref)
         self.data["files"].setdefault(repo, {})[ref] = list(files)
         self.dirty = True
+
+    def _pruned(self, out: dict[str, Any]) -> dict[str, Any]:
+        """``out["files"]`` without the entries no landing entry names and this run did not use (CC43 Do 5)."""
+        named = {str(x) for sec in out["repos"].values() for ref, got in sec["landing"].items()
+                 for x in (ref, got.get("sha") if isinstance(got, dict) else None) if x}
+        kept: dict[str, Any] = {}
+        for repo, files in out["files"].items():
+            mine = self.used.get(repo, set())
+            keep = {ref: v for ref, v in files.items() if ref in named or ref in mine}
+            if keep:
+                kept[repo] = keep
+        return kept
 
     def save(self) -> None:
         """Merge with what another run wrote meanwhile (its entries kept when its anchor is ours), then replace."""
@@ -189,6 +205,8 @@ class AnswerCache:
                     "resolve": {**(theirs["resolve"] if same else {}), **mine["resolve"]}}
             for repo, files in self.data["files"].items():
                 out["files"].setdefault(repo, {}).update(files)
+            if self.used:
+                out["files"] = self._pruned(out)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps(out, separators=(",", ":")))

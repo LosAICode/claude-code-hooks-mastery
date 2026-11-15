@@ -412,6 +412,10 @@ def landing_header(s: dict[str, Any], now: float, w: int) -> list[str]:
                                                   (queue["parked"], "parked"),
                                                   (queue["proofs_owed"], "proofs owed" if queue["proofs_owed"] != 1 else "proof owed"),
                                                   (queue["startable"], "startable")) if n]
+    if queue.get("stale_claims"):  # CC43 Do 6: how many stalled claims' holders ended over a day ago (tidy names them)
+        k = queue["stale_claims"]
+        at = next((i + 1 for i, (t, _) in enumerate(work) if t.endswith(" stalled")), len(work))
+        work.insert(at, (f"{k} holder{'s' if k != 1 else ''} ended > 1 d (tidy)", False))
     if work:
         work[0] = ("Queue " + work[0][0], True)
     two = _fit_parts(sess + (work or [("Queue empty", True)]), w)
@@ -678,7 +682,10 @@ def work(s: dict[str, Any], w: int | None = None) -> list[str]:
     q = s["work_queue"]
     blocks: list[list[str]] = []
     if q["stalled"]:
-        block = [f"Stalled ({len(q['stalled'])}) → running with its session gone: claim <ref> --session <yours> to "
+        k = q["counts"].get("stale_claims") or 0  # CC43 Do 6
+        ended = (", 1 holder ended > 1 d: tidy names it" if k == 1 else
+                 f", {k} holders ended > 1 d: tidy names them" if k else "")
+        block = [f"Stalled ({len(q['stalled'])}{ended}) → running with its session gone: claim <ref> --session <yours> to "
                  "resume, park <worktree> --archive, or set <ref> on-branch (nothing on it: set <ref> pending); "
                  "on-branch 3 d+ with no session: land it (merge --no-ff) or park it"]
         for r in q["stalled"]:
@@ -801,7 +808,7 @@ def full(s: dict[str, Any], now: float, col_w: tuple[int, int], no_modules: bool
 
 def json_data(view: Any, s: dict[str, Any], with_prompts: bool = False) -> dict[str, Any]:
     mods = view.modules
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
 
     def brief(p: pc.Prompt) -> dict[str, Any]:
         sid = p.meta.get("session_id")
