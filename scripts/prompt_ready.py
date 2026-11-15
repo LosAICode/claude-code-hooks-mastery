@@ -23,6 +23,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -151,9 +152,20 @@ def _cmdline(pid: int) -> str | None:
         return None
 
 
+_SESSIONS_MEMO: list[Any] = [0.0, None, None]  # CC43: [when, dir, by_pid]: one sessions scan per 10 s, not one per pid
+
+
+def _session_pids() -> dict[int | None, str]:
+    now, where = time.monotonic(), str(pc.sessions_dir())
+    if _SESSIONS_MEMO[2] is None or _SESSIONS_MEMO[1] != where or now - _SESSIONS_MEMO[0] > 10:
+        _SESSIONS_MEMO[:] = [now, where, {_int(d.get("pid")): str(d["sessionId"]) for d in pc.claude_sessions()
+                                          if d.get("sessionId")}]
+    return _SESSIONS_MEMO[2]
+
+
 def _session_of(pid: int) -> str | None:
     """The Claude Code session ``pid`` runs under: the first ancestor (or itself) that is a session's process."""
-    by_pid = {_int(d.get("pid")): str(d["sessionId"]) for d in pc.claude_sessions() if d.get("sessionId")}
+    by_pid = _session_pids()
     return next((by_pid[p] for p in [pid, *_ancestors(pid)] if p in by_pid), None)
 
 

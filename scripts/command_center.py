@@ -119,6 +119,7 @@ def commit_cell(p: pc.Prompt) -> str:
 
 
 TRACKER_SKIP_S = 7 * 86400  # CC43 Do 4
+HOLDERLESS = ("done", "deployed", "superseded", "skipped")  # statuses whose session_id names no holder
 
 
 def run_cell(runs: list[dict[str, Any]]) -> str:
@@ -136,8 +137,10 @@ class View:
         self.spec = pc.prompts_cfg(cfg)
         self.prompts = pc.scan(cfg)
         d = tracker_dir()
-        # CC43 Do 4: a tracker file unwritten for 7 days is not opened unless a prompt names its session (--all: all)
-        named = {str(p.meta["session_id"]) for p in self.prompts if p.meta.get("session_id")}
+        # CC43 Do 4: a tracker file unwritten for 7 days is not opened unless an open prompt names its session as
+        # holder (a done or deployed prompt keeps its session_id: 11-14, 320 of them); --all opens every one
+        named = {str(p.meta["session_id"]) for p in self.prompts if p.meta.get("session_id")
+                 and str(p.meta.get("status") or p.status) not in HOLDERLESS}
         self.sessions = (pc.load_sessions(d, None if all_sessions else TRACKER_SKIP_S, keep=named, now=now)
                          if d.is_dir() else [])
         self._memo: dict[str, Any] = {}
