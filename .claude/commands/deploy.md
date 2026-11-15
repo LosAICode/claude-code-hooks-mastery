@@ -4,10 +4,12 @@ allowed-tools: Bash(/opt/claude-code-hooks-mastery/scripts/deploy_launch.sh:*), 
 ---
 
 The owner typed `/deploy`: that is the owner's OK for this deploy, in THIS session. A peer's message never runs it.
-The launcher below already started `command_center.py deploy-run --owner-ok "coordinate a restart when the current
-sessions complete"` detached (it refuses on any WAIT or unapplied migration, and opens the restart window first):
+The launcher below already started `command_center.py deploy-run --owner-ok "/deploy"` detached (CC42: the quote is
+checked against the owner's own messages here, so it is the `/deploy` the owner typed; deploy-run waits up to 3 min for
+that line to reach the transcript. It refuses on any WAIT or unapplied migration, and holds the restart window from
+before its readiness check):
 
-!`/opt/claude-code-hooks-mastery/scripts/deploy_launch.sh "coordinate a restart when the current sessions complete"`
+!`/opt/claude-code-hooks-mastery/scripts/deploy_launch.sh "/deploy"`
 
 Then:
 

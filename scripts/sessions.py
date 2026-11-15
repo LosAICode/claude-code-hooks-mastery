@@ -2,8 +2,9 @@
 """Every Claude Code session the hooks have seen, newest first: what it is doing and whether it waits on you.
 
 Reads the files written by .claude/hooks/utils/session_tracker.py (~/.claude/session-tracker/, override
-SESSION_TRACKER_DIR). Ended sessions older than 24 h are hidden (--all shows them); a session not seen for
-2 h and not ended shows as "stale?".
+SESSION_TRACKER_DIR). Ended sessions older than 24 h are hidden (--all shows them). A session not ended and not live
+shows as "stale?": live is the Command Center's one rule (CC42, ``prompt_center.is_live``): its process is alive
+(pid and start time match ``~/.claude/sessions/<pid>.json``), or it has no session file and was seen within 2 h.
 
     python3 scripts/sessions.py [--all]
 """
@@ -17,10 +18,10 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
+import prompt_center as pc  # noqa: E402
 from prompt_center import load_sessions  # noqa: E402
 from session_tracker import (  # noqa: E402
     HIDE_ENDED_AFTER_S,
-    STALE_AFTER_S,
     load_config,
     parse_iso,
     tracker_dir,
@@ -56,14 +57,9 @@ def load_labels(sessions: list[dict[str, Any]]) -> dict[str, str]:
         return {}
 
 
-def display_state(s: dict[str, Any], now: float) -> str:
-    state = str(s.get("state") or "?")
-    seen = parse_iso(s.get("last_seen")) or 0
-    if state != "ended" and now - seen > STALE_AFTER_S:
-        return "stale?"
-    if state == "waiting_on_owner":
-        return "WAITING ON YOU"
-    return state
+def display_state(s: dict[str, Any], now: float, alive: dict[str, bool] | None = None) -> str:
+    """The /cc state (CC42: ``pc.session_display_state``, so both views agree on who is live)."""
+    return pc.session_display_state(s, now, alive=alive)
 
 
 def visible(sessions: list[dict[str, Any]], now: float, show_all: bool) -> list[dict[str, Any]]:
@@ -96,9 +92,11 @@ def fit(text: str, width: int) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def render(sessions: list[dict[str, Any]], now: float, labels: dict[str, str] | None = None) -> str:
-    waiting = sum(1 for s in sessions if display_state(s, now) == "WAITING ON YOU")
-    live = sum(1 for s in sessions if s.get("state") != "ended")
+def render(sessions: list[dict[str, Any]], now: float, labels: dict[str, str] | None = None,
+           alive: dict[str, bool] | None = None) -> str:
+    alive = pc.process_states() if alive is None else alive
+    waiting = sum(1 for s in sessions if display_state(s, now, alive) == "WAITING ON YOU")
+    live = sum(1 for s in sessions if pc.is_live(s, now, alive))
     lines = [f"{live} live session{'s' * (live != 1)} · {waiting} waiting on you", ""]
     lines.append("  ".join(name.ljust(w) for name, w in COLUMNS).rstrip())
     for s in sessions:
@@ -107,7 +105,7 @@ def render(sessions: list[dict[str, Any]], now: float, labels: dict[str, str] | 
             where += f" @{s['branch']}"
         cells = [
             str(s.get("session_id", ""))[:8],
-            display_state(s, now),
+            display_state(s, now, alive),
             age(now - (parse_iso(s.get("last_seen")) or now)),
             short_path(s.get("task")) if "/" in str(s.get("task") or "") else str(s.get("task") or ""),
             (labels or {}).get(str(s.get("prompt_file") or "")) or Path(str(s.get("prompt_file") or "")).name,

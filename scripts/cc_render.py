@@ -290,7 +290,7 @@ def legacy_item(row: dict[str, Any]) -> dict[str, Any]:
     elif k == "waiting":
         detail, action = f"{row['session']} · {_waiting_what(row)}", f"answer in session {row['session']}"
     elif k == "held":
-        detail, action = f'held by the owner ("{row["quote"]}")', f"unhold {row['ref']}"
+        detail, action = f'held by the owner ("{row["quote"]}")', f'unhold {row["ref"]} --owner "<your words>"'
     elif k == "blocked":
         detail = row["reason"] or "no reason given"
         action = f"answer in session {row['session']}" if row.get("session") else f"run {row['rel']} (after your OK)"
@@ -431,7 +431,7 @@ _HINTS = {
     "stale request": 'Stale requests (answered, never run) → requests --close <id> --owner "<your words>"',
     "escalated": 'Decisions ⏰ 7 d+ → set <ref> --needs-owner "answered: <your words>" (or answer in its session)',
     "waiting": "Waiting → answer in that session",
-    "held": 'Held → unhold <ref> on your words',
+    "held": 'Held → unhold <ref> --owner "<your words>"',
     "blocked": "Blocked → answer in its session, or run its prompt after your OK (--full has each path)",
     "decision": 'Decisions → set <ref> --needs-owner "answered: <your words>" (or answer in its session)',
     "memory": "MEMORY.md → a session moves the oldest \"Current work\" lines (/cc never edits memory)",
@@ -595,10 +595,10 @@ def landing(s: dict[str, Any], now: float, w: int | None = None, morning: bool =
 def stalled_action_text(ref: str, facts: dict[str, Any]) -> str:
     """CC18 Do 7 / CC33: what a session does with a stalled row, from ``command_center.stalled_facts``."""
     if facts["kind"] == "land":
-        return f"land it (merge --no-ff) or park {facts.get('linked') or '<worktree>'} --archive"
+        return f"land it (merge --no-ff) or park {facts.get('linked') or '<worktree>'} --archive --owner \"<owner's words>\""
     if facts["kind"] == "pending":
         return f"set {ref} pending"
-    act = f"claim {ref} --session <yours> to resume, or " + (f"park {facts['linked']} --archive" if facts.get("linked")
+    act = f"claim {ref} --session <yours> to resume, or " + (f"park {facts['linked']} --archive --owner \"<owner's words>\"" if facts.get("linked")
                                                              else f"set {ref} on-branch")
     return act + "".join(f" · {work_text(w)}" for w in facts.get("work") or [])
 
@@ -715,7 +715,7 @@ def work(s: dict[str, Any], w: int | None = None) -> list[str]:
     groups, total = q["disk"]["groups"], q["disk"]["total"]
     if groups:
         block = [f"Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {CC.PARKED_DISK_DAYS} d+) → "
-                 "`park <path> --archive` on the owner's word = patch file, then remove"]
+                 "`park <path> --archive --owner \"<your words>\"` = patch file, then remove"]
         for prompt, rows in groups:
             block.append(f"  {os.path.basename(prompt) if prompt else '(no prompt names it)'}")
             block += [f"    {r['age_days']:>4.0f} d  {(r['size'] or 0) / 1e9:5.2f} GB  {r['path']}"
@@ -766,7 +766,7 @@ def work_queue_lines(s: dict[str, Any], mod_w: int, ref_w: int, width_: int = WI
     groups, total = q["disk"]["groups"], q["disk"]["total"]
     if groups:
         block = [f"  Parked, {total / 1e9:.1f} GB (worktrees with unmerged commits, untouched {CC.PARKED_DISK_DAYS} d+; "
-                 "`park <path> --archive` = patch file, then remove)"]
+                 "`park <path> --archive --owner \"<your words>\"` = patch file, then remove)"]
         for prompt, rows in groups:
             block.append(f"    {os.path.basename(prompt) if prompt else '(no prompt names it)'}")
             block += [f"      {r['age_days']:>5.0f} d  {(r['size'] or 0) / 1e9:5.2f} GB  {r['path']}"

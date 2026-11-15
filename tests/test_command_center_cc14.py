@@ -444,7 +444,7 @@ def test_park_without_archive_only_says_what_it_would_do(box, parked_wt, capsys,
 
 def test_park_archive_writes_a_patch_that_rebuilds_the_branch_then_removes_it(box, parked_wt, capsys, tmp_path):
     tip_tree = git(box, "rev-parse", "old-idea^{tree}")
-    assert run("park", str(parked_wt), "--archive") == 0
+    assert run("park", str(parked_wt), "--archive", "--owner", "park it") == 0
     patch = tmp_path / "archive" / "old-idea.patch"
     assert patch.is_file() and json.loads((tmp_path / "archive" / "old-idea.json").read_text())["commits"] == 2
     assert not parked_wt.exists() and "old-idea" not in git(box, "branch", "--list", "old-idea")
@@ -458,6 +458,6 @@ def test_park_archives_uncommitted_edits_and_stray_files_too(box, parked_wt, cap
     # CC15 Do 1 replaced CC14's refusal: they go to <name>.uncommitted.diff and <name>.untracked.tar.gz
     (parked_wt / "idea0.py").write_text("edited\n")
     (parked_wt / "scratch.txt").write_text("mine\n")
-    assert run("park", str(parked_wt), "--archive") == 0
+    assert run("park", str(parked_wt), "--archive", "--owner", "park it") == 0
     files = json.loads((tmp_path / "archive" / "old-idea.json").read_text())["files"]
     assert set(files) == {"patch", "uncommitted", "untracked"} and not parked_wt.exists()

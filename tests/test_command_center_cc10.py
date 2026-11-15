@@ -46,14 +46,14 @@ def test_hold_writes_the_quote_and_commits_and_unhold_removes_it(box, capsys, mo
     assert meta(box)["status"] == "on-main"  # a hold is not a status
     assert last_subject(box) == "docs(prompts): agents A1 held by the owner"
     assert git(box, "status", "--porcelain", "--", A1) == ""
-    assert run("unhold", "agents/A1") == 0
+    assert run("unhold", "agents/A1", "--owner", "let it ship") == 0
     assert "hold" not in meta(box) and last_subject(box) == "docs(prompts): agents A1 unheld"
 
 
 def test_hold_needs_the_owners_words(box, capsys):
     assert run("hold", "agents/A1", "--owner", "  ") == 2
     assert "owner" in capsys.readouterr().err and "hold" not in meta(box)
-    assert run("unhold", "agents/A1") == 2  # nothing to remove
+    assert run("unhold", "agents/A1", "--owner", "let it ship") == 2  # nothing to remove
     assert run("hold", "agents/NOPE", "--owner", "x") == 2
 
 
@@ -70,7 +70,7 @@ def test_deploy_ready_waits_on_a_held_prompt_it_would_ship(box, capsys):
     assert 'WAIT: agents/A1 held by the owner ("not today")\n' in out and "Deploy: WAIT (1 reasons)" in out
     assert run("deploy-ready", "--json") == 1
     assert json.loads(capsys.readouterr().out)["waits"] == ['agents/A1 held by the owner ("not today")']
-    run("unhold", "agents/A1", "--no-commit")
+    run("unhold", "agents/A1", "--owner", "let it ship", "--no-commit")
     capsys.readouterr()
     assert run("deploy-ready") == 0
 
@@ -155,7 +155,7 @@ def test_hold_marks_the_prompts_requests_held_and_unhold_reopens_them(box, capsy
     run("hold", "agents/A1", "--owner", "not today", "--no-commit")
     got = {r["id"]: r["state"] for r in reqs(tmp_path)}
     assert got == {a["id"]: "held", b["id"]: "open", c["id"]: "held"}
-    run("unhold", "agents/A1", "--no-commit")
+    run("unhold", "agents/A1", "--owner", "let it ship", "--no-commit")
     assert {r["id"]: r["state"] for r in reqs(tmp_path)} == {a["id"]: "open", b["id"]: "open", c["id"]: "open"}
 
 

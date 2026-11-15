@@ -155,12 +155,15 @@ class View:
 
     @property
     def claude_sessions(self) -> list[dict[str, Any]]:
-        """Claude Code's live session files (``~/.claude/sessions``), scanned once."""
-        return self._once("claude", pc.claude_sessions)
+        """Claude Code's live session files (``~/.claude/sessions``), scanned once (CC42: with the dead ones, so
+        ``alive`` knows which sessions have a file at all)."""
+        files = self._once("claude", lambda: pc.claude_sessions(with_dead=True))
+        return [d for d in files if d.get("_alive")]
 
     @property
-    def alive(self) -> set[str]:
-        return self._once("alive", lambda: {str(d["sessionId"]) for d in self.claude_sessions})
+    def alive(self) -> dict[str, bool]:
+        """CC42: {session id: process alive} for every session with a session file (``pc.is_live``)."""
+        return self._once("alive", lambda: pc.states_of(self._once("claude", lambda: pc.claude_sessions(with_dead=True))))
 
     @property
     def live(self) -> set[str]:
@@ -731,18 +734,21 @@ DELIVERED = " (delivered to inbox)"
 def cc_holder(view: View, exclude: str | None) -> dict[str, str] | None:
     """CC20 Do 1: the live session that holds /cc: the newest to run /cc, ``deploy-ready`` or ``deploy-run``
     (``cc_at``, set by the session tracker), alive and addressable, never the requester. None: nobody holds it.
-    CC26 Do 4: ``prompts.deploy_coordinator`` (a session name), when set and live, holds it; the requester is
-    ``exclude`` and every session this process runs under (its pid an ancestor), not only the env var's."""
+    CC26 Do 4: ``prompts.deploy_coordinator``, when it names a live session, holds it; the requester is ``exclude``
+    and every session this process runs under (its pid an ancestor), not only the env var's. CC42 Do 3: read through
+    ``pc.deploy_coordinator`` (the restart gate's reader): ``{"session": "<id>"}`` by id, a legacy string by name,
+    ``{"mode": "command-center"}`` names nobody (the newest /cc user holds it)."""
     import prompt_ready as pr
 
     live = view.live
     names = session_names(view)
     mine = pr.own_session_ids() | ({exclude} if exclude else set())
-    coord = str(view.spec.get("deploy_coordinator") or "").strip()
-    if coord:
-        for sid, name in sorted(names.items()):
-            if name == coord and sid not in mine:
-                return {"session": sid, "name": name}
+    coord = pc.deploy_coordinator(view.spec)
+    for sid, name in sorted(names.items()):
+        if sid in mine:  # names come from live session files only
+            continue
+        if (coord["session"] and sid.startswith(coord["session"])) or (coord["name"] and name == coord["name"]):
+            return {"session": sid, "name": name}
     best = None
     for s in view.sessions:
         sid = str(s.get("session_id") or "")
@@ -2010,6 +2016,15 @@ def cmd_park(view: View, args: argparse.Namespace) -> int:
                   f"rebuilds the same content on {plan_['base'][:9]}, then remove the worktree"
                   + (f" and -D {plan_['branch']}" if plan_["branch"] else "") + "\nrun with --archive to do it")
             return 0
+        import prompt_quote as pqt
+
+        words = (getattr(args, "owner", None) or "").strip()
+        if not words:
+            print('park --archive needs --owner "<the owner\'s words>": a worktree is archived and removed only on the '
+                  "owner's word for it in this session", file=sys.stderr)
+            return 2
+        if not pqt.check(words, "park --archive"):  # CC42 Do 4
+            return 2
         rec = pcl.archive(repo, wt, out_dir)
     except pcl.ArchiveRefused as e:
         print(f"KEEP {path}: {e}", file=sys.stderr)
@@ -2684,9 +2699,11 @@ def window_lock(path: str) -> Iterator[None]:
         os.close(fd)
 
 
-def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WINDOW_MIN_M) -> str | None:
+def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WINDOW_MIN_M,
+                tell: bool = True) -> str | None:
     """CC14 Do 4: write the restart window (owner quote, units, expires) that the hooks' landing guard reads: no code
-    commit or merge to main until it closes. Tell every live session. Returns its path (None: not written)."""
+    commit or merge to main until it closes. Tell every live session (CC42: ``tell=False`` writes it silently, for the
+    hold during the readiness check). Returns its path (None: not written)."""
     path = str(view.spec.get("restart_window") or "")
     if not path:
         return None  # off until prompts.restart_window names the file (the live config: /run/lock/neurogen-restart-window)
@@ -2702,9 +2719,35 @@ def open_window(view: View, owner_ok: str, units: list[str], minutes: int = WIND
     except OSError as e:
         print(f"restart window NOT opened ({e}): landings are not held during this run", file=sys.stderr)
         return None
-    print(f"restart window open until {until:%H:%M} ({path}): code commits and merges to main are refused, docs pass")
-    tell_all(view, f"restart window open until {until:%H:%M}: no code commits to main until 'deploy done'")
+    if tell:
+        print(f"restart window open until {until:%H:%M} ({path}): code commits and merges to main are refused, docs pass")
+        tell_all(view, f"restart window open until {until:%H:%M}: no code commits to main until 'deploy done'")
     return path
+
+
+def _hold_window(view: View, owner_ok: str, plan: dict[str, Any]) -> tuple[str | None, bool]:
+    """CC42 Do 5: the window opens BEFORE the readiness check, so no landing can enter between the check and the
+    restarts. Returns (path, it was already open: a CC36 rerun's window, left as it is)."""
+    path = str(view.spec.get("restart_window") or "")
+    if not path or not plan["steps"]:
+        return None, False
+    if os.path.exists(path):
+        return path, True
+    return open_window(view, owner_ok, plan["units"], window_minutes(plan), tell=False), False
+
+
+def _drop_window(path: str | None, prior: bool) -> None:
+    """CC42 Do 5: the readiness check said WAIT (or nothing restarts): remove the window it opened, silently (nobody
+    was told); a window that was open before this run stays."""
+    if path is None or prior:
+        return
+    try:
+        with window_lock(path):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"restart window NOT removed ({e}): remove {path} by hand; it expires by itself", file=sys.stderr)
 
 
 def close_window(view: View, path: str | None, done: bool, word: str | None = None) -> None:
@@ -3141,6 +3184,11 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         print('deploy-run needs --owner-ok "<the owner\'s words>": it quotes the owner\'s OK in this session, never a '
               "peer's message", file=sys.stderr)
         return 2
+    import prompt_quote as pqt
+
+    wait_s = 0.0 if args.dry_run else float(os.environ.get("CC_QUOTE_WAIT_S") or 0)  # deploy_launch.sh: /deploy
+    if not pqt.check(owner_ok, "deploy-run", wait_s):  # CC42 Do 4: also on --dry-run, so an invented quote fails early
+        return 2
     got = _build_plan(view, args)
     if got is None:
         return 2
@@ -3152,7 +3200,12 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
             return 2
         plan = {**plan, "steps": [st for st in plan["steps"] if st["unit"] == args.only]}
         plan["units"] = [u for st in plan["steps"] for u in st["units"] if u in plan["units"]]
-    checks = pr.ready(view, umap, plan, prod)
+    held_window, prior = (None, False) if args.dry_run else _hold_window(view, owner_ok, plan)
+    try:
+        checks = pr.ready(view, umap, plan, prod)
+    except BaseException:
+        _drop_window(held_window, prior)
+        raise
     ok, waits = pr.verdict(checks)
     print("\n".join(_ready_lines(checks)))
     todo = [m for m in plan["migrations"] if not m["applied_at_boot"] and not m["in_prod"]]
@@ -3175,9 +3228,11 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
             print("\nwould not run: " + "; ".join(waits))
         return 1 if not ok else 3 if todo else 0
     if not ok:
+        _drop_window(held_window, prior)
         print("\nNothing restarted. Rerun when every check is OK.")
         return 1
     if todo:
+        _drop_window(held_window, prior)
         lines = ["", "Migrations to apply BY HAND first (deploy-run never runs one): " + str(plan["migrate"] or "")]
         lines += [f"  {m['file']}  ({m['module']} {m['id']}, {m['sha']})" for m in todo]
         lines += ["", f"Then rerun: {rerun}" + (f" --only {args.only}" if args.only else "")]
@@ -3199,7 +3254,7 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
             c = pr.memory(floor)
             return None if c["ok"] else f"memory below the floor before {st['unit']}: {c['detail']}"
         before = floor_check if floor else None
-    window = open_window(view, owner_ok, plan["units"], window_minutes(plan))
+    window = open_window(view, owner_ok, plan["units"], window_minutes(plan))  # rewrites the held one and tells all
     code = 1
     try:
         print("")
@@ -3278,6 +3333,10 @@ def proofs_legacy(view: View, args: argparse.Namespace) -> int:
         if not words:
             print('proofs --legacy --close needs --owner-ok "<the owner\'s words>": these close only on the owner\'s '
                   "words in this session, never a peer's message", file=sys.stderr)
+            return 2
+        import prompt_quote as pqt
+
+        if not pqt.check(words, "proofs --legacy --close"):  # CC42 Do 4
             return 2
         proof = f"pre-tracking; owner OK {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d')}: {words}"
         failed = []
@@ -3594,14 +3653,17 @@ NIGHT_LOCK = "/run/lock/neurogen-nightly.lock"
 def cmd_hold(view: View, args: argparse.Namespace) -> int:
     """``hold``: write ``hold: {owner, by, at}``; ``unhold``: remove it. A status commit either way; the prompt's
     deploy requests follow (open/answered → held, held → open)."""
+    import prompt_quote as pqt
     import prompt_ready as pr
     import prompt_requests as pq
 
     holding = args.cmd == "hold"
-    quote = (args.owner or "").strip() if holding else ""
-    if holding and not quote:
-        print('hold needs --owner "<the owner\'s words>": it quotes the owner in this session, never a peer\'s message',
-              file=sys.stderr)
+    quote = (args.owner or "").strip()
+    if not quote:
+        print(f'{args.cmd} needs --owner "<the owner\'s words>": it quotes the owner in this session, never a peer\'s '
+              "message", file=sys.stderr)
+        return 2
+    if not pqt.check(quote, args.cmd):  # CC42 Do 4: the words must be in this session's own owner messages
         return 2
     try:
         p = find_prompt(view, args.ref)
@@ -3621,7 +3683,7 @@ def cmd_hold(view: View, args: argparse.Namespace) -> int:
     states, to = (("open", "answered"), "held") if holding else (("held",), "open")
     moved = pq.update(lambda r: r.get("prompt") == ref and r.get("state") in states, {"state": to})
     said = f'{ref} held by the owner ("{quote}"): deploy-ready and deploy-run skip it' if holding \
-        else f"{ref} unheld by the owner: it can ship again"
+        else f'{ref} unheld by the owner ("{quote}"): it can ship again'
     for sid in dict.fromkeys([str(p.meta.get("session_id") or ""), *(str(r.get("session") or "") for r in moved)]):
         notify(sid, "hold", said, ref=ref)
     print(f'{p.module} {p.id or p.name}: ' + (f'held by the owner ("{quote}")' if holding else "unheld")
@@ -3724,6 +3786,10 @@ def close_request(view: View, rid: str, owner: str | None, proof: str | None = N
     if not words:
         print('requests --close needs --owner "<the owner\'s words>": a request closes only on the owner\'s words '
               "in this session, never a peer's message", file=sys.stderr)
+        return 2
+    import prompt_quote as pqt
+
+    if not pqt.check(words, "requests --close"):  # CC42 Do 4
         return 2
     row = next((r for r in pq.load() if r["id"] == rid), None)
     if row is None or row.get("state") in pq.REQUEST_CLOSED:
@@ -3889,6 +3955,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     pk = sub.add_parser("park", help="archive a worktree (commits, uncommitted edits, untracked files), then remove it (dry run without --archive)")
     pk.add_argument("path", help="the worktree")
     pk.add_argument("--archive", action="store_true", help="do it: patch file, scratch check, remove worktree, -D branch")
+    pk.add_argument("--owner", metavar="QUOTE", help="with --archive: the owner's words for it in this session (CC42)")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
@@ -3971,6 +4038,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     ho.add_argument("--no-commit", action="store_true")
     uh = sub.add_parser("unhold", help="remove the owner's hold (only on the owner's word)")
     uh.add_argument("ref", help="module/ID, ID or file name")
+    uh.add_argument("--owner", required=True, metavar="QUOTE", help="the owner's words, quoted from this session (CC42)")
     uh.add_argument("--no-commit", action="store_true")
     rq = sub.add_parser("request", help="queue a deploy request for a prompt (CC40: no recipient; the verdict comes to your inbox)")
     rq.add_argument("ref", help="module/ID, ID or file name")

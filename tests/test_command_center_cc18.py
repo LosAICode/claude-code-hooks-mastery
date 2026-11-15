@@ -111,7 +111,7 @@ def test_needs_you_lists_owner_items_in_order_each_with_its_action(owner_items, 
         ("deploy request", "zeta/K"), ("waiting", "(no prompt)"), ("held", "zeta/H"), ("blocked", "zeta/K"),
         ("decision", "zeta/D")]
     assert [i["action"] for i in items] == [
-        f"deploy-ready --answer {owner_items['id']}", "answer in session wait0000", "unhold zeta/H",
+        f"deploy-ready --answer {owner_items['id']}", "answer in session wait0000", 'unhold zeta/H --owner "<your words>"',
         f"run {ROOT}/Zeta/Pending/Zeta-K-Item.md (after your OK)", 'set zeta/D --needs-owner "answered: <your words>"']
 
 

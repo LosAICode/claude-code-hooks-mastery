@@ -56,7 +56,7 @@ def test_a_dirty_tree_with_no_commits_archives_and_restores_byte_identical(box, 
     assert run("park", str(w)) == 0
     assert "would archive 2 uncommitted change(s), 1 untracked file(s)" in capsys.readouterr().out
     assert w.is_dir() and not arch.exists()
-    assert run("park", str(w), "--archive") == 0
+    assert run("park", str(w), "--archive", "--owner", "park it") == 0
     out = capsys.readouterr().out
     assert not w.exists() and "restore:" in out
     rec = json.loads((arch / "ng_x_mut1.json").read_text())
@@ -76,7 +76,7 @@ def test_commits_plus_a_dirty_edit_archive_together_and_the_branch_goes(box, arc
     (w / "new.py").write_text("two\n")
     (w / "notes.txt").write_text("mine\n")
     before = content(w)
-    assert run("park", str(w), "--archive") == 0
+    assert run("park", str(w), "--archive", "--owner", "park it") == 0
     assert "h8c" not in git(box, "branch", "--list", "h8c")
     rec = json.loads((arch / "h8c.json").read_text())
     assert rec["commits"] == 1 and set(rec["files"]) == {"patch", "uncommitted", "untracked"}
@@ -88,10 +88,10 @@ def test_a_taken_archive_name_gets_a_suffix_and_nothing_to_save_is_refused(box, 
     (arch / "dup.json").write_text("{}")
     w = tmp_path / "dup"
     git(box, "worktree", "add", "-q", "--detach", str(w))
-    assert run("park", str(w), "--archive") == 2
+    assert run("park", str(w), "--archive", "--owner", "park it") == 2
     assert "nothing to archive" in capsys.readouterr().err and w.is_dir()
     (w / "README.md").write_text("e\n")
-    assert run("park", str(w), "--archive") == 0
+    assert run("park", str(w), "--archive", "--owner", "park it") == 0
     assert len(list(arch.glob("dup-*.json"))) == 1 and (arch / "dup.json").read_text() == "{}"
 
 
@@ -106,7 +106,7 @@ def test_a_mismatch_keeps_the_tree(box, arch, capsys, tmp_path, monkeypatch):
         calls.append(d)
         return real(d, untracked) if len(calls) == 1 else "0" * 40
     monkeypatch.setattr(pcl, "content_tree", lying)
-    assert run("park", str(w), "--archive") == 2
+    assert run("park", str(w), "--archive", "--owner", "park it") == 2
     assert "does not rebuild" in capsys.readouterr().err
     assert (w / "README.md").read_text() == "e\n" and (arch / "odd.uncommitted.diff").is_file()
     assert not (arch / "odd.json").exists()
@@ -117,7 +117,7 @@ def test_a_tree_in_use_is_refused(box, arch, capsys, tmp_path, monkeypatch):
     git(box, "worktree", "add", "-q", "--detach", str(w))
     (w / "README.md").write_text("e\n")
     monkeypatch.setattr(pcl, "busy_paths", lambda proc="/proc": {str(w)})
-    assert run("park", str(w), "--archive") == 2
+    assert run("park", str(w), "--archive", "--owner", "park it") == 2
     assert "process" in capsys.readouterr().err and w.is_dir()
 
 

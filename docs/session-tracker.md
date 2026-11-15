@@ -39,7 +39,11 @@ can override with `SESSION_TRACKER_DIR`. Claude Code's own `~/.claude/sessions/`
   reads, docs or heredoc text but that one.
 
 Run `python3 scripts/sessions.py [--all]` or `/sessions` to see the table, newest first:
-- A session that hasn't ended and hasn't been seen for 2 h shows as `stale?`.
+- A session that hasn't ended and isn't live shows as `stale?`. Live is the Command Center's one rule (CC42,
+  `prompt_center.is_live`): its process is alive with the start time its `~/.claude/sessions/<pid>.json` records
+  (`procStart`; a reused pid is not), or it has no session file and was seen within 2 h. `/sessions` and `/cc` agree.
+- Each tracker file keeps the session's `transcript_path` (from the hook payload): owner quotes are checked against
+  it (CC42, `scripts/prompt_quote.py`).
 - Ended sessions older than 24 h are hidden unless you pass `--all`.
 - The `prompt` column shows the claimed prompt as `<module>/<ID>` (through `_moved.json` when it was filed
   under `Completed/` or `Pending/` since), else its file name.

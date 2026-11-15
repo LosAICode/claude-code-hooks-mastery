@@ -953,6 +953,8 @@ def track(event: str, payload: dict[str, Any]) -> str | None:
         with _SessionLock(str(sid)):
             data = load_session(str(sid)) or _new_session(payload)
             apply_event(data, event, payload, cfg)
+            if payload.get("transcript_path"):  # CC42 Do 4: owner quotes are checked against this file
+                data["transcript_path"] = str(payload["transcript_path"])
             notice = data.pop("claim_notice", None)
             write_session(data)
     except Exception as e:
@@ -1017,23 +1019,25 @@ def restart_gate(payload: dict[str, Any], cfg: dict[str, Any],
                  is_active: Callable[[str], str] = _systemctl_is_active) -> str | None:
     """PreToolUse Bash: the block message for a restart that skips the Command Center, else None. Never raises.
 
-    Off unless ``prompts.deploy_coordinator.session`` names a session (id or a prefix of 8+). Allowed: the
-    coordinator; ``NEUROGEN_DEPLOY_RUN=<id>`` on the restart with ``deploys/<id>.json`` still open (deploy-run);
+    Off unless ``prompts.deploy_coordinator`` turns it on (CC42, ``prompt_center.deploy_coordinator``: ``{"mode":
+    "command-center"}``, no session exempt, or ``{"session": "<id or 8+ prefix>"}``, that session exempt). Allowed: the
+    coordinator session; ``NEUROGEN_DEPLOY_RUN=<id>`` on the restart with ``deploys/<id>.json`` still open (deploy-run);
     ``NEUROGEN_DEPLOY_OVERRIDE=<reason>`` on it (logged to ``deploys/overrides.jsonl``); an outage (no unit it names
     is active). Before CC9 any session could restart a unit, and every restart ships all of main (10-31 01:14: an
     auto-restart shipped untested main during the freeze)."""
     try:
-        spec = cfg.get("prompts")
-        coord = spec.get("deploy_coordinator") if isinstance(spec, dict) else None
-        coord_sid = str(coord.get("session") or "") if isinstance(coord, dict) else ""
-        if len(coord_sid) < 8:
+        import importlib
+
+        coord = importlib.import_module(_PROMPT_CENTER_MODULE).deploy_coordinator(cfg.get("prompts"))
+        if coord["mode"] == "off":
             return None
+        coord_sid = str(coord.get("session") or "")
         command = str((payload.get("tool_input") or {}).get("command") or "")
         patterns = list(cfg.get("restart_patterns") or DEFAULT_RESTART_PATTERNS)
         if not deploy_matches(command, patterns):
             return None
         sid = str(payload.get("session_id") or "")
-        if sid.startswith(coord_sid):
+        if coord_sid and sid.startswith(coord_sid):
             return None
         for seg in _segments(command):
             for run in _executed(seg):

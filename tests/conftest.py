@@ -27,6 +27,14 @@ def no_auto_comment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_transcripts(tmp_path_factory, monkeypatch):
+    """CC42: owner quotes are checked against the calling session's transcript. A test run from inside a Claude
+    session would otherwise read that session's real transcript (its pid is an ancestor); no test does unless it
+    points CLAUDE_PROJECTS_DIR at its own."""
+    monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(tmp_path_factory.mktemp("no-projects")))
+
+
+@pytest.fixture(autouse=True)
 def no_landing_cache(monkeypatch):
     """CC32: no test reads or writes the real landing cache; test_command_center_cc32 points it at a tmp file."""
     import prompt_deploy as pd
