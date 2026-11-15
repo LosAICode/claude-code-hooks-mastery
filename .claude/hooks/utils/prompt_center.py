@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -558,10 +559,19 @@ def _parse_iso(value: Any) -> float | None:
         return None
 
 
-def load_sessions(directory: Path) -> list[dict[str, Any]]:
-    """Every tracker file in the directory (the tracker's ``<session_id>.json`` files)."""
+def load_sessions(directory: Path, max_age_s: float | None = None, keep: set[str] | None = None,
+                  now: float | None = None) -> list[dict[str, Any]]:
+    """Every tracker file in the directory (the tracker's ``<session_id>.json`` files). CC43: with ``max_age_s``, a
+    file not written for that long is skipped unopened unless its session id (the file name) is in ``keep``."""
     sessions = []
+    cutoff = None if max_age_s is None else (time.time() if now is None else now) - max_age_s
     for path in sorted(Path(directory).glob("*.json")):
+        if cutoff is not None and path.stem not in (keep or ()):
+            try:
+                if path.stat().st_mtime < cutoff:
+                    continue
+            except OSError:
+                continue
         try:
             with open(path) as f:
                 data = json.load(f)
@@ -630,7 +640,7 @@ def live_session_ids(sessions: list[dict[str, Any]], now: float, stale_after: fl
 
 
 def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, Any], now: float,
-         stale_after: float = STALE_AFTER_S) -> dict[str, list[dict[str, Any]]]:
+         stale_after: float = STALE_AFTER_S, alive: set[str] | None = None) -> dict[str, list[dict[str, Any]]]:
     """{prompt rel: [run, …]} newest first. A session matches by ``prompt_file``, else by a ``task`` that says to run
     its prompt (a mention, ``look at X``, is no run: the view shows it unclaimed, CC8)."""
     runs: dict[str, list[dict[str, Any]]] = {}
@@ -641,7 +651,7 @@ def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, A
     for p in prompts:
         if p.status == "running" and p.meta.get("session_id"):
             by_sid.setdefault(str(p.meta.get("session_id")), []).append(p.rel)
-    alive = alive_session_ids()
+    alive = alive_session_ids() if alive is None else alive  # CC43: the view passes the set it scanned once
 
     def run_of(s: dict[str, Any], sid: str) -> dict[str, Any]:
         seen = _parse_iso(s.get("last_seen")) or now

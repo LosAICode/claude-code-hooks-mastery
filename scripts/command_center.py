@@ -65,7 +65,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -118,6 +118,9 @@ def commit_cell(p: pc.Prompt) -> str:
     return meta_str(p, "commits") or meta_str(p, "commit")
 
 
+TRACKER_SKIP_S = 7 * 86400  # CC43 Do 4
+
+
 def run_cell(runs: list[dict[str, Any]]) -> str:
     live = [r for r in runs if r.get("live")]
     if live:
@@ -128,14 +131,58 @@ def run_cell(runs: list[dict[str, Any]]) -> str:
 class View:
     """Everything the renderers need, loaded once."""
 
-    def __init__(self, cfg: dict[str, Any], now: float) -> None:
+    def __init__(self, cfg: dict[str, Any], now: float, all_sessions: bool = False) -> None:
         self.cfg, self.now = cfg, now
         self.spec = pc.prompts_cfg(cfg)
         self.prompts = pc.scan(cfg)
         d = tracker_dir()
-        self.sessions = pc.load_sessions(d) if d.is_dir() else []
-        self.runs = pc.join(self.prompts, self.sessions, cfg, now)
+        # CC43 Do 4: a tracker file unwritten for 7 days is not opened unless a prompt names its session (--all: all)
+        named = {str(p.meta["session_id"]) for p in self.prompts if p.meta.get("session_id")}
+        self.sessions = (pc.load_sessions(d, None if all_sessions else TRACKER_SKIP_S, keep=named, now=now)
+                         if d.is_dir() else [])
+        self._memo: dict[str, Any] = {}
+        self.runs = pc.join(self.prompts, self.sessions, cfg, now, alive=self.alive)
         self.modules = pc.progress(self.prompts, self.runs)
+
+    # CC43 Do 3: each store is read once per view, on first use
+    def _once(self, key: str, load: Callable[[], Any]) -> Any:
+        if key not in self._memo:
+            self._memo[key] = load()
+        return self._memo[key]
+
+    @property
+    def claude_sessions(self) -> list[dict[str, Any]]:
+        """Claude Code's live session files (``~/.claude/sessions``), scanned once."""
+        return self._once("claude", pc.claude_sessions)
+
+    @property
+    def alive(self) -> set[str]:
+        return self._once("alive", lambda: {str(d["sessionId"]) for d in self.claude_sessions})
+
+    @property
+    def live(self) -> set[str]:
+        return self._once("live", lambda: pc.live_session_ids(self.sessions, self.now, alive=self.alive))
+
+    @property
+    def requests(self) -> list[dict[str, Any]]:
+        """The deploy-request queue, read once; read again only when the file changed (a write in this command)."""
+        import prompt_requests as pq
+
+        try:
+            st = pq.requests_path().stat()
+            stamp: Any = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        got = self._memo.get("requests")
+        if got is None or got[0] != stamp:
+            got = self._memo["requests"] = (stamp, pq.load())
+        return got[1]
+
+    def unit_map(self) -> dict[str, Any] | None:
+        """``prompt_deploy.load_map`` once (an error is not kept: the next call raises it again)."""
+        import prompt_deploy as pd
+
+        return self._once("unit_map", lambda: pd.load_map(self.spec))
 
     def runs_of(self, p: pc.Prompt) -> list[dict[str, Any]]:
         return self.runs.get(p.rel, [])
@@ -156,8 +203,7 @@ class View:
 def session_rows(view: View) -> list[dict[str, Any]]:
     """One row per live session, WAITING ON YOU first, then newest activity first (CC8: every live session is on the
     command center, whatever its prompt's status, or with a hint to claim one)."""
-    alive = pc.alive_session_ids()
-    live = pc.live_session_ids(view.sessions, view.now, alive=alive)
+    alive, live = view.alive, view.live
     by_rel = {p.rel: p for p in view.prompts}
     prompt_of: dict[str, pc.Prompt] = {}
     for p in view.prompts:
@@ -264,11 +310,9 @@ def ref_of(p: pc.Prompt) -> str:
 def stale_requests(view: View) -> dict[str, str]:
     """CC18 Do 5: {request id: prompt status} for each open or answered request whose prompt is now deployed or done
     (answered by the status; only ``close_stale`` or ``deploy-run`` closes it)."""
-    import prompt_requests as pq
-
     status = {ref_of(p).lower(): str(p.meta.get("status") or p.status) for p in view.prompts}
     out = {}
-    for r in pq.load():
+    for r in view.requests:
         st = status.get(str(r.get("prompt") or "").lower())
         if r.get("state") in ("open", "answered") and st in ("deployed", "done"):
             out[r["id"]] = st
@@ -277,10 +321,8 @@ def stale_requests(view: View) -> dict[str, str]:
 
 def open_requests(view: View) -> list[dict[str, Any]]:
     """The deploy requests still waiting on the owner: open and not stale, oldest first."""
-    import prompt_requests as pq
-
     stale = stale_requests(view)
-    return [r for r in pq.load() if r.get("state") == "open" and r["id"] not in stale]
+    return [r for r in view.requests if r.get("state") == "open" and r["id"] not in stale]
 
 
 ANSWER_STALE_S = 86400  # CC37 Do 3: an answered request this old was never run
@@ -298,11 +340,9 @@ def stale_answer(r: dict[str, Any], now: float) -> str | None:
 def answered_stale(view: View) -> list[dict[str, Any]]:
     """CC37 Do 3: the answered requests nobody ran (over 24 h), oldest first, each with its ``stale`` text; a request
     whose prompt is deployed or done is CC18's stale kind instead (``--close-stale`` closes it)."""
-    import prompt_requests as pq
-
     by_status = stale_requests(view)
     out = []
-    for r in pq.load():
+    for r in view.requests:
         why = stale_answer(r, view.now)
         if why and r["id"] not in by_status:
             out.append({**r, "stale": why})
@@ -314,14 +354,13 @@ def request_rows(view: View) -> list[dict[str, Any]]:
     or done yet, oldest first, with its age, the units its prompt waits on, its facts and its stale text."""
     import prompt_deploy as pd
     import prompt_plan as pp
-    import prompt_requests as pq
 
     by_status = stale_requests(view)
-    reqs = [r for r in pq.load() if r.get("state") in ("open", "answered") and r["id"] not in by_status]
+    reqs = [r for r in view.requests if r.get("state") in ("open", "answered") and r["id"] not in by_status]
     waits: dict[str, list[str]] | None = None
     if reqs:
         try:
-            umap = pd.load_map(view.spec)
+            umap = view.unit_map()
             if umap is not None:
                 asked = {str(r.get("prompt") or "").lower() for r in reqs}
                 only = {p.rel for p in view.prompts if ref_of(p).lower() in asked}
@@ -366,7 +405,7 @@ def restart_plan_row(view: View, reqs: list[dict[str, Any]]) -> dict[str, Any] |
     import prompt_plan as pp
 
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
         if umap is None:
             return None
         # CC32: plan only what the item shows, the requested prompts and every on-main one (deploy-run ships all of
@@ -406,7 +445,7 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
     import prompt_ready as pr
 
     rows = session_rows(view) if rows is None else rows
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     items: list[dict[str, Any]] = []
 
     def add(kind: str, ref: str, since: float | None, rel: str | None = None, **fields: Any) -> None:
@@ -474,6 +513,41 @@ def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict
     """``needs_you_rows`` with each row's ``detail`` and ``action`` texts (what ``inbox``, the morning and ``--json``
     have always read)."""
     return [cc_render.legacy_item(it) for it in needs_you_rows(view, rows)]
+
+
+STALE_CLAIM_S = 86400  # CC43 Do 6: a running prompt whose holder ended this long ago
+
+
+def stale_claims(view: View, edits: bool = True) -> list[dict[str, Any]]:
+    """CC43 Do 6 (live 11-13: L28's holder had ended with its claim in place while L35 was stacked on it): each
+    running prompt whose holder is not live and was last seen over a day ago (its prompt's ``updated`` when its
+    tracker file is gone), oldest first, with its worktree's uncommitted-edit count (``edits``) and the line that
+    takes it over. Report only: nothing here releases a claim or touches a worktree."""
+    by_sid = {str(s["session_id"]): s for s in view.sessions}
+    repos = {os.path.normpath(str(view.spec["repo"]))} | {os.path.normpath(str(r["path"]))
+                                                           for r in view.spec.get("repos") or [] if r.get("path")}
+    out = []
+    for p in view.prompts:
+        sid = str(p.meta.get("session_id") or "")
+        if str(p.meta.get("status") or p.status) != "running" or not sid or sid in view.live:
+            continue
+        s = by_sid.get(sid)
+        seen = pc._parse_iso((s or {}).get("last_seen")) or pc._parse_iso(p.meta.get("updated"))
+        if seen is None or view.now - seen <= STALE_CLAIM_S:
+            continue
+        wt = str((s or {}).get("worktree") or "").rstrip("/")
+        wt = wt if wt and os.path.isdir(wt) and os.path.normpath(wt) not in repos else ""
+        row = {"ref": ref_of(p), "prompt": p, "sid8": sid[:8], "ended_s": view.now - seen, "worktree": wt,
+               "edits": None, "claim": f"command_center.py claim {ref_of(p)} --session <yours>"}
+        if edits and wt:
+            try:
+                got = subprocess.run(["git", "-C", wt, "status", "--porcelain"], capture_output=True, text=True,
+                                     timeout=20)
+                row["edits"] = len(got.stdout.splitlines()) if got.returncode == 0 else None
+            except (OSError, subprocess.SubprocessError):
+                pass
+        out.append(row)
+    return sorted(out, key=lambda r: -r["ended_s"])
 
 
 def stalled_facts(view: View, p: pc.Prompt, on_branch: bool = False) -> dict[str, Any]:
@@ -602,9 +676,9 @@ def request_lines(queued: list[dict[str, Any]], req: dict[str, Any] | None) -> l
     return out + ([total] if total else [])
 
 
-def session_names() -> dict[str, str]:
+def session_names(view: View) -> dict[str, str]:
     """{session id: the name SendMessage addresses it by} for each Claude Code session whose process is alive."""
-    return {str(d["sessionId"]): str(d["name"]) for d in pc.claude_sessions() if d.get("name")}
+    return {str(d["sessionId"]): str(d["name"]) for d in view.claude_sessions if d.get("name")}
 
 
 def who(sid: str, names: dict[str, str], by_sid: dict[str, dict[str, Any]]) -> str:
@@ -619,8 +693,8 @@ def cc_holder(view: View, exclude: str | None) -> dict[str, str] | None:
     ``exclude`` and every session this process runs under (its pid an ancestor), not only the env var's."""
     import prompt_ready as pr
 
-    live = pc.live_session_ids(view.sessions, view.now)
-    names = session_names()
+    live = view.live
+    names = session_names(view)
     mine = pr.own_session_ids() | ({exclude} if exclude else set())
     coord = str(view.spec.get("deploy_coordinator") or "").strip()
     if coord:
@@ -691,11 +765,10 @@ def short_unit(name: str, umap: dict[str, Any]) -> str:
 
 def _next(view: View) -> dict[str, list[dict[str, Any]]]:
     """``next_prompts`` (first per module), with the unit map when one loads."""
-    import prompt_deploy as pd
     import prompt_plan as pp
 
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
     except (OSError, ValueError):
         umap = None
     return pp.next_prompts(view, umap, False)
@@ -707,6 +780,7 @@ def work_queue(view: View, startable: int | None = None) -> dict[str, int]:
 
     return {"running": sum(len(m["running"]) for m in view.modules),
             "stalled": sum(len(m["stalled"]) for m in view.modules) + len(stale_branches(view)),
+            "stale_claims": len(stale_claims(view, edits=False)),  # CC43 Do 6
             "parked": len(parked(view)), "proofs_owed": len(pp.proofs(view.prompts)),
             "startable": len(_next(view)["start"]) if startable is None else startable}
 
@@ -721,7 +795,7 @@ def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
 
     # a request for a deployed prompt still lifts it here (CC16; `top_prompts` drops one answered OK): only the
     # Needs you count leaves stale requests out (CC18 Do 5)
-    return pp.top_prompts(view, [r for r in pq.load() if r.get("state") not in pq.CLOSED], owner_only_ask, module)
+    return pp.top_prompts(view, [r for r in view.requests if r.get("state") not in pq.CLOSED], owner_only_ask, module)
 
 
 
@@ -872,12 +946,11 @@ def parked_disk(rep: dict[str, Any]) -> tuple[list[tuple[str | None, list[dict[s
 def deploy_line(view: View) -> str | None:
     """``Deploy: OK | WAIT (<first reason>) · last deploy <age>`` from the cheap checks only (freeze file, locks,
     merge state, memory): the view runs no psql and no systemctl. None without a unit map."""
-    import prompt_deploy as pd
     import prompt_ready as pr
     import prompt_run as prun
 
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
     except (OSError, ValueError):
         return None
     if umap is None:
@@ -1376,7 +1449,7 @@ def cleanup_after(view: View, p: pc.Prompt, dry_run: bool = False) -> None:
                     sbx_root=str(view.spec.get("sbx_root") or pcl.SBX_ROOT))
     # CC33: a tree another live session works in is never this prompt's to remove (live 11-13: CC32's done removed
     # CC33's fresh worktree, its HEAD = CC32's landing merge)
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     others = {str(s.get("worktree")).rstrip("/"): str(s["session_id"])[:8] for s in view.sessions
               if s.get("worktree") and str(s["session_id"]) in live and str(s["session_id"]) not in sids
               and s.get("prompt_file") != p.rel}
@@ -1655,7 +1728,7 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
     except LookupError as e:
         print(e, file=sys.stderr)
         return 2
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     sid = claim_session(getattr(args, "session", None), live)
     if sid is None:
         return 2
@@ -1845,7 +1918,7 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
         out += [ml.line_text(f) for f in ml.findings(str(view.spec["repo"]), str(view.spec.get("main_branch") or "main"),
                                                      view.now - days * 86400)]
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
     except (OSError, ValueError):
         umap = None
     if umap and not module:
@@ -2182,7 +2255,7 @@ def cmd_board_check(view: View, args: argparse.Namespace) -> int:
 
 def cmd_sort(view: View, args: argparse.Namespace) -> int:
     """File every prompt under its module's Completed/ or Pending/ folder; a live running prompt stays put."""
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     repo = Path(str(view.spec["repo"]))
     paths: list[str] = []
     count = 0
@@ -2238,7 +2311,7 @@ def cmd_prompts(view: View, args: argparse.Namespace) -> int:
         return 2
     rows: dict[str, list[str]] = {}
     misfiled = 0
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     for p in view.prompts:
         if p.legacy or (args.module and p.module != args.module) or (args.status and p.status not in args.status):
             continue
@@ -2331,7 +2404,7 @@ def cmd_deploy_check(view: View, args: argparse.Namespace) -> int:
     import prompt_deploy as pd
 
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
     except (OSError, ValueError) as e:
         print(f"unit map unreadable: {e}", file=sys.stderr)
         return 2
@@ -2399,9 +2472,9 @@ def apply_live(view: View, results: list[dict[str, Any]], no_commit: bool) -> li
 def _live_others(view: View) -> list[str]:
     """Every live session but this one, by the name SendMessage reaches (CC26 Do 1)."""
     own = os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     by_sid = {str(s["session_id"]): s for s in view.sessions}
-    names = session_names()
+    names = session_names(view)
     return [who(s, names, by_sid) for s in sorted(live) if not (own and s.startswith(own[:8]))]
 
 
@@ -2477,10 +2550,10 @@ def tell_lines(view: View, rels: list[str]) -> list[str]:
     The /cc session sends each line with SendMessage (CC9: peers asked "is it live?" by hand)."""
     import prompt_plan as pp
 
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     by_sid = {str(s["session_id"]): s for s in view.sessions}
     by_rel = {p.rel: p for p in view.prompts}
-    names = session_names()
+    names = session_names(view)
     out = []
     for rel in rels:
         p = by_rel.get(rel)
@@ -2498,7 +2571,7 @@ def mark_proof_owed(view: View, rels: list[str], no_commit: bool) -> list[str]:
     """CC26 Do 2: each of ``rels`` (the prompts a deploy just set deployed) whose holder is not live gets
     ``proof_owed: <when it deployed>`` (once), so its proof is listed in /cc until ``set … done``, not printed once
     and lost (L16, L19B 11-09). One commit; the rels it marked."""
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     wanted = set(rels)
     marked: list[str] = []
     for p in view.prompts:
@@ -2616,7 +2689,7 @@ def _plan_inputs(view: View, args: argparse.Namespace) -> tuple[list[pc.Prompt],
     import prompt_deploy as pd
 
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
     except (OSError, ValueError) as e:
         print(f"unit map unreadable: {e}", file=sys.stderr)
         return None
@@ -3002,11 +3075,10 @@ def proofs_legacy(view: View, args: argparse.Namespace) -> int:
 
 
 def cmd_next(view: View, args: argparse.Namespace) -> int:
-    import prompt_deploy as pd
     import prompt_plan as pp
 
     try:
-        umap = pd.load_map(view.spec)
+        umap = view.unit_map()
     except (OSError, ValueError):
         umap = None
     got = pp.next_prompts(view, umap, args.parallel)
@@ -3254,7 +3326,7 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
     sort_args = argparse.Namespace(dry_run=args.dry_run, no_commit=args.no_commit)
     cmd_sort(view, sort_args)
     repos = [str(view.spec["repo"])] + [str(r["path"]) for r in view.spec.get("repos") or [] if r.get("path")]
-    live = pc.live_session_ids(view.sessions, view.now)
+    live = view.live
     live_paths = {str(s.get(k)).rstrip("/") for s in view.sessions if str(s.get("session_id")) in live
                   for k in ("worktree", "last_cwd") if s.get(k)}
     rows = pcl.tidy_plan(repos, live_paths, pcl.prompt_refs(view.prompts),
@@ -3273,6 +3345,11 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
         stale = stale_requests(view)
         if stale:
             print("would close stale deploy requests: " + ", ".join(stale))
+    for c in stale_claims(view):  # CC43 Do 6: report only, in a dry run and a real one
+        where = (f"{c['worktree']}: {c['edits']} uncommitted edit{'s' if c['edits'] != 1 else ''}"
+                 if c["worktree"] and c["edits"] is not None else c["worktree"] or "no worktree")
+        print(f"STALE CLAIM {c['ref']}: holder {c['sid8']} ended {age(c['ended_s'])} ago · {where} "
+              f"→ {c['claim']}")
     return 0
 
 
@@ -3687,7 +3764,7 @@ def _main(argv: list[str] | None = None) -> int:
         import prompt_migrate
 
         return prompt_migrate.main(cfg, args.module, args.dry_run, args.force)
-    rc = _dispatch(View(cfg, now), args)
+    rc = _dispatch(View(cfg, now, all_sessions=bool(getattr(args, "all", False))), args)
     if refreshes(args):  # CC35: bounded like every tail step; a slow page never holds a write's exit
         tail_step("page", lambda: refresh_html(cfg, now if args.now else time.time()) or True, say_done=False)
     return rc

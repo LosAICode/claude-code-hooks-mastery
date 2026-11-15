@@ -589,7 +589,9 @@ The rest of CC29, once CC27's nights and CC28's deploy windows existed. Logic in
     removes the rest, branch with `-d`;
   - leftover `sbx-nightly-*` copies, except while the night lock is held, which `lock_held` checks read-only and
     never creates;
-  - `requests --close-stale`.
+  - `requests --close-stale`;
+  - (CC43) a `STALE CLAIM` line per running prompt whose holder ended over a day ago: holder sid8, how long ago,
+    its worktree's uncommitted-edit count and the `claim <ref> --session <yours>` line. Report only, dry or not.
 
   Every KEEP prints its reason. The first real dry run (11-10) would have removed 24 landed, clean worktrees.
 - **`scripts/morning_run.py [--date D] [--again]`** runs `night-fixes`, `tidy`, `proof-sweep` and `morning --write`
@@ -862,6 +864,27 @@ rebuilt from the same rows. All wording lives in `scripts/cc_render.py` (`landin
 `render_html`); `command_center.py` builds the data (`needs_you_rows`, `restart_plan_row`, `stalled_facts`) and
 re-exports the moved helpers. `--json` keeps every key and adds `needs_you_rows` and `landing: {lines, width}`.
 `prompt_morning.session_summary` no longer prints the report path; its picks use repo-relative paths.
+
+## Each store read once; stale claims named (CC43, 2026-11-14)
+
+Measured 11-14 on the live tree, one warm bare landing (before): 2.2-2.35 s; `requests.jsonl` opened 7 times, the unit
+map 2, `~/.claude/sessions` scanned 6 times, 561 tracker files opened (560 on disk, 161 written in the last 7 days).
+
+- **Once per `View`** (`command_center.View`): `view.requests` (re-read only when `requests.jsonl`'s mtime or size
+  changed, so a write in the same command is seen), `view.unit_map()`, `view.claude_sessions` / `view.alive` /
+  `view.live`. The four request filters (`stale_requests`, `open_requests`, `answered_stale`, `request_rows`) and
+  `top` read `view.requests`; `pc.join` takes the view's `alive` set. Commands that write requests keep calling
+  `prompt_requests.load()`.
+- **Fewer tracker files**: `View` passes `load_sessions(dir, 7 d, keep=<every session_id a prompt names>)`: a tracker
+  file unwritten for 7 days is not opened unless a prompt names its session. `--all` reads them all. Other callers of
+  `load_sessions` (`sessions.py`, the tracker hook, `usage_cache`, `migrate`) are unchanged.
+- **Landing cache hygiene**: a save by a run that used the `files` section drops each `files` entry no `landing` entry
+  names (by its ref or its sha) and the run did not read or write (`touched()` caches running prompts' commits, which
+  have no landing entry yet).
+- **Stale claims**: `stale_claims(view)` = running prompts whose holder is not live and was last seen over 24 h ago
+  (the prompt's `updated` when its tracker file is gone). `tidy` prints them (above); the landing's Queue line adds
+  `N holder(s) ended > 1 d (tidy)` and `work`'s Stalled heading the same count. Nothing releases a claim or touches a
+  worktree: a session (`claim … --session <yours>`) or the owner acts.
 
 ## What the hooks do
 
