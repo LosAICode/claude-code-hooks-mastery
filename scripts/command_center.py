@@ -639,6 +639,7 @@ def view_sections(view: View) -> dict[str, Any]:
                    "disk": {"report": rep, "hygiene": hyg}, "today_cost": today_cost,
                    "morning": morning_header(view), "morning_report": morning_report(view)},
         "needs_you": items,
+        "repo": str(view.spec["repo"]),  # CC45: the landing's run lines are absolute
         "open_requests": reqs,
         "sessions": rows,
         "session_counts": counts,

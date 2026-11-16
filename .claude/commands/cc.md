@@ -5,8 +5,10 @@ allowed-tools: Bash(python3 /opt/claude-code-hooks-mastery/scripts/command_cente
 
 Run `python3 /opt/claude-code-hooks-mastery/scripts/command_center.py $ARGUMENTS` and show its output as is, in a
 code block. Then, in one line, name what is under "Needs you" (the restart plan, waiting sessions, holds, blocked
-prompts, decisions), if anything. The bare view fits one screen (CC39): `work` has the session work (Stalled, Next
-up, Proofs owed, Parked) and `--full` every old section.
+prompts, decisions), if anything. Each blocked prompt, decision (no live session) and Top row carries its `→ run
+<full path>` line (CC45): keep those lines whole, never shorten a path. Apart from Needs you and the run lines the bare
+view fits one screen (CC39): `work` has the session work (Stalled, Next up, Proofs owed, Parked) and `--full` every old
+section.
 
 Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
 
