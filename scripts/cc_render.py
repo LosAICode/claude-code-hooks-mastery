@@ -34,7 +34,8 @@ def bind(module: Any) -> None:
 
 WIDTH = 120  # CC18: the owner's terminal; CC39: the cap
 PIPE_WIDTH = 100  # CC39 Do 9: stdout is no terminal (a Bash tool, a pipe)
-LANDING_LINES = 45  # CC39: the bare landing fits one screen
+LANDING_LINES = 45  # CC39: the bare landing fits one screen; CC45 (owner 11-15): Needs you and run lines may pass it
+TOP_MIN = 3  # CC45: Top keeps this many rows (with their run lines) however long Needs you is
 
 
 def age(seconds: float) -> str:
@@ -432,10 +433,19 @@ _HINTS = {
     "escalated": 'Decisions ⏰ 7 d+ → set <ref> --needs-owner "answered: <your words>" (or answer in its session)',
     "waiting": "Waiting → answer in that session",
     "held": 'Held → unhold <ref> --owner "<your words>"',
-    "blocked": "Blocked → answer in its session, or run its prompt after your OK (--full has each path)",
+    "blocked": "Blocked → answer in its session, or paste its run line after your OK",
     "decision": 'Decisions → set <ref> --needs-owner "answered: <your words>" (or answer in its session)',
     "memory": "MEMORY.md → a session moves the oldest \"Current work\" lines (/cc never edits memory)",
 }
+
+
+RUN_PREFIX = "      → run "
+
+
+def run_line(s: dict[str, Any], rel: str) -> str:
+    """CC45 (owner 11-15): the line to paste, with the prompt's absolute path; never clipped (a cut path cannot be
+    pasted), so the terminal wraps it."""
+    return RUN_PREFIX + str(Path(str(s.get("repo") or ".")) / rel)
 
 
 def _group(it: dict[str, Any]) -> str:
@@ -510,6 +520,8 @@ def needs_you_block(s: dict[str, Any], w: int, on: bool) -> tuple[list[str], set
         if it.get("ref") and "/" in str(it["ref"]):
             refs.add(str(it["ref"]).lower())
         out.append(clip(f"{num}{when + ' ' if when else ''}{body}", w))
+        if k in ("blocked", "decision") and it.get("rel") and not it.get("session"):
+            out.append(run_line(s, it["rel"]))  # CC45: a live session is answered there, never taken over
     return out, refs, sids
 
 
@@ -574,7 +586,7 @@ def landing(s: dict[str, Any], now: float, w: int | None = None, morning: bool =
         mods = [clip(f"Modules: {len(busy)} with work · {len(others)} more → --all ({names})", w)]
     room -= len(mods)
     tops = [r for r in q.get("top_all") or q["top"] if (r["module"] + "/" + (r["id"] or r["name"])).lower() not in refs]
-    k = max(0, min(5, room - 1, len(tops)))
+    k = min(len(tops), max(TOP_MIN, min(5, (room - 1) // 2)))  # CC45: each row has its run line; 3 rows at least
     if not k and q.get("top_total"):
         drills.append("ranked: /cc-top")
     out[wq] = clip("Work queue → " + " · ".join(drills) if drills else "Work queue: empty", w)
@@ -585,8 +597,10 @@ def landing(s: dict[str, Any], now: float, w: int | None = None, morning: bool =
             mark = pc.MARKS.get(r["status"], "?")
             line = clip(f"  #{r['rank']} {ref} {mark} {r['status']} · {fit(r['title'] or r['name'], 40)} · {r['why']}", w)
             out.append(paint(line, r["status"], r["status"], on))
+            if r.get("rel"):
+                out.append(run_line(s, r["rel"]))
     out += mods
-    return [x if "\x1b" in x else clip(x, w) for x in out]
+    return [x if "\x1b" in x or x.startswith(RUN_PREFIX) else clip(x, w) for x in out]
 
 
 # --- work: what sessions do ---------------------------------------------------------------------------------------

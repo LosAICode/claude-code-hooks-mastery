@@ -855,15 +855,20 @@ paragraphs). Now the bare landing is at most 45 lines (`cc_render.LANDING_LINES`
   disk line only past a ⚠ threshold, and `Morning <date> · report reports/morning/<date>.md` on the first bare landing
   of the day (`landing-seen.json` next to the CC32 landing cache; nothing written with `CC_LANDING_CACHE=off`).
 - **Needs you** always prints in full: one heading per run of one kind carries its hint once (`Waiting → answer in that
-  session`, `Blocked → … (--full has each path)`, `Decisions → set <ref> --needs-owner "answered: <your words>" …`),
-  then one numbered line per item (1..n, no gap). The restart plan is 3 lines (requests → units and guards; proofs and
-  credits, naming any over 5 cr; the `deploy-run --owner-ok` line). Decisions: 10 shown, then `+N more: inbox`.
+  session`, `Blocked → … paste its run line after your OK`, `Decisions → set <ref> --needs-owner "answered: <your
+  words>" …`), then one numbered line per item (1..n, no gap). The restart plan is 3 lines (requests → units and
+  guards; proofs and credits, naming any over 5 cr; the `deploy-run --owner-ok` line). Decisions: 10 shown, then
+  `+N more: inbox`.
 - **Sessions**: `Sessions · K more live (M under Needs you)`, then each live session not already printed, with no `$`.
 - **Work queue**: one line of drill-downs (`stalled & parked 3.5 GB: /cc work · proofs owed: proofs · startable:
   next`); its counts are in the header.
-- **Top** gets the lines left (0-5 rows, refs already printed skipped), and **Modules** collapses to one line
+- **Top** gets the lines left (3-5 rows since CC45, refs already printed skipped), and **Modules** collapses to one line
   (`Modules: N with work · M more → --all (names)`) when its block does not fit. Owner decision 11-14: the owner's
   rows are never cut; what drops out is in `--full`, `work` and `top`.
+- **Run lines (CC45, owner 11-15)**: under each blocked prompt and each shown decision with no live session, and under
+  each Top row, `      → run <repo>/<rel>`: the absolute path, never cut (the terminal wraps it). A row with a live
+  session gets none (answer it there; a `run` would take the prompt from its holder). Needs you and these lines may
+  push the landing past 45 lines; the rest still fits, and Top keeps at least 3 rows (`TOP_MIN`).
 
 `work` prints Stalled, Next up, Proofs owed, Parked and Parked N GB, each heading with its hint once and rows with only
 the specifics; 3+ rows whose ids share a stem and a common word prefix or suffix collapse to one

@@ -120,12 +120,22 @@ def landing(capsys):
     return out_of(capsys).rstrip("\n").split("\n")
 
 
+def screen(lines):
+    """CC45 (owner 11-15): Needs you and the run lines may pass one screen; what is left must still fit 45 lines."""
+    lines = [x for x in lines if not x.startswith("      → run ")]
+    head = next((i for i, x in enumerate(lines) if x.startswith("Needs you (")), None)
+    if head is None:
+        return lines
+    end = next((i for i, x in enumerate(lines) if i > head and x.startswith("Sessions")), len(lines))
+    return lines[:head] + lines[end:]
+
+
 # --- the five tests the prompt names (red on main) ------------------------------------------------------------------
 
 
 def test_the_bare_landing_is_at_most_45_lines_and_100_columns(big, capsys):
-    lines = landing(capsys)
-    assert len(lines) <= 45, "\n".join(lines)
+    lines = [x for x in landing(capsys) if not x.startswith("      → run ")]  # CC45: a path is never cut
+    assert len(screen(lines)) <= 45, "\n".join(lines)
     wide = [x for x in lines if cc.cols(x) > 100]
     assert not wide, wide
 
@@ -213,7 +223,7 @@ def test_the_morning_report_shows_once_a_day_as_a_relative_path(big, capsys, mon
     (morning / "2026-11-14.md").write_text("# report\n")
     monkeypatch.setenv("CC_LANDING_CACHE", str(big["tmp"] / "cache" / "landing.json"))
     first = out_of(capsys)
-    assert "Morning 2026-11-14 · report " in first and len(first.splitlines()) <= 45
+    assert "Morning 2026-11-14 · report " in first and len(screen(first.splitlines())) <= 45
     assert pm.report_rel("2026-11-14", root=big["tmp"]) == "morning/2026-11-14.md"
     assert "Morning 2026-11-14" not in out_of(capsys)
     assert "Morning 2026-11-14" in out_of(capsys, "--full")  # --full always says it
@@ -227,7 +237,7 @@ def test_json_keeps_every_key_and_adds_rows(big, capsys):
     items = data["needs_you"]
     assert items[0]["kind"] == "restart plan" and len(items[0]["proofs"]) == 12
     assert all(isinstance(i["detail"], str) and isinstance(i["action"], str) for i in items)
-    assert "needs_you_rows" in data and data["landing"]["lines"] <= 45
+    assert "needs_you_rows" in data and data["landing"]["lines"] == len(landing(capsys))  # CC45: may pass 45
 
 
 def test_html_still_renders_from_the_same_sections(big):
