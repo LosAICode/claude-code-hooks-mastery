@@ -505,11 +505,18 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
         if quote is not None:
             seen.add(p.rel)
             add("held", ref_of(p), _since(p), p.rel, quote=quote)
+    todos: list[dict[str, Any]] = []
     for m in view.modules:
         for p in m["blocked"]:
             if p.rel in seen:
                 continue
             seen.add(p.rel)
+            if meta_str(p, "kind") == "owner-todo":  # CC46 Do 5: a carried owner item, grouped apart from decisions
+                since = _since(p)
+                todos.append({"kind": "owner-todo", "ref": ref_of(p), "rel": p.rel, "reason": owner_ask(p),
+                              "parent": meta_str(p, "parent"), "session": live_sid(view, p, live),
+                              "age_s": int(view.now - since) if since is not None else None})
+                continue
             add("blocked", ref_of(p), _since(p), p.rel, reason=owner_ask(p) or meta_str(p, "notes"),
                 session=live_sid(view, p, live))
     decisions = []
@@ -527,6 +534,7 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
     # CC37 Do 2: a decision past 7 days rises above the waiting sessions (oldest first), the rest stay last
     items[waiting_at:waiting_at] = [d for d in ordered if d["escalated"]]
     items += [d for d in ordered if not d["escalated"]]
+    items += sorted(todos, key=lambda t: -(t["age_s"] or 0))  # oldest first
     mem = memory_item(view)
     if mem:  # CC37 Do 5: report only; /cc never edits memory
         items.append(mem)
@@ -639,6 +647,7 @@ def view_sections(view: View) -> dict[str, Any]:
                    "disk": {"report": rep, "hygiene": hyg}, "today_cost": today_cost,
                    "morning": morning_header(view), "morning_report": morning_report(view)},
         "needs_you": items,
+        "flow": _flow(view),  # CC46: each open prompt in one stage
         "repo": str(view.spec["repo"]),  # CC45: the landing's run lines are absolute
         "open_requests": reqs,
         "sessions": rows,
@@ -654,6 +663,12 @@ def view_sections(view: View) -> dict[str, Any]:
         "disk_report": rep,
         "usage": usage,
     }
+
+
+def _flow(view: View, module: str | None = None) -> dict[str, Any]:
+    import prompt_plan as pp
+
+    return pp.flow(view, module)
 
 
 def _cost(c: Any) -> str:
@@ -844,7 +859,39 @@ def _top_rows(view: View, module: str | None = None) -> dict[str, Any]:
 
     # a request for a deployed prompt still lifts it here (CC16; `top_prompts` drops one answered OK): only the
     # Needs you count leaves stale requests out (CC18 Do 5)
-    return pp.top_prompts(view, [r for r in view.requests if r.get("state") not in pq.REQUEST_CLOSED], owner_only_ask, module)
+    return pp.top_prompts(view, [r for r in view.requests if r.get("state") not in pq.REQUEST_CLOSED], owner_only_ask, module,
+                          waits=deploy_waits(view))
+
+
+def deploy_waits(view: View) -> dict[str, list[str]] | None:
+    """CC46: ``module/id`` (lower) → the short names of the units each on-main prompt's commits need (git and the
+    unit map only: the bare view runs no ``systemctl``, CC9; on-main means its restart has not happened yet). A
+    deployed prompt is live already. None when there is no unit map or it cannot be read."""
+    import prompt_deploy as pd
+
+    def build() -> dict[str, list[str]] | None:
+        try:
+            umap = view.unit_map()
+            if umap is None:
+                return None
+            history = pd.history_for(view.spec)
+            out: dict[str, list[str]] = {}
+            for p in view.prompts:
+                if p.status != "on-main" or not p.has_frontmatter or p.legacy:
+                    continue
+                units: set[str] = set()
+                for ref in pc.commits_of(p.meta):
+                    got, _ = history.landing(ref)
+                    if got and not got.get("repo"):  # another repo's commit needs none of this map's units
+                        units |= pd.needs(got["files"], umap)[0]
+                order = list(umap.get("order") or [])
+                ranked = sorted(units, key=lambda u: (order.index(u) if u in order else len(order), u))
+                out[f"{p.module}/{p.id or p.name}".lower()] = [short_unit(u, umap) for u in pd.compact(ranked, umap)]
+            return out
+        except (OSError, ValueError, KeyError):
+            return None
+
+    return view._once("deploy_waits", build)
 
 
 
@@ -1386,8 +1433,16 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     if why_not:
         print(why_not, file=sys.stderr)
         return 2
+    carry = getattr(args, "carry", None)
+    if carry is not None:
+        why_not = carry_refusal(p, args)
+        if why_not:
+            print(why_not, file=sys.stderr)
+            return 2
     holder = forced_holder(view, p, args)
     if args.dry_run:
+        if carry is not None:
+            print(f"--carry would write {carry_rel(view, p)} (blocked, needs_owner: {carry}) with its own issue")
         if args.status not in pc.CLOSED:
             print(f"--dry-run shows the clean-up of a finished prompt ({', '.join(pc.CLOSED)})", file=sys.stderr)
             return 2
@@ -1405,6 +1460,9 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     expect = {"status": (p.meta.get("status"),)} if getattr(args, "expect_status", None) else None
     replace = getattr(args, "replace_notes", None)
     with signals_held():  # CC35 Do 2: a kill waits until the file and its commit are written
+        todo = carry_todo(view, p, carry, args.proof) if carry is not None else None  # CC46 Do 5: before the parent
+        if carry is not None and todo is None:
+            return 2
         if replace is not None and old_notes and old_notes != replace:
             print(f"notes replaced; the old notes were: {old_notes}")  # CC34 Do 4: in full, before they go
         try:
@@ -1436,15 +1494,22 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
         print(f"{p.module} {p.id or p.name}: {p.status} → {args.status}")
         notify("" if holder else str(p.meta.get("session_id") or ""), "status", f"{ref_of(p)}: {p.status} → {args.status}, set by "
                f"{(own_sid() or 'a command')[:8]}" + (f" (proof: {args.proof})" if args.proof else ""), ref=ref_of(p))
-        sha = commit_change(view, [p.module], [p.rel, *moved], f"docs(prompts): {p.module} {p.id or p.name} → {args.status}",
-                            args.no_commit)
+        extra = [todo["rel"]] if todo else []  # a reused one too: an earlier run may have stopped before its commit
+        sha = commit_change(view, sorted({p.module, *(["ops"] if extra else [])}), [p.rel, *moved, *extra],
+                            f"docs(prompts): {p.module} {p.id or p.name} → {args.status}"
+                            + (f" (owner item carried to ops {todo['id']})" if todo else ""), args.no_commit)
         owed = dict((before or {}).get("owed") or {})  # an older write's unfinished tail is carried, never dropped
         comments = list(owed.get("comments") or [])
-        if args.comment or args.close or auto_comment(p.status, args.status, getattr(args, "no_comment", False)):
+        close = bool(args.close or todo)  # CC46: a carry closes the parent's issue, linking the owner to-do
+        if args.comment or close or auto_comment(p.status, args.status, getattr(args, "no_comment", False)):
             numbers = pi.issues_of(p.meta)
             if numbers:
-                comments.append({"issue": str(numbers[0]), "body": comment_body(p, args), "close": bool(args.close),
-                                 "explicit": bool(args.comment or args.close)})
+                body = comment_body(p, args) + (
+                    f" · closed on its proven part ({args.proof}); owner item carried to "
+                    + (f"#{todo['issue']}" if todo.get("issue") else "its owner to-do") + f" (`{todo['rel']}`)"
+                    if todo else "")
+                comments.append({"issue": str(numbers[0]), "body": body, "close": close,
+                                 "explicit": bool(args.comment or close)})
             else:
                 print(f"{pi.label(p)} has no issue in its frontmatter; nothing posted (`issues` lists its candidates)")
         owed["comments"] = comments
@@ -1457,6 +1522,80 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
         print(f"written: {new_rel} {p.status} → {args.status} {_sha_word(sha, args.no_commit)}", flush=True)
         tail_start(f"{p.module} {p.id or p.name}", rerun_line(args))
     return run_owed(view, p, journal)
+
+
+def carry_refusal(p: pc.Prompt, args: argparse.Namespace) -> str | None:
+    """CC46 Do 5: ``--carry`` only closes a prompt (done), with the proven part named and the owner item given."""
+    ref = f"{p.module}/{p.id or p.name}"
+    if args.status != "done":
+        return f"--carry closes the proven part of {ref}: use it with done, not {args.status}"
+    if not str(args.carry or "").strip():
+        return "--carry needs the owner item: --carry \"<what only the owner can do>\""
+    if not str(args.proof or "").strip():
+        return f"--carry needs --proof \"<the proven part>\": what closes {ref} now"
+    if str(p.meta.get("kind") or "") == "owner-todo":
+        return f"{ref} is an owner to-do already: close it with done --no-deploy \"owner item\" --proof \"<what was done>\""
+    return None
+
+
+def carry_id(p: pc.Prompt) -> str:
+    return f"OT-{p.module}-{p.id or p.name}"
+
+
+def carry_rel(view: View, p: pc.Prompt) -> str:
+    """``<Ops folder>/Pending/Ops-OT-<module>-<ID>.md`` (status blocked lives in Pending/)."""
+    spec = view.spec
+    folder = pc.module_folder(spec, "ops")
+    base = folder.relative_to(Path(str(spec["repo"]))) if folder else Path(str(spec["root"])) / "Ops"
+    if spec.get("status_folders"):
+        base = base / pc.status_folder("blocked")
+    return str(base / f"Ops-{carry_id(p)}.md")
+
+
+def build_carry(p: pc.Prompt, item: str, proof: str, issue: str, rel: str, now: str) -> str:
+    """The owner to-do prompt: blocked on the owner's item, naming its parent; closed by a session once it is done."""
+    ref, oid = f"{p.module}/{p.id or p.name}", carry_id(p)
+    parent_issue = (pi.issues_of(p.meta) or [None])[0]
+    meta = {"module": "ops", "id": oid, "kind": "owner-todo", "status": "blocked", "needs_owner": item,
+            "parent": ref, "cost": "as the owner item says (the owner's action); 0 credits for the session that records it",
+            "depends_on": [], "issue": issue or "", "updated": now,
+            "proof": f"the owner did it ({item}); a session records what was done"}
+    meta = {k: v for k, v in meta.items() if v != ""}
+    body = "\n".join([
+        f"# Ops {oid}: owner to-do carried from {ref}", "",
+        f"Carried on {now[:10]} by `set {ref} done --carry` (CC46): the proven part closed {ref}"
+        + (f" (#{parent_issue})" if parent_issue else "") + f", `{p.rel}`.", "",
+        "## Proven", proof, "",
+        "## What only the owner can do", item, "",
+        "## Close", f"When it is done, a session records it: `{CC_PY} set ops/{oid} done --no-deploy \"owner item\" "
+        f"--proof \"<what was done>\" --close`. If it is no longer needed: `set ops/{oid} skipped --close`.", ""])
+    return pc.dump_frontmatter(meta) + body
+
+
+def carry_todo(view: View, p: pc.Prompt, item: str, proof: str) -> dict[str, Any] | None:
+    """CC46 Do 5: write the owner to-do prompt (and its issue) for ``p``'s owner item; an existing one is reused (a
+    re-run creates nothing twice). {rel, id, issue, new}, or None when it could not be written."""
+    rel = carry_rel(view, p)
+    path = Path(str(view.spec["repo"])) / rel
+    if path.exists():
+        meta = pc.parse_frontmatter(path.read_text(errors="replace"))[0]
+        print(f"owner to-do exists: {rel}" + (f" (#{meta.get('issue')})" if meta.get("issue") else ""))
+        return {"rel": rel, "id": carry_id(p), "issue": str(meta.get("issue") or ""), "new": False}
+    ref = f"{p.module}/{p.id or p.name}"
+    parent_issue = (pi.issues_of(p.meta) or [None])[0]
+    issue = _create_issue(view, f"[Ops] {carry_id(p)}: owner to-do from {ref}",
+                          f"Owner to-do carried from {ref}" + (f" (#{parent_issue})" if parent_issue else "")
+                          + f" when its proven part closed it.\n\nWhat only the owner can do: {item}\n\nProven: {proof}"
+                          + f"\n\nPrompt: {rel}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(build_carry(p, item, proof, issue, rel, pc._now_iso()))
+    except OSError as e:
+        print(f"owner to-do NOT written ({type(e).__name__}: {rel}); {ref} left as it was", file=sys.stderr)
+        return None
+    subprocess.run(["git", "-C", str(view.spec["repo"]), "add", "--", rel], capture_output=True, timeout=30)
+    print(f"owner to-do: {rel}" + (f" (#{issue})" if issue else " (no issue: create it, then `issues --fix`)"))
+    return {"rel": rel, "id": carry_id(p), "issue": issue, "new": True}
 
 
 def run_owed(view: View, p: pc.Prompt, journal: dict[str, Any]) -> int:
@@ -1711,6 +1850,33 @@ def post_progress(view: View, p: pc.Prompt, args: argparse.Namespace) -> int:
         print(f"{pi.label(p)} has no issue in its frontmatter; nothing posted (`issues` lists its candidates)")
         return 0
     return 0 if post_comment(view, str(numbers[0]), comment_body(p, args), bool(getattr(args, "close", False))) else 1
+
+
+def issue_tidy(view: View, dry_run: bool = False) -> int:
+    """CC46 Do 6: close the open issue of each done, skipped or superseded prompt, with a comment naming why
+    (``--dry-run``: list them). 0 all closed (or none), 1 gh failed for one or more."""
+    try:
+        issues = pi.fetch_issues(str(view.spec["repo"]))
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print(f"  issues: gh issue list failed ({type(e).__name__}); none closed")
+        return 1
+    found = pi.audit([p for p in view.prompts if p.has_frontmatter], issues, view.cfg)["closed_open"]
+    rc = 0
+    for p, n in found:
+        ref = f"{p.module}/{p.id or p.name}"
+        if dry_run:
+            print(f"  WOULD CLOSE #{n}: {ref} is {p.status}")
+            continue
+        body = f"Prompt {ref} is {p.status} (`{p.rel}`); closed by `command_center.py tidy` (CC46)."
+        try:
+            pi.gh(str(view.spec["repo"]), "issue", "close", str(n), "--comment", body)
+            print(f"  closed #{n}: {ref} is {p.status}")
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"  #{n} ({ref}): gh issue close failed ({type(e).__name__}); left open")
+            rc = 1
+    if not found:
+        print("  issues: no closed prompt has an open issue")
+    return rc
 
 
 def cmd_issues(view: View, args: argparse.Namespace) -> int:
@@ -3306,14 +3472,52 @@ def cmd_proofs(view: View, args: argparse.Namespace) -> int:
     if args.legacy or args.close:
         return proofs_legacy(view, args)
     rows = pp.proofs([p for p in view.prompts if not args.module or p.module == args.module])
+    carry = getattr(args, "carry_candidates", False)
+    if carry:
+        rows = [r for r in rows if r.get("carry")]
     if args.json:
         print(json.dumps({"now": _iso(view.now), "proofs": rows}, indent=1, default=str))
         return 0
-    print(f"Proofs owed · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(rows)} deployed prompts, free first")
+    stamp = datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')
+    if carry:  # CC46 Do 5: a session reviews each, then closes the proven part and carries the owner item
+        print(f"Carry candidates · {stamp} · {len(rows)} deployed prompts with a recorded proof and an owner item")
+        for r in rows:
+            ref = f"{r['module']}/{r['id'] or r['name']}"
+            print(_proof_line(r))
+            print(f"      owner item: {fit(r['owner_item'], 110)}")
+            print(f'      → {CC_PY} set {ref} done --carry "<the owner item>" --proof "<the proven part>"')
+        if not rows:
+            print("  none")
+        return 0
+    counts = " · ".join(f"{n} {k}" for k in pp.RANKS if (n := sum(r["rank"] == k for r in rows)))
+    print(f"Proofs owed · {stamp} · {len(rows)} deployed prompts ({counts or 'none'}): proved first, owner last")
     print("\n".join(_proof_line(r) for r in rows) if rows else "  none")
     return 0
 
 
+def cmd_flow(view: View, args: argparse.Namespace) -> int:
+    """CC46 Do 1: each open prompt in exactly one stage; per stage its count, its oldest age and who acts next."""
+    fl = _flow(view, args.module)
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), **fl}, indent=1, default=str))
+        return 0
+    print(f"Flow · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {fl['total']} open prompts")
+    for st in fl["stages"]:
+        old = f" · oldest {age(st['oldest_s'])}" if st.get("oldest_s") is not None else ""
+        print(f"{st['stage']} {st['count']}{old} · next: {st['next']}")
+        items = st["items"] if args.all else st["items"][:5]
+        for r in items:
+            ref = f"{r['module']}/{r['id'] or r['name']}"
+            extra = f" · {r['rank']}" if r.get("rank") else ""
+            extra += f" · from {r['parent']}" if r.get("parent") else ""
+            when = age(r["age_s"]) if r.get("age_s") is not None else "?"
+            print(f"  {fit(ref, 28):<29}{r['status']:<10}{when:>5}  {fit(r['title'] or r['name'], 60)}{extra}")
+        if len(st["items"]) > len(items):
+            print(f"  +{len(st['items']) - len(items)} more: flow --all")
+    return 0
+
+
+CC_PY = "python3 /opt/claude-code-hooks-mastery/scripts/command_center.py"  # CC46: pasteable lines
 LEGACY_CLOSE = 'command_center.py proofs --legacy --close --owner-ok "<your words>"'
 
 
@@ -3531,7 +3735,21 @@ def cmd_morning(view: View, args: argparse.Namespace) -> int:
         return 0
     night_date, night = pm.night_for(date)
     old = [it for it in needs_you(view) if it.get("escalated")]  # CC37 Do 2
-    text = pm.build_report(view, date, top, night, fix_lines(view, night_date), request_rows(view), old)
+    closes = pm.night_closes(view, night_date, night, holder=lambda p: pc.live_holder(p.meta, view.live, own_sid()))
+    if args.dry_run:  # CC46: what the night would close, and what it keeps, with why; writes nothing
+        print(f"Night {night_date} closes (dry run):")
+        print("\n".join("  " + x[2:].replace("would close", "WOULD CLOSE").replace("keeps", "KEEP", 1)
+                        for x in pm.night_close_lines(closes)) or "  none")
+        print("Issues of closed prompts (dry run):")
+        return issue_tidy(view, dry_run=True)
+    done: dict[str, str] = {}
+    if args.write:  # CC46 Do 4 (owner 11-16: auto): the night closes the fixes it proves, through `set` itself
+        for r in (r for r in closes if r["close"]):
+            rc = main(r["args"])
+            done[r["ref"]] = "closed" if rc == 0 else f"close FAILED (rc {rc}; see the morning log)"
+        issue_tidy(view, dry_run=False)
+    text = pm.build_report(view, date, top, night, fix_lines(view, night_date) + pm.night_close_lines(closes, done),
+                           request_rows(view), old)
     if not args.write:
         print(text, end="")
         return 0
@@ -3606,7 +3824,8 @@ def cmd_night_fixes(view: View, args: argparse.Namespace) -> int:
 
 def cmd_tidy(view: View, args: argparse.Namespace) -> int:
     """CC29b Do 3: ``sort``; remove landed, clean worktrees nobody uses (CC14's ``keep_reason``, plus: a live
-    session's worktree stays) and leftover night sandbox copies; close stale deploy requests. Every KEEP says why."""
+    session's worktree stays) and leftover night sandbox copies; close stale deploy requests; CC46: close the open
+    issue of each done, skipped or superseded prompt. Every KEEP says why."""
     import prompt_cleanup as pcl
 
     sort_args = argparse.Namespace(dry_run=args.dry_run, no_commit=args.no_commit)
@@ -3642,6 +3861,8 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
                  if c["worktree"] and c["edits"] is not None else c["worktree"] or "no worktree")
         print(f"STALE CLAIM {c['ref']}: holder {c['sid8']} ended {age(c['ended_s'])} ago · {where} "
               f"→ {c['claim']}")
+    print(("Issues of closed prompts (dry run):" if args.dry_run else "Issues of closed prompts:"))  # CC46 Do 6
+    issue_tidy(view, dry_run=args.dry_run)
     return 0
 
 
@@ -3936,6 +4157,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                    help="don't post the automatic issue comment (on-main, deployed and done post one each, CC29)")
     s.add_argument("--no-deploy", dest="no_deploy", metavar="WHY",
                    help="done without deployed: docs or tooling no unit runs (writes `deployed: none: WHY`)")
+    s.add_argument("--carry", metavar="OWNER_ITEM",
+                   help="CC46, with done and --proof \"<the proven part>\": close what is proven and carry the owner-only "
+                        "item to its own Owner to-do prompt (Ops/Pending/Ops-OT-<module>-<ID>.md, blocked, + issue); "
+                        "the parent's issue closes with a link to it")
     s.add_argument("--keep-worktree", dest="keep_worktree", action="store_true",
                    help="done/skipped/superseded: leave its worktrees, branches and sandbox copies")
     s.add_argument("--dry-run", dest="dry_run", action="store_true",
@@ -4003,6 +4228,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             pl.add_argument("--close", action="store_true", help="with --legacy: set each done; needs --owner-ok")
             pl.add_argument("--owner-ok", dest="owner_ok", metavar="WORDS", help="the owner's words in this session")
             pl.add_argument("--no-commit", action="store_true")
+            pl.add_argument("--carry-candidates", dest="carry_candidates", action="store_true",
+                            help="CC46: deployed prompts with a recorded proof and an owner item, each with its "
+                                 "`set … done --carry` line (a session reviews each; nothing is carried here)")
+    fw = sub.add_parser("flow", help="CC46: each open prompt in one stage (building, landing, waits deploy, proving, "
+                                     "owner to-do, ready to close), with counts, oldest ages and who acts next (reads only)")
+    fw.add_argument("--module")
+    fw.add_argument("--all", action="store_true", help="every prompt in each stage (default: the 5 oldest)")
+    fw.add_argument("--json", action="store_true")
     nx = sub.add_parser("next", help="pending prompts that can start now (deps done, no run-last, no overlap)",
                         usage="%(prog)s [module] [--module M] [--parallel] [--json]")
     nx.add_argument("module_pos", nargs="?", metavar="module", help="one module's prompts (as --module)")
@@ -4033,6 +4266,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     mo.add_argument("--date", help="YYYY-MM-DD (default today)")
     mo.add_argument("--write", action="store_true")
     mo.add_argument("--summary", action="store_true", help="the session-start text instead")
+    mo.add_argument("--dry-run", dest="dry_run", action="store_true",
+                    help="CC46: what --write would close (night-proven fixes, issues of closed prompts); writes nothing")
     ho = sub.add_parser("hold", help="the owner holds a prompt: deploy-ready WAITs on it, deploy-run refuses it")
     ho.add_argument("ref", help="module/ID, ID or file name")
     ho.add_argument("--owner", required=True, metavar="QUOTE", help="the owner's words, quoted from this session")
@@ -4166,6 +4401,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_deploy_run(view, args)
     if args.cmd == "proofs":
         return cmd_proofs(view, args)
+    if args.cmd == "flow":
+        return cmd_flow(view, args)
     if args.cmd == "next":
         return cmd_next(view, args)
     if args.cmd == "top":

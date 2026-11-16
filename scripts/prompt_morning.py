@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ SWEEP_KIND = "proof-sweep"
 NIGHTLY_DIR = "/var/lib/neurogen-test/nightly"
 REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports" / "morning"
 SUMMARY_MAX_LINES = 8
+NO_CLAIM = ("on-main", "deployed")  # CC46: never offered as a `run` (prompt_plan.WAITS_DEPLOY)
 OWNER_QUOTE = ("ensure we don't skip any checks and balances and we don't rush through proofs, if I have to verify "
                "anything I will, or I have to make changes anywhere or updates I will")
 
@@ -90,7 +93,8 @@ def sweep_rows(view: Any) -> list[dict[str, Any]]:
                      "deployed": str(p.meta.get("deployed") or (datetime.fromtimestamp(at).isoformat() if at else "?")),
                      "days": max(0, int((view.now - at) // 86400)) if at else None,
                      "owed": bool(p.meta.get("proof_owed")), "proof": pr["proof"] if pr["source"] == "proof" else "",
-                     "asks": _owner_ask(p), "legacy": is_legacy(p)})
+                     "asks": _owner_ask(p), "legacy": is_legacy(p), "rank": pr.get("rank", ""),
+                     "carry": bool(pr.get("carry"))})
     return sorted(rows, key=lambda r: (r["at"] is None, r["at"] or 0, r["rel"]))
 
 
@@ -114,6 +118,8 @@ def _row_line(r: dict[str, Any]) -> str:
     age = f" ({r['days']} d)" if r["days"] is not None else ""
     head = f"- **{r['ref']}**: `{r['rel']}`; deployed `{r['deployed']}`{age}"
     head += "; its session was gone at deploy (proof owed)." if r["owed"] else "."
+    if r.get("rank"):  # CC46: proved (ready to close; `--carry` when an owner item is left), free, …, owner
+        head += f" Rank: **{r['rank']}**" + (" (carry candidate: `set … done --carry`)." if r.get("carry") else ".")
     if r["asks"]:
         head += f" **Waits on the owner:** {r['asks']}"
     if r["proof"]:
@@ -251,6 +257,127 @@ def night_lines(night: dict[str, Any] | None) -> list[str]:
         who = f"brought by {by.get('prompt') or '?'} (merge `{str(by.get('merge') or '?')[:9]}`)" if by else "cause not traced"
         nodes = f.get("nodes") or []
         lines.append(f"- NEW failure `{f.get('file')}` ({len(nodes)} node{'s' if len(nodes) != 1 else ''}): {who}")
+    return lines
+
+
+# --- CC46 Do 4: the night closes the fixes it proves ------------------------------------------------------
+
+_TEST_FILE = re.compile(r"(?<![\w/])tests/[\w./-]*?\w\.py\b")
+
+
+def night_verdicts(date: str) -> dict[str, str] | None:
+    """{test file: verdict} of the night ``date`` (``<NIGHTLY_DIR>/<date>/results.json``: PASS, EMPTY,
+    KNOWN-FAILURES, NEW-FAILURES), or None when it has none."""
+    path = Path(os.environ.get("NIGHTLY_RESULTS_DIR") or NIGHTLY_DIR) / date / "results.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    rows = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return {str(r["file"]): str(r.get("verdict") or "") for r in rows if isinstance(r, dict) and r.get("file")}
+
+
+def proof_files(p: pc.Prompt) -> list[str]:
+    """The test files a fix prompt's proof names (``tests/….py`` in ``proof:``), else its ``fix_for:`` file."""
+    got = list(dict.fromkeys(m.split("::", 1)[0] for m in _TEST_FILE.findall(str(p.meta.get("proof") or ""))))
+    return got or ([fix_file(p)] if fix_file(p) else [])
+
+
+def _git(repo: str, *args: str) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def is_ancestor(repo: str, sha: str, of: str) -> bool:
+    r = _git(repo, "merge-base", "--is-ancestor", sha, of)
+    return bool(r) and r.returncode == 0
+
+
+def changed_files(repo: str, sha: str) -> list[str] | None:
+    """What a commit changed (a merge: against its first parent), or None when git cannot say."""
+    r = _git(repo, "diff", "--name-only", f"{sha}^1", sha)
+    if not r or r.returncode != 0:
+        r = _git(repo, "show", "--name-only", "--format=", sha)  # a root commit has no parent
+    return [x for x in r.stdout.splitlines() if x.strip()] if r and r.returncode == 0 else None
+
+
+def test_only(repo: str, commits: list[str]) -> bool:
+    """Every commit changes only files under ``tests/`` (nothing any unit runs)."""
+    for sha in commits:
+        files = changed_files(repo, sha)
+        if not files or any(not f.startswith("tests/") for f in files):
+            return False
+    return True
+
+
+def night_closes(view: Any, night_date: str, night: dict[str, Any] | None,
+                 holder: Any = None) -> list[dict[str, Any]]:
+    """CC46 Do 4 (owner 11-16: auto): each fix prompt (``kind: night-fix`` or ``fix_for:``) the night can close or
+    must keep, with why. It closes when the night is a real one, each test file its proof names is PASS that night,
+    and every commit of the prompt is in the night's main; a deployed one with ``set done --proof "night <date> <sha>:
+    PASS <files>" --close``, an on-main one whose commits change only ``tests/`` the same way with ``--no-deploy
+    "test-only change"``. A FAIL, an EMPTY, a missing file or night, or a commit not in that main keeps it open.
+    ``holder(p)``: the live session holding it, if any (its session closes it). Reads only."""
+    repo = str(view.spec["repo"])
+    real = is_real_night(night)
+    sha = str((night or {}).get("main_sha") or "")
+    verdicts = night_verdicts(night_date) if real else None
+    out: list[dict[str, Any]] = []
+    for p in view.prompts:
+        if p.legacy or not p.has_frontmatter or p.status not in ("deployed", "on-main"):
+            continue
+        if str(p.meta.get("kind") or "") != FIX_KIND and not p.meta.get("fix_for"):
+            continue
+        ref = f"{p.module}/{p.id or p.name}"
+        files = proof_files(p)
+        commits = pc.commits_of(p.meta)
+        row: dict[str, Any] = {"ref": ref, "rel": p.rel, "status": p.status, "files": files, "close": False}
+        test_change = p.status == "on-main" and bool(commits) and test_only(repo, commits)
+        if p.status == "on-main" and not test_change:
+            continue  # it changes code a unit runs: it waits on its deploy first
+        why = ""
+        if not files:
+            why = "its proof names no test file"
+        elif not real:
+            why = f"no finished night {night_date}"
+        elif verdicts is None:
+            why = f"night {night_date} has no per-file results"
+        elif not commits:
+            why = "no commits: listed"
+        elif not sha or any(not is_ancestor(repo, c, sha) for c in commits):
+            miss = next((c for c in commits if not sha or not is_ancestor(repo, c, sha)), commits[-1])
+            why = f"its commit {miss[:9]} is not in the night's main {sha[:9] or '?'}"
+        else:
+            bad = [f"{f} {verdicts.get(f) or 'not run'}" for f in files if verdicts.get(f) != "PASS"]
+            if bad:
+                why = "; ".join(bad)
+        live = holder(p) if holder and not why else None
+        if live:
+            why = f"held by live {str(live)[:8]}: its session closes it"
+        if why:
+            row["why"] = why
+        else:
+            proof = f"night {night_date} {sha[:9]}: PASS {' '.join(files)}"
+            row.update(close=True, proof=proof, why="test-only change" if test_change else "",
+                       args=["set", ref, "done", "--proof", proof, "--close", "--expect-status", p.status]
+                       + (["--no-deploy", "test-only change"] if test_change else []))
+        out.append(row)
+    return sorted(out, key=lambda r: (not r["close"], r["ref"]))
+
+
+def night_close_lines(rows: list[dict[str, Any]], done: dict[str, str] | None = None) -> list[str]:
+    """The report's lines: what the night closed (or would), and what it keeps open, with why."""
+    lines = []
+    for r in rows:
+        if r["close"]:
+            verb = (done or {}).get(r["ref"], "would close")
+            lines.append(f"- {verb} `{r['ref']}` ({r['status']}{', ' + r['why'] if r['why'] else ''}): {r['proof']}")
+        else:
+            lines.append(f"- keeps `{r['ref']}` open ({r['status']}): {r['why']}")
     return lines
 
 
@@ -560,7 +687,8 @@ def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[st
     lines += ["", "## Today's sweep",
               f"- `{sweep}`" + ("" if sweep.exists() else " (not generated yet: `command_center.py proof-sweep`)"),
               "", "## Today's queue (top 5)"]
-    lines += [f"{r['rank']}. {r['module']}/{r['id'] or r['name']} ({r['status']}): {r['why']} · `run {repo / r['rel']}`"
+    lines += [f"{r['rank']}. {r['module']}/{r['id'] or r['name']} ({r['status']}): {r['why']}"
+              + ("" if r["status"] in NO_CLAIM else f" · `run {repo / r['rel']}`")  # CC46: nothing to run there
               for r in top[:5]] or ["- nothing open"]
     return "\n".join(lines) + "\n"
 
@@ -571,7 +699,8 @@ def session_summary(view: Any, top: list[dict[str, Any]], date: str) -> str:
     head = (f"Morning {date}: {c['deployed']} proofs owed ({c['owed']} with no live holder"
             + (f", {c['legacy']} before tracking" if c["legacy"] else "") + f") · {c['fix']} fix tasks")
     # CC39 Do 10: repo-relative paths (`run` resolves them, CC35); the report path is /cc's first landing of the day
-    picks = [f"  {r['rank']}. run {r['rel']}  ({r['why'][:70]})" for r in top[:3]]
+    # CC46: an on-main or deployed prompt waits on a deploy or its proof; a `run` there finds nothing to do
+    picks = [f"  {r['rank']}. run {r['rel']}  ({r['why'][:70]})" for r in top if r["status"] not in NO_CLAIM][:3]
     lines = [head, "Top 3 to claim (`run <path>` as your first message):", *picks] if picks else [head]
     return "\n".join(lines[:SUMMARY_MAX_LINES])
 

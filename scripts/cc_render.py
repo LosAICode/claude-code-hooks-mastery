@@ -123,7 +123,7 @@ def colour_on() -> bool:
     return _isatty() and not os.environ.get("NO_COLOR")
 
 
-_COLOURS = {"waiting": "36", "blocked": "31", "held": "31", "decision": "35", "restart plan": "33", "verify": "33",
+_COLOURS = {"waiting": "36", "blocked": "31", "owner-todo": "33", "held": "31", "decision": "35", "restart plan": "33", "verify": "33",
             "deploy request": "33", "stale request": "33", "memory": "2", "running": "36", "on-main": "34",
             "deployed": "33", "done": "32", "pending": "2", "stalled": "33", "on-branch": "35"}
 
@@ -295,6 +295,9 @@ def legacy_item(row: dict[str, Any]) -> dict[str, Any]:
     elif k == "blocked":
         detail = row["reason"] or "no reason given"
         action = f"answer in session {row['session']}" if row.get("session") else f"run {row['rel']} (after your OK)"
+    elif k == "owner-todo":  # CC46 Do 5
+        detail = (row["reason"] or "no item given") + (f" (carried from {row['parent']})" if row.get("parent") else "")
+        action = f'do it; then a session: set {row["ref"]} done --no-deploy "owner item" --proof "<what was done>" --close'
     elif k == "decision":
         detail = (f"({row['status']}) " if row["status"] != "pending" else "") + row["ask"]
         action = (f"answer in session {row['session']}" if row.get("session")
@@ -338,7 +341,7 @@ def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None =
 def _kinds(items: list[dict[str, Any]]) -> dict[str, int]:
     return {kind: sum(it["kind"] == kind for it in items)
             for kind in ("verify", "restart plan", "deploy request", "stale request", "waiting", "held", "blocked",
-                         "decision", "memory")}
+                         "decision", "owner-todo", "memory")}
 
 
 def _needs_counts(items: list[dict[str, Any]], short: bool = False) -> str:
@@ -348,13 +351,14 @@ def _needs_counts(items: list[dict[str, Any]], short: bool = False) -> str:
         return _counted([(k["verify"], "verify", "verify"), (k["restart plan"], "restart plan", "restart plans"),
                          (k["deploy request"], "request", "requests"), (k["waiting"], "waiting", "waiting"),
                          (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
-                         (k["decision"], "decision", "decisions"), (k["stale request"], "stale", "stale"),
-                         (k["memory"], "MEMORY.md", "MEMORY.md")])
+                         (k["decision"], "decision", "decisions"), (k["owner-todo"], "to-do", "to-dos"),
+                         (k["stale request"], "stale", "stale"), (k["memory"], "MEMORY.md", "MEMORY.md")])
     return _counted([(k["verify"], "verify to run", "verify to run"),
                      (k["restart plan"], "restart plan", "restart plans"),
                      (k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
                      (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
-                     (k["decision"], "decision", "decisions"), (k["stale request"], "stale request", "stale requests"),
+                     (k["decision"], "decision", "decisions"), (k["owner-todo"], "owner to-do", "owner to-dos"),
+                     (k["stale request"], "stale request", "stale requests"),
                      (k["memory"], "MEMORY.md over cap", "MEMORY.md over cap")])
 
 
@@ -397,7 +401,8 @@ def disk_line(s: dict[str, Any], now: float, warn_only: bool) -> str | None:
 
 
 def landing_header(s: dict[str, Any], now: float, w: int) -> list[str]:
-    """CC39 Do 3: three lines, each number once: what needs the owner; sessions and the work queue; deploy + plan."""
+    """CC39 Do 3: three lines, each number once: what needs the owner; sessions and the work queue; deploy + plan.
+    CC46: a fourth, the Flow: line (each open prompt in one stage), when the view has one."""
     h, sessions, queue = s["header"], s["session_counts"], s["work_queue"]["counts"]
     stamp = datetime.fromtimestamp(now).strftime("%m-%d %H:%M")
     needs = _needs_counts(s["needs_you"])
@@ -421,7 +426,34 @@ def landing_header(s: dict[str, Any], now: float, w: int) -> list[str]:
     deploy = str(h.get("deploy") or "Deploy: no unit map").split(" · ")
     plan = str(h.get("plan") or "").split(" · ") if h.get("plan") else []
     three = _fit_parts([(x, i == 0) for i, x in enumerate(deploy)] + [(x, i == 0) for i, x in enumerate(plan)], w)
-    return [clip(one, w), clip(two, w), clip(three, w)]
+    four = flow_line(s, now, w)
+    return [clip(one, w), clip(two, w), clip(three, w)] + ([clip(four, w)] if four else [])
+
+
+_FLOW_SHORT = {"building": "build", "landing": "land", "waits deploy": "deploy", "proving": "prove",
+               "owner to-do": "owner", "ready to close": "close"}
+
+
+def flow_line(s: dict[str, Any], now: float, w: int) -> str | None:
+    """CC46: ``Flow: building N (oldest Xd) · landing N (…) · …``: each open prompt in one stage, with the stage's
+    count and its oldest age; the short words when the long ones do not fit. Who acts next: ``/cc flow``."""
+    fl = s.get("flow")
+    if not fl:
+        return None
+
+    def part(st: dict[str, Any], word: str, short: bool) -> str:
+        if not st["count"]:
+            return f"{word} 0"
+        old = age(st["oldest_s"]) if st.get("oldest_s") is not None else "?"
+        return f"{word} {st['count']}/{old}" if short else f"{word} {st['count']} ({old})"
+
+    long = "Flow: " + " · ".join(part(st, st["stage"], False) for st in fl["stages"])
+    if cols(long) <= w:
+        return long
+    short = "Flow: " + " · ".join(part(st, _FLOW_SHORT.get(st["stage"], st["stage"]), True) for st in fl["stages"])
+    if cols(short) <= w:
+        return short
+    return "Flow: " + " · ".join(f"{_FLOW_SHORT.get(st['stage'], st['stage'])} {st['count']}" for st in fl["stages"])
 
 
 # --- the landing ------------------------------------------------------------------------------------------------
@@ -435,11 +467,13 @@ _HINTS = {
     "held": 'Held → unhold <ref> --owner "<your words>"',
     "blocked": "Blocked → answer in its session, or paste its run line after your OK",
     "decision": 'Decisions → set <ref> --needs-owner "answered: <your words>" (or answer in its session)',
+    "owner-todo": 'Owner to-do ({n}) → do the item; then a session records it (set <ref> done --no-deploy …)',
     "memory": "MEMORY.md → a session moves the oldest \"Current work\" lines (/cc never edits memory)",
 }
 
 
 RUN_PREFIX = "      → run "
+NO_RUN = ("on-main", "deployed")  # CC46: a `run` there takes the prompt over and finds nothing to do
 
 
 def run_line(s: dict[str, Any], rel: str) -> str:
@@ -476,7 +510,8 @@ def needs_you_block(s: dict[str, Any], w: int, on: bool) -> tuple[list[str], set
                 continue
         g = _group(it)
         if g != last and k not in ("restart plan",):
-            out.append(paint(clip("  " + _HINTS.get(g, k), w), _HINTS.get(g, k).split(" →")[0], k, on))
+            hint = _HINTS.get(g, k).replace("{n}", str(sum(x["kind"] == k for x in items)))  # CC46: Owner to-do (N)
+            out.append(paint(clip("  " + hint, w), hint.split(" →")[0], k, on))
         last = g
         n += 1
         num = f"{n:>3} "
@@ -508,6 +543,8 @@ def needs_you_block(s: dict[str, Any], w: int, on: bool) -> tuple[list[str], set
             sid = it.get("session")
             body = f"{it['ref']} · {it['reason'] or 'no reason given'}" + (f" · in {sid}" if sid and sid not in sids else "")
             sids.update([sid] if sid else [])
+        elif k == "owner-todo":  # CC46 Do 5: the owner does it; no run line (a session only records it)
+            body = f"{it['ref']} · {it['reason'] or 'no item given'}" + (f" · from {it['parent']}" if it.get("parent") else "")
         elif k == "decision":
             sid = it.get("session")
             body = (f"{it['ref']} · " + (f"({it['status']}) " if it["status"] != "pending" else "") + it["ask"]
@@ -597,7 +634,7 @@ def landing(s: dict[str, Any], now: float, w: int | None = None, morning: bool =
             mark = pc.MARKS.get(r["status"], "?")
             line = clip(f"  #{r['rank']} {ref} {mark} {r['status']} · {fit(r['title'] or r['name'], 40)} · {r['why']}", w)
             out.append(paint(line, r["status"], r["status"], on))
-            if r.get("rel"):
+            if r.get("rel") and r["status"] not in NO_RUN:  # CC46: on main or live, it waits on a deploy or a proof
                 out.append(run_line(s, r["rel"]))
     out += mods
     return [x if "\x1b" in x or x.startswith(RUN_PREFIX) else clip(x, w) for x in out]
@@ -941,9 +978,9 @@ def render_html(view: Any, s: dict[str, Any]) -> str:
     e = html.escape
     hdr = s["header"]
     stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
-    one, two, _ = landing_header(s, view.now, 10**6)  # CC39: the terminal's header, uncut
-    chip_lines = [one.split(" · ", 1)[1], two] + [x for x in (hdr["deploy"], hdr["plan"], disk_line(s, view.now, False),
-                                                              hdr.get("morning")) if x]
+    one, two, *_ = landing_header(s, view.now, 10**6)  # CC39: the terminal's header, uncut
+    chip_lines = [one.split(" · ", 1)[1], two] + [x for x in (hdr["deploy"], hdr["plan"], flow_line(s, view.now, 10**6),
+                                                              disk_line(s, view.now, False), hdr.get("morning")) if x]
     chips = "".join(f"<span class='chip{' warn' if ('WAIT' in x or '⚠' in x) else ''}'>{e(x)}</span>" for x in chip_lines)
     cards: list[str] = []
 
