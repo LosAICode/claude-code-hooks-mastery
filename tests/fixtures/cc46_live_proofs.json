@@ -1,0 +1,572 @@
+{
+ "taken": "2026-11-16 live `command_center.py proofs --json` (63 deployed prompts), ranks labelled by hand (CC46)",
+ "rows": [
+  {
+   "ref": "comms/2",
+   "cost": "",
+   "proof": "OWED, waits on owner: one real Dialer call (owner verifies phone, ~2 cr SMS; owner rings, press 1, contact joins; ~10-20 cr); free checks PASS 11-07 (PS1)",
+   "needs_owner": "Comms-2's bridge has never run on a real call. To prove it: (1) verify your phone in Comms > Settings > Your Phone for the Dialer (one SMS, ~2 credits), then (2) OK one Dialer call from a probe account to a number you name (your phone rings first, press 1, the contact joins; ~5 credits/min per leg, ~10-20 credits for a 1-2 min test). Do you want that run, and to which contact number?",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "comms/7",
+   "cost": "",
+   "proof": "OWED, waits on owner: one real AI call where the callee says 'remove me' (~35-70 cr); in-process round trip PASS 11-07 (PS1)",
+   "needs_owner": "Top up the standard-voice (OpenAI) account; then rerun the remove-me call (~35-70 cr)",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "comms/8",
+   "cost": "",
+   "proof": "OWED, waits on owner: first real Premium call saying 'remove me' (~50-100 cr) + provider tool-list read (dry run, 0 cr); shared writer PASS 11-07 (PS1)",
+   "needs_owner": "Waits on the Premium first_message fix prompt",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/M23P11",
+   "cost": "session tokens only; 0 credits",
+   "proof": "Read-only SQL on user 3252 after the deploy and backfill; 0 credits",
+   "needs_owner": "OK to run the one-time backfill on erased user 3252? One UPDATE in a transaction on its 9 user_activities rows: title -> '[redacted]', description/input/output/error/extra_data/ip_address/user_agent -> NULL; rows, credits_used and timings stay. 0 credits, no file touched. The live proof (9 rows, 0 titles left) runs right after.",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC23",
+   "cost": "session tokens only",
+   "proof": "live: /cc header shows the plan-room line from a cache under 15 min old, within ±3 points of the owner's plan meter; stopping the refresher turns it 'stale'; 0 credits",
+   "needs_owner": "Read the weekly % in /usage (or claude.ai Settings > Usage) and its reset time; /cc said 99% at 21:00",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "file-processor/FP3",
+   "cost": "session tokens only; 0 credits",
+   "proof": "As 322: Cancel on a running job → the row reads cancelled and the worker stops within 60 s, a History row and a bell say so; a file that cannot be parsed → failed within a minute with a plain reason, a History row; playlist status still answers; 0 credits",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "file-processor/FP4",
+   "cost": "session tokens only; 0 credits",
+   "proof": "tests/browser/fp4_states_probe.py as 318, 321 and 322: locked, empty, running, failed, cancelled, quota and 429 states each show a message and a way back at 375, 768 and 1280; intercepted responses, 0 credits, one real chat-off run as 322",
+   "needs_owner": "decision 1 in AN (FREE: lock before the form, keep the Starter gate): the recommendation applies unless the owner says otherwise",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF1",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "each network that has keys connects for a probe account; the rest still say Coming soon; 0 credits",
+   "needs_owner": "a test Bluesky app password via ! for the 0-credit proof (after restart req 20261109T231631-34a8); developer apps + vault keys per https://claude.ai/artifact/C8Jj5F5ia2xp9KDZrJkpAU",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC27",
+   "cost": "session tokens only",
+   "proof": "",
+   "needs_owner": "CC27 owes 2 owner steps (0 credits): (1) read the nightly reports with sandbox results, claude-code-hooks-mastery/reports/nightly/2026-11-13.md and 2026-11-14.md, plus tonight's 11-15 as the third (their failures are filed as NF20261113* / NF20261113ac); (2) run /night-time once yourself (every night so far came from the 21:00 cron). Say when both are done, or that the cron counts for (2).",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC28",
+   "cost": "session tokens only",
+   "proof": "",
+   "needs_owner": "turn the windows on: set prompts.deploy_windows.enabled=true and uncomment the CC28 cron line, then watch the first live window (start times, ready lines, /api/health x3)",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC29b",
+   "cost": "session tokens only",
+   "proof": "one real morning: report, sweep prompt + issue, /cc card and a new session's start text checked by the owner",
+   "needs_owner": "1) add the fallback cron line yourself: crontab -e as root, add: 20 7 * * * /usr/bin/python3 /opt/claude-code-hooks-mastery/scripts/morning_run.py >> /var/log/neurogenserver/morning-run.log 2>&1  2) check the first real morning (after tonight's night): reports/morning/<date>.md, the PS sweep prompt + its issue, any NF fix prompts + issues, the /cc card, a new session's start text, the e-mail + bell line, and what tidy removed (log /var/log/neurogenserver/nightly-<date>.log)",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF4",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "cap lifted live after verification; 0 credits",
+   "needs_owner": "submit Google OAuth verification (Branding, Search Console neurogen.cc, scopes, demo video) + CASA Tier 2 for gmail.readonly; then tell HF4 'Google approved' -> drop-in GOOGLE_OAUTH_APP_VERIFIED=true on neurogenserver + web@5027/5028, web x3 restart via /cc, proof: email-agent Gmail status shows verified/no cap, 0 cr",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF2",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "PS20261112 2026-11-12 19:41 EST (units 11-11 11:23-11:26, after the 11-10 10:55 land): /root/security_audit_m07/hf2_live_proof.py (output /root/ps20261112/ops_hf2/run.txt), 0 credits: on :5025/:5027/:5028 STARTER 320 gets platforms/status 200 and connect 503 'not available yet' (past the ads gate, was 403); FREE 318 403; live /pricing Starter card 'Business intelligence, social & ads tools'. 11/14: the 3 'DEMO refused' checks now get 503 - expected since HF8 (325bc7ae4, owner 11-10) reads a DEMO account as Professional; the script's DEMO line is stale. platforms/status configured=[] everywhere (vault presence: no META/LINKEDIN/PINTEREST/REDDIT/TIKTOK keys, no GOOGLE_ADS_DEVELOPER_TOKEN). ai_usage_logs max 18463 unchanged; no rows created.",
+   "needs_owner": "HF2 ad networks: Starter passes the ads gate live and FREE is refused (0 cr), but no ad network can be connected yet: Meta, LinkedIn, Pinterest, Reddit and TikTok have no app keys, and Google Ads lacks GOOGLE_ADS_DEVELOPER_TOKEN. (a) Create those developer apps (to-do page C8Jj5F5ia2xp9KDZrJkpAU), type the keys into the vault with !, then OK web x3 so each connect is proven by OAuth with a probe account (0 credits, no ad spend; Meta/Google/TikTok may ask for business verification); or (b) close HF2 now on the gate/copy proof and move the per-network connect proof to HF18 #986?",
+   "was": "free",
+   "expected": "proved",
+   "carry": true
+  },
+  {
+   "ref": "ops/HF5",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "Starter cap and pricing page agree; 0 credits",
+   "needs_owner": "owner: raise the Starter cap, or change the page (which numbers)",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF9",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "tabs live and proven in the sandbox, or the claim gone; 0 credits",
+   "needs_owner": "deploy: web x3 req 20261110T164159-ca48 at /cc; then 0-cr browser walk. If Sequences/Workflows tabs are ever restored: bill sequence dm steps (sequence_engine.py:799), tier-gate pause/resume/cancel",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF12",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "admin page matches runtime behaviour, checked live as master admin; 0 credits",
+   "needs_owner": "Real kill switches? Maintenance mode, closing sign-up and per-feature off switches do not exist today; the admin page now shows them as not connected. Say if you want any built.",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/NF20261110y",
+   "cost": "session tokens only",
+   "proof": "tests/test_ux_lint_ratchet.py passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt) and the next finished night does not list it",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC33",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "/cc on a live day: no Stalled line advises `set … pending` for a prompt with a branch, commits or uncommitted edits; every session holding 2+ prompts shows each; Parked lists each worktree under its own prompt; 0 credits",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC37",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "the next morning report has 'Open deploy requests' with ages and 'Decisions over 7 days' at the top; /cc shows a MEMORY.md item with its fix; proofs owed splits 'before proofs were tracked'; 0 credits",
+   "needs_owner": "yes: the owner OKs the batch close of the pre-tracking proofs (step 4); everything else is reads and report text",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "academic-search/A23",
+   "cost": "session tokens only",
+   "proof": "After web x3: as 321, one page click on Download PDF (owner OKs the +1 PDF first): saved line, then the text extracted by -celery and shown as searchable; /api/health on that unit under 2 s, 3 times, while it extracts; ai_usage_logs delta 0 (0 credits)",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "academic-search/A23b",
+   "cost": "session tokens only; 0 credits (extraction is local work); the proof downloads +1 PDF to 321 (owner OK per proof)",
+   "proof": "After web x3: as 321, one Download PDF click (owner OKs the +1 PDF first): row 'Saved as …', then the extraction line, then its final line; -celery log shows extract_academic_pdfs for that task; /api/health on :5025 under 2 s, 3+ times, while it extracts; ai_usage_logs delta 0",
+   "needs_owner": "yes",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF13",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "after deploy: flag in each unit's env + 0-cr funnel-builder walk shows 'Metered'; 12-01 04:00 UTC first live run matches a read-only 11-30 preview (scratchpad hf13_preview.py pattern); 0 credits",
+   "needs_owner": "owner: /deploy req 20261113T120622-6c76 (web x3 + -celery; ships bee428cb6, turns the flag on, OK given 11-13)",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF15",
+   "cost": "session tokens only",
+   "proof": "for each network whose keys are in the vault: probe connect + one text post (and one image post on X) from a *@neurogen.invalid account; until keys exist, targeted pure tests only; 0 credits for connect",
+   "needs_owner": "No social keys in the vault (Meta, Threads, X, Canva, LinkedIn): live connect + text post (+ X image) per network once the keys land; X accounts connected before today must reconnect to post media",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF16",
+   "cost": "session tokens only",
+   "proof": "browser walk of the TikTok composer on a *@neurogen.invalid account (no TikTok keys needed for the UI); with keys, one SELF_ONLY post; 0 credits",
+   "needs_owner": "after deploy: 0-cr browser walk of the TikTok composer as *@neurogen.invalid; owner applies for TikTok's Direct Post audit; with keys, one SELF_ONLY post. Open: automated TikTok posts need a composer privacy choice; S3-hosted video pull needs a verified URL prefix; local video upload in composer",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF18",
+   "cost": "session tokens only",
+   "proof": "for each ad network whose keys/access are in place: a *@neurogen.invalid Starter probe starts the connect (OAuth URL carries the right id and scopes); until then targeted pure tests only; 0 credits, no ad spend",
+   "needs_owner": "keys: TIKTOK_ADS_APP_ID/SECRET, REDDIT_ADS_CLIENT_ID/SECRET, LinkedIn Advertising API app; GOOGLE_ADS_ENABLED=true once the Cloud project has Explorer/Basic access",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF6",
+   "cost": "session tokens only unless a step says otherwise",
+   "proof": "pricing page sells only what exists; 0 credits",
+   "needs_owner": "owner: for each of the four, build or remove from the page",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/CC40",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "two scratch tracker sessions in a temp dir: a fixture deploy-run writes the second session's inbox, its next UserPromptSubmit hook output carries the message once and the one after does not; then on the live tree the first real deploy's 'deploy done' reaches a session that was mid-turn; 0 credits",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/GV2a",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "0 credits, after web x3: curl https://neurogen.cc/privacy shows a line for each Google scope group below and links the YouTube Terms and Google's privacy policy",
+   "needs_owner": "OK the new privacy wording before it lands (legal page)",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "crm/CRM2",
+   "cost": "session tokens only; 0 credits",
+   "proof": "live 0-cr: two members of probe org 323 see and edit the same contact by role; a non-member and a viewer cannot",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/GV2b",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "0 credits: either /api/social-media-ads/platforms/status shows google: true and a probe's Ads connect reaches accounts.google.com with adwords, or no Google consent redirect contains adwords",
+   "needs_owner": "Google Ads in the verification: enable it first (Cloud project at Explorer/Basic access, GOOGLE_ADS_ENABLED=true, Ads redirect URI on the client), or drop adwords from the consent screen and BULK_CONSENT_SCOPES until Ads launches?",
+   "was": "free",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "ops/GV2c",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "0 credits, after web x3: as probe 321, /api/connections/catalog shows the new Gmail and Google Drive card text",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/GV2d",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "0 credits, after web x3: as probe 321, GET /api/auth/google/connect with no service= redirects with identity scopes only (or is refused), followed only to the 302",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF31",
+   "cost": "session tokens only; 0 credits",
+   "proof": "0 credits, after web x3: as probe 321 in the render browser (Chrome as neurogen-render), open the email builder: every block tile in the Email panel shows its icon (screenshot); Save Draft on an empty canvas shows the empty-body warning and sends no request; the browser lets no POST through except /api/email/builder/save; ai_usage_logs for 321 unchanged; no email sent",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/NF20261113s",
+   "cost": "session tokens only",
+   "proof": "tests/test_u157d_01_bridge_server_url_ssrf.py passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt) and the next finished night does not list it",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/NF20261113t",
+   "cost": "session tokens only",
+   "proof": "tests/test_u341_ab_analytics_variant_attribution.py passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt) and the next finished night does not list it",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/NF20261113u",
+   "cost": "session tokens only",
+   "proof": "tests/test_u393_ip_block_allowlist.py passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt) and the next finished night does not list it",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/NF20261113v",
+   "cost": "session tokens only",
+   "proof": "tests/test_u400_credit_drift_probe.py passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt) and the next finished night does not list it",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/NF20261113w",
+   "cost": "session tokens only",
+   "proof": "tests/test_u8226_19_ready_system_kb_has_rows.py passes on main (run_tests.py or the sandbox, compared with tests/known_failures.txt) and the next finished night does not list it",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "file-processor/FP13",
+   "cost": "session tokens only",
+   "proof": "0 credits: tests/browser/fp3_runs_end_probe.py as 322 (Chat with AI off), then /api/activity/history shows the cancelled run as cancelled; probe rows removed",
+   "needs_owner": "no",
+   "was": "free",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "funnels/B9",
+   "cost": "",
+   "proof": "",
+   "needs_owner": "B9: 5 of 6 items proven live 11-13 (0 cr, no DB write). D7 (first publish of a never-live page writes a 'First publish' version row) is proven by the pure test only; no version row written anywhere since the 10-30 deploy. A live proof costs 0 credits but leaves traces on 321's walk fixture: (a) close on the pure test; (b) upload once to pending page f863ce9d (proves the B9 branch; leaves page 'ready' with empty HTML after restore, v2, 2 version rows, 2 History rows, storage counter +bytes); (c) in-process call with flush + rollback on f863ce9d (nothing committed). Which?",
+   "was": "unknown",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "engine/F13",
+   "cost": "session tokens; the live proof rides the F12 proof build (no extra build)",
+   "proof": "the same owner-approved build as F12: planner/reviewer/code-reviewer calls show cache reads (scripts/magnus_cache_report.py)",
+   "needs_owner": "OWNER 11-07: approved ONE multi-page build (about 124 credits), to run only after F20 #926, F21 #927 (owner picks a/b/c first) and F22 #928 land, so a single build proves F12, F13, F19, F17 item 1 and 05 together. Until then: wait.",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "engine/F19",
+   "cost": "session tokens only",
+   "proof": "Pure tests for the code; the prompt text only shows in a real build: the next owner-approved build's page uses its design direction, and its rewrite holds no colour or font the brief did not name",
+   "needs_owner": "OWNER 11-07: approved ONE multi-page build (about 124 credits), to run only after F20 #926, F21 #927 (owner picks a/b/c first) and F22 #928 land, so a single build proves F12, F13, F19, F17 item 1 and 05 together. Until then: wait.",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/M12",
+   "cost": "session tokens only; 0 credits (probes as 318/320/321/322/323 on their own data; any paid step named here needs the owner's OK first)",
+   "proof": "the `## M12` section of Documentation/Security-Module-Audits-2026-11.md with a proving request per finding; 0 credits",
+   "needs_owner": "M12-1 is proven fixed live (11-06 20:13). Your 11-04 stop-gap is still on: mcp_servers 'postgres-readonly' enabled=false since 11-04 08:15; the plan was to turn it back on once the fix was live. Turn it back on now (one UPDATE, takes effect with no restart; 0 agents hold the tool, 0 stored postgres_readonly connections), or leave it off? 0 credits either way.",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "engine/F17",
+   "cost": "session tokens only",
+   "proof": "Read-only: a browser render of a Tailwind shell site opens its phone menu; the next owner-approved build's critic reads the page's HTML (log + step row); no build started for this",
+   "needs_owner": "OWNER 11-07: approved ONE multi-page build (about 124 credits), to run only after F20 #926, F21 #927 (owner picks a/b/c first) and F22 #928 land, so a single build proves F12, F13, F19, F17 item 1 and 05 together. Until then: wait.",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "engine/AF8",
+   "cost": "AI credits per guide on a probe; measure and tell the owner first",
+   "proof": "One scheduled guide on a *@neurogen.invalid probe becomes a draft, charge matches the cost shown, visible only after Publish; no build",
+   "needs_owner": "AF8's live proof costs AI credits: run one scheduled guide on probe 321 (project 8986b35d, topic 'How to choose day hiking boots', schedule now disabled), estimated 6.28 credits (about $0.04 provider cost; the failed 11-04 run cost 8.15). Then check: a draft, charge = the cost shown, visible only after Publish. Approve that spend?",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "engine/AF13",
+   "cost": "session tokens only; live proof a few credits on a probe, no build",
+   "proof": "On a *@neurogen.invalid probe, one call on a fixed path: the ai_usage_logs row matches; state the cost first",
+   "needs_owner": "no",
+   "was": "paid",
+   "expected": "paid",
+   "carry": false
+  },
+  {
+   "ref": "engine/AF16",
+   "cost": "session tokens only; live proof a few credits on a probe, no build",
+   "proof": "On a *@neurogen.invalid probe, one KB search on a fixed route: one chat_kb_search row at the flat fee; state the cost first",
+   "needs_owner": "Still held: the _estimate_credits fix turns on paid BI and Legal enhancement. AF16 cannot close until you sign it off or move it out. (Live proof PASSED 11-07.)",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "engine/AF15",
+   "cost": "session tokens only; live proof a few credits on a probe, no build",
+   "proof": "On a *@neurogen.invalid probe, one call on a fixed path: the ai_usage_logs row matches; state the cost first",
+   "needs_owner": "BI chat thread: fixing it starts real charges, sign-off needed with M20-1 and M20-2. (Live proof ACCEPTED by owner 11-07.)",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "file-processor/FP2",
+   "cost": "session tokens only; live proof ≈ 0.05 credits of embedding on 322",
+   "proof": "As 322: one 2-page scanned PDF with Chat with AI off → OCR pages +2, runs/documents counted as decided, 0 credits; then one run with Chat with AI on as a member of an org → the embedding row names the org as payer; tests/test_fp2_allowances_and_payers.py green (red on main)",
+   "needs_owner": "decision 7 in AN (count files or runs) and decision 2 (org pays for a member's embeddings): the recommendations apply unless the owner says otherwise",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/L3",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "PS20261112 2026-11-12 19:08 EST, /root/ps20261112/sec_l3/l3_live_proof.py (run2.txt) as 323 on org 9829d0d0, 0 credits: live :5025 POST pools -1e8 / limit>pool / limit<0 -> 400 each, summary unchanged; in-process (build_app, flush+rollback): update refusals, assign debits org 5, can't-pay assign refused, remove/delete release unused to org: PASS. Refill: FAIL - TypeError naive vs aware datetime at org_credit_service.py:~1197, never refills a DB-read pool (no mint); logic passes with aware timestamps. ai_usage_logs max 18463 unchanged; org 9829d0d0 50000:0 unchanged.",
+   "needs_owner": "no",
+   "was": "paid",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "engine/F23",
+   "cost": "session tokens only; live proof one chat turn on a *@neurogen.invalid probe or 321, about 0.1-1 credit",
+   "proof": "One File Processor follow-up chat turn as 321 routed to a Z.AI GLM model answers 200 with one ai_usage_logs row; state the cost before sending",
+   "needs_owner": "no (the live proof is one chat turn of about 0.1-1 credit on a probe: state it before sending)",
+   "was": "paid",
+   "expected": "paid",
+   "carry": false
+  },
+  {
+   "ref": "security/L8C2",
+   "cost": "session tokens only; 0 credits for the fix and probes (item 3 is a paid reply on the owner's own bot, owner's action)",
+   "proof": "0-credit live probe as 321: an ELF file named list.csv to /api/contacts/import is refused; item 3 by the owner",
+   "needs_owner": "Telegram: please send one message to your bot from your phone (its reply is one paid AI call on your bot); I then check the logs and the bot row. Or say it is not needed.",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/L14",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "PS20261112 11-12 18:21-18:31 EST, 0 cr (ai_usage_logs max 18455 unchanged; 318/321/322 credits unchanged): re-ran /root/security_audit_l14/l14_live_proof.py PASS (M17-3 third crawl 429, web_scrapes stays 5; M17-5 403x4; M17-8 409/403/no key prefix; M17-10 stats 200 + CSV formula escaped, fixture rows removed); /root/ps20261112/sec_l14/l14_gap_proof.py RESULT PASS (in-process build_app, AI/provider stubs; output gap_run_verify.txt): M17-1 fixed sentences + key=*** in logs + no .env hint; M17-2 fenced prompts + member's own tier; M17-4 512-byte cap and deadline refuse, partial removed; M17-7 Free refused, own personal billing scope; M17-9 web_crawler gone, make_request refuses loopback. Units incl. -celery-beat live since 11-11 11:26. M17-6 by tests only (Brave key unset).",
+   "needs_owner": "L14 M17-6: add BRAVE_API_KEY to the vault (takes effect after web x3 + -celery-beat restart), then OK one Brave lead search as probe 321 to prove the charge: 0.65 credits ($0.0065), one lead_brave_search row in ai_usage_logs. Or waive the paid proof and close on tests (PASS=7, fc5b38e0f).",
+   "was": "paid",
+   "expected": "proved",
+   "carry": true
+  },
+  {
+   "ref": "security/L23",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "LIVE 11-13 after deploy 06:41: 10/10 PASS as 318/321/322, 0 credits (ai_usage_logs max id for 318/321/322 = 18455 before and after; 0 l23probe bio rows). M13-3 FREE 403 TIER_UPGRADE_REQUIRED (PRO 200), M13-17 .gif 400, M13-7 random .png 400, M13-2 other recipient 400, M13-9 non-object and javascript: links 400, M13-11 Canva 501 with no env names, S4-C-5 ads page escHtml x35, S4-C-15 export 200 text/csv. Not live-probeable at 0 cr (0 ad accounts, 0 scheduled posts, Meta webhook off; unit/sandbox tests only): M13-4, M13-6, M13-10, M13-12, M13-14, M13-15, M13-16.",
+   "needs_owner": "6 holds: M13-3 does FREE keep a bio page (bio routes ungated)? M13-4 ad budget ceilings: per account currency, FX-convert, or USD only? M13-5 ads flat fees (double charge with metered AI copy; non-AI fees): drop? M13-12 auto-sentiment is OFF: make it opt-in? M13-13 'AI Captions / Month' shown, never enforced: enforce or remove? M13-16 should an ad launch need approval?",
+   "was": "paid",
+   "expected": "proved",
+   "carry": true
+  },
+  {
+   "ref": "ops/HF17",
+   "cost": "session tokens only",
+   "proof": "probe publish on a *@neurogen.invalid account: ai_usage_logs/credit balance match the owner's choice",
+   "needs_owner": "live probe once X keys are in the vault: one X text post + one with a link from a *@neurogen.invalid account; ai_usage_logs shows ~1.95 / ~26 credits, every other network 0",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/L25",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "Part 1 LIVE 11-13 after the 07:04 deploy, as 321, 0 credits (ai_usage_logs max id 18455 before/after; storage entries 20/20): M16-10 served fileProcessor.js has escapeHtml(currentFile); M16-9 create-directory on own root answers path '.' with no server path. Not live-probeable at 0 cr without a real run or socket listener (unit/sandbox tests): M16-3, M16-7, M16-8, M16-12, M16-13, M16-14. Found: the blueprint prefix makes the route /api/api/create-directory, so the JS's /api/create-directory gets 404 (separate bug, not L25). Part 2 (9bc3e8006) proof owed after its deploy.",
+   "needs_owner": "no",
+   "was": "paid",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "security/L26",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "after the deploy, a 0-credit live probe per fixed line as probe 318/321/322 on their own data; a paid line goes to the owner",
+   "needs_owner": "no",
+   "was": "paid",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "security/L33",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "11-14 live, 0 cr (ai_usage_logs max id 18466 before and after): all six units started after merge 683a31491 (03:41): web 09:34:56/09:35:23/09:35:45, -celery 09:36:25, -celery-magnus 09:36:58, -celery-beat 09:37:38, so code for M25-1/2/6/7/10/11/12/15/19/20/23 is live; no celery error since. M25-13: POST /api/email/drafts/<id>/restore answers 401 without login on :5025/:5027/:5028 (control route 404). M25-9: both sanitizer copies redact a fake 123456789:<35> token in an api.telegram.org/bot URL; the security copy constructs without raising. M25-8: the one FAILED deployment (a1198b77, 14 days) is still failed; nothing reaches 30 days before 11-30. Data-gated lines (0 enabled automations, 0 scheduled posts, 1 phone number with no billing date, 0 funnels with retention, 0 paused builds) are proven by their tests + live code. M25-21: unit installed by the Command Center on the owner's OK (req bbbf; backup /root/neurogenserver-celery-beat.service.pre-L33-20261114); installed unit = main's, ActiveEnterTimestamp 09:42:30, NRestarts 0, 'beat: Starting' 09:42:48, --schedule=/var/lib/neurogenserver/celerybeat-schedule; .dat/.dir written 09:43:02. Before/after: the old unit's 09:37:58 start (schedule in /run, wiped at stop) missed social-publish due ~09:38; the new one, from the kept schedule, sent the overdue social-publish at 09:43:02 (14 s after start) and run-site-guides on time at 09:45.",
+   "needs_owner": "yes: the owner question(s) named in the block come first",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/L29",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "after the deploy, a 0-credit live probe per fixed line as probe 318/321/322 on their own data; a paid line goes to the owner",
+   "needs_owner": "no",
+   "was": "paid",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "ops/HF24",
+   "cost": "session tokens only; 0 AI credits",
+   "proof": "targeted pure tests (no social keys in the vault yet); once keys land, a 0-credit connect + post per network from a *@neurogen.invalid account",
+   "needs_owner": "live connect+post per network once social keys land",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "security/L8F",
+   "cost": "session tokens only; 0 credits for the fixes and probes (a paid live proof goes to the owner first)",
+   "proof": "after the deploy, a 0-credit live probe per fixed line as probe 318/321/322 on their own data; a paid line goes to the owner",
+   "needs_owner": "no",
+   "was": "paid",
+   "expected": "free",
+   "carry": false
+  },
+  {
+   "ref": "assistants/A19",
+   "cost": "session tokens + ~1 credit (probe 321)",
+   "proof": "probe 321, one assistant, one reply each on test chat, in-app chat and widget (owner OK, ~1 cr): ai_usage_logs shows the same provider/model on every surface",
+   "needs_owner": "yes — probe chats for the live proof (~1 credit: test chat + widget + in-app on one assistant); deploy OK (web ×3 + -channels if channel code changes); any change to which model an assistant uses is a pricing decision, so ask before changing a default",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  },
+  {
+   "ref": "file-processor/FP8",
+   "cost": "session tokens only; re-seed ≈ $0.001 of embedding billed to the platform (A11's precedent: $0.0001 per doc)",
+   "proof": "As 322: Ctrl+H on the processor page names Chat with AI and knowledge bases; one help-chat question about the processor answers from the new article; the platform-APIs KB row for the processor names the routes that exist; 0 credits to the member",
+   "needs_owner": "the paid re-seed (cents, platform pays) once Ops RS1 (#850) is done; the text fixes need no OK",
+   "was": "paid",
+   "expected": "owner",
+   "carry": false
+  }
+ ]
+}

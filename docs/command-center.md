@@ -1,8 +1,34 @@
 # Prompt command center
 
-`/sessions` shows the live Claude Code sessions. `/command-center` (alias `/cc`) shows the other half: every session
-prompt per module, which are pending, which are running right now and by whom, which landed, which are deployed, and
-which wait on the owner. The data is the prompt files themselves plus the session tracker.
+`/sessions` shows the live Claude Code sessions. `/cc` (`/command-center` is the same command, CC46) shows the other
+half: every session prompt per module, which are pending, which are running right now and by whom, which landed, which
+are deployed, and which wait on the owner. The data is the prompt files themselves plus the session tracker.
+
+## Every command on one screen (CC46)
+
+| Command | What it shows / does | Writes? |
+|---|---|---|
+| `/cc` (`/command-center` is the same) | The landing: header counts, the `Flow:` line, **Needs you** (verify, decisions, waiting sessions, blocked, owner to-dos, MEMORY.md), live sessions, Top 3, modules with work | no |
+| `/cc flow [--all] [--module M]` | Each open prompt in one stage (building, landing, waits deploy, proving, owner to-do, ready to close), with counts, oldest ages and who acts next | no |
+| `/cc work` | Session work: Stalled, Next up, Proofs owed, Parked worktrees | no |
+| `/cc --full` / `--all` / `--module M` | Every old section / every prompt incl. skipped / one module | no |
+| `/cc --board` / `--html` | Regenerates the module README tables / writes the HTML dashboard | yes (docs) |
+| `/cc-top [N] [module]` | The N most important open prompts, each with why it ranked there | no |
+| `/cc-prompts-pending [module] [--status S]` | Full path of every prompt in each `Pending/` folder; flags misfiled ones | no |
+| `/cc-prompts-completed [module]` | The same for `Completed/` | no |
+| `/cc next [--parallel]` | Startable prompts (dependencies met, nobody on them) | no |
+| `/cc proofs [--carry-candidates]` | Deployed prompts and their owed proof: proved, free, unknown, paid, owner / the proven ones with an owner item | no |
+| `/cc inbox [--mine]` | Every open owner ask, oldest first / this session's Tell: lines | no |
+| `/cc morning [--dry-run]` | The morning summary (the SessionStart text); `--write` also closes the night-proven fixes and the open issues of closed prompts | `--write` |
+| `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue (all deployed prompts) | yes |
+| `/cc night-fixes` | Writes one NF fix prompt per new nightly failure | yes |
+| `/cc tidy`, `sort`, `audit`, `issues`, `board-check`, `map-check` | Housekeeping: stale claims, misfiled prompts, data problems, GitHub mismatches; `tidy` closes closed prompts' open issues | `tidy`/`sort` yes |
+| `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
+| `/cc request(s)`, `deploy-plan`, `deploy-ready`, `deploy-check`, `deploy-run`, `hold`/`unhold` | The deploy queue and the one restart path (owner OK only) | `deploy-run` restarts |
+| `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
+| `/deploy` | The owner's restart: deploy-run with the owner's OK, detached | restarts |
+| `/sessions` | Every session the hooks have seen (state, task, worktree, last commit) | no |
+| `/night-time` | Starts tonight's full test run on main now (report-only) | runs tests |
 
 ## Layout
 
@@ -1104,3 +1130,47 @@ cron ignored the window. Now:
 Tests: `tests/test_command_center_cc42.py` (fake session files, a fake projects dir; the gate is fed its payload);
 neurogenserver `tests/test_autosync_window_check.py` (a scratch repo; the .sh is never run). `tests/conftest.py`
 points `CLAUDE_PROJECTS_DIR` at an empty dir for every test, so no test reads a real transcript.
+
+## Close the loop (CC46)
+
+Owner 11-16: 63 prompts sat at `deployed` because nobody owns a prompt between its deploy and done. CC46 names the
+stage each one is in, ranks proofs honestly and closes what is already proven (analysis:
+`reports/cc-analysis-2026-11-16.md`).
+
+- **Flow.** `prompt_plan.flow` puts each open prompt in one stage. pending, running and blocked without an owner ask
+  are *building*; on-branch is *landing*; on-main is *waits deploy*. A deployed prompt is *ready to close* when it ranks
+  `proved`, *owner to-do* when it ranks `owner`, else *proving*. A blocked prompt with an owner ask or `kind:
+  owner-todo` is *owner to-do*. The landing's fourth header line is `Flow: building N (oldest) · …` (short words when
+  100 columns are too few); `flow` lists each stage, oldest first, with who acts next.
+- **Proof ranks** (`prompt_plan.proof_rank`, order `proved, free, unknown, paid, owner`):
+  - `proved`: the proof line records a pass (`LIVE … PASS`, `PS2026…`, `proven live`) with no FAIL and no part still
+    owed. With an owner item it is a carry candidate.
+  - `owner`: `OWED, waits on owner`, `needs_owner` set (not `no`, `no (…)`), a vault key, an owner build or OK.
+  - Else the cost: a paid step that "goes to the owner first" is left out before ranking, so "0 credits for the fixes
+    and probes (a paid live proof goes to the owner first)" is `free`; `~35 cr` is paid.
+  - `tests/fixtures/cc46_live_proofs.json` pins the 63 rows of 11-16, each ranked by hand.
+- **Top.** An on-main or deployed row says what it waits on (`waits deploy: web, celery`: the units its commits need, from git and the unit map,
+  no `systemctl`; `on main, no unit to restart`; `live, proof owed (<rank>)`) and has no `run` line; it is never a CC29 fix-lane row, and the
+  morning's "Top 3 to claim" skips it.
+- **The night closes fixes** (`prompt_morning.night_closes`). A fix prompt (`kind: night-fix` or `fix_for:`) closes with
+  `set done --proof "night <date> <sha>: PASS <files>" --close` when:
+  - the night finished;
+  - every test file its proof names is PASS in `<night>/results.json`;
+  - every commit it lists is an ancestor of the night's `main_sha`.
+
+  It must also be deployed, or on-main with every commit changing only `tests/` (then `--no-deploy "test-only
+  change"`). A FAIL, EMPTY, missing file or night, or a commit not in that main keeps it open, with why; a live
+  holder's prompt is left to its session. `morning --write` (what `morning_run.py` runs) closes them; `morning
+  --dry-run` lists them; the report lists both.
+- **Close + carry.** `set <ref> done --carry "<owner item>" --proof "<the proven part>"` writes
+  `Ops/Pending/Ops-OT-<module>-<ID>.md` (`kind: owner-todo`, blocked, `needs_owner` = the item, `parent: <ref>`, its
+  own issue with a `Prompt:` line). Then it sets the parent done and closes the parent's issue with a link to the new
+  one. A re-run reuses the file. Needs you groups these as "Owner to-do (N)", after the decisions.
+  `proofs --carry-candidates` lists the proven deployed prompts with an owner item: a session reviews each; nothing is
+  carried automatically.
+- **Issue tidy.** `tidy` (and `morning --write`) closes the open issue of each done, skipped or superseded prompt with a
+  comment (`prompt_issues.audit` → `closed_open`); `--dry-run` lists them.
+- **Aliases.** `.claude/commands/command-center.md` is "Same as /cc." with `cc.md`'s body, word for word (a test
+  holds them equal).
+
+Tests: `tests/test_command_center_cc46.py`.

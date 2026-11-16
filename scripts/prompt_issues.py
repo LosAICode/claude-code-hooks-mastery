@@ -1,8 +1,9 @@
 """issues: one GitHub issue per prompt (owner rule 2026-10-30). The prompt's frontmatter ``issue:`` names it.
 
 An issue names a prompt by its body's ``Prompt: <path>`` line (an old path resolves through ``_moved.json``), or else
-by its title, ``[Module] ID: …`` / ``Module ID: …``. Read-only on GitHub except ``set --comment`` / ``--close``;
-nothing here creates an issue.
+by its title, ``[Module] ID: …`` / ``Module ID: …``. Read-only on GitHub except ``set --comment`` / ``--close`` and
+CC46's ``tidy``, which closes the issue of each done, skipped or superseded prompt (``closed_open``); nothing here
+creates an issue.
 """
 
 from __future__ import annotations
@@ -69,7 +70,8 @@ def audit(prompts: list[pc.Prompt], issues: list[dict[str, Any]], cfg: dict[str,
         p = prompt_of(issue, prompts, cfg)
         if p is not None:
             named.setdefault(p.rel, []).append(issue)
-    out: dict[str, list[Any]] = {"missing": [], "unlinked": [], "duplicates": [], "mismatches": [], "not_found": []}
+    out: dict[str, list[Any]] = {"missing": [], "unlinked": [], "duplicates": [], "mismatches": [], "not_found": [],
+                                 "closed_open": []}  # CC46: (prompt, number) of each closed prompt's open issue
     for p in prompts:
         listed = issues_of(p.meta)
         if not listed and p.status not in pc.NOT_COUNTED:
@@ -85,6 +87,7 @@ def audit(prompts: list[pc.Prompt], issues: list[dict[str, Any]], cfg: dict[str,
                 out["not_found"].append((n, p))
             elif p.status in pc.CLOSED and issue["state"] == "OPEN":
                 out["mismatches"].append(f"{label(p)} is {p.status} but #{n} is open")
+                out["closed_open"].append((p, n))
             elif p.status in OPEN_WORK and issue["state"] == "CLOSED":
                 out["mismatches"].append(f"{label(p)} is {p.status} but #{n} is closed")
     return out

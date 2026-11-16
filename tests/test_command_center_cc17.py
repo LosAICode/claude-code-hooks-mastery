@@ -44,9 +44,9 @@ def test_header_says_so_when_nothing_needs_you(tree, capsys):
 def test_the_now_and_deploy_lines_sit_right_under_the_header(tree, capsys, monkeypatch):
     monkeypatch.setattr(cc, "deploy_line", lambda v: "Deploy: OK")
     lines = view(capsys, "--full").splitlines()
-    # CC39: Needs you line, then Sessions + Queue on one line, then Deploy
+    # CC39: Needs you line, then Sessions + Queue on one line, then Deploy; CC46: then the Flow: line
     assert lines[0].startswith("Command center ") and lines[1].startswith("Sessions ") and " Queue " in lines[1]
-    assert lines[2] == "Deploy: OK" and lines[3] == ""
+    assert lines[2] == "Deploy: OK" and lines[3].startswith("Flow: ") and lines[4] == ""
 
 
 def test_finished_modules_collapse_into_one_line(tree, capsys):

@@ -1,12 +1,17 @@
 ---
-description: Prompt progress per module (done, on main, running and by whom, pending, blocked on owner); work (stalled, next, proofs owed, parked), --full (every old section), --module M, --all, --board, --html, set, migrate, deploy-plan, deploy-ready (is a deploy safe now), deploy-run (the owner-OK'd restarts, proven), hold/unhold (the owner's holds), request/requests (the deploy-request queue), park (archive a parked worktree), sbx-path
+description: Same as /cc.
 allowed-tools: Bash(python3 /opt/claude-code-hooks-mastery/scripts/command_center.py:*)
 ---
 
 Run `python3 /opt/claude-code-hooks-mastery/scripts/command_center.py $ARGUMENTS` and show its output as is, in a
 code block. Then, in one line, name what is under "Needs you" (the restart plan, waiting sessions, holds, blocked
-prompts, decisions), if anything. The bare view fits one screen (CC39): `work` has the session work (Stalled, Next
-up, Proofs owed, Parked) and `--full` every old section.
+prompts, decisions, owner to-dos), if anything. Each blocked prompt, decision (no live session) and Top row carries its
+`→ run <full path>` line (CC45): keep those lines whole, never shorten a path. A Top row that is on-main or deployed
+has no run line: it says what it waits on (`waits deploy: <units>`, CC46). Apart from Needs you and the run lines the
+bare view fits one screen (CC39): `work` has the session work (Stalled, Next up, Proofs owed, Parked) and `--full`
+every old section. The `Flow:` line counts each open prompt in one stage; `flow` lists them with who acts next (CC46).
+`proofs --carry-candidates` lists proven prompts that wait only on an owner item; `set <ref> done --carry "<owner
+item>" --proof "<the proven part>"` closes one and opens its Owner to-do (a session reviews each; never automatic).
 
 Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
 

@@ -19,10 +19,25 @@ import prompt_deploy as pd
 import prompt_issues as pi
 
 BUSY = ("running", "on-branch")
-_FREE = re.compile(r"\b(?:no|0|zero)\s+(?:AI\s+)?credits?\b|\bno\b[^;,.()]*\bbuilds?\b", re.IGNORECASE)
-_PAID = re.compile(r"\$\s?\d|\bcredits?\b|\bbuilds?\b|\bpaid\b", re.IGNORECASE)
+_FREE = re.compile(r"\b(?:no|0|zero)[\s-]+(?:AI\s+)?(?:credits?|cr)\b|\bno\b[^;,.()]*\bbuilds?\b", re.IGNORECASE)
+_PAID = re.compile(r"\$\s?\d|\bcredits?\b|\d\s*cr\b|\bbuilds?\b|\bpaid\b", re.IGNORECASE)
 _DOLLARS = re.compile(r"\$\s?(\d+(?:\.\d+)?)")
-RANKS = ("free", "unknown", "paid")
+# CC46: "(a paid live proof goes to the owner first)", "any paid step named here needs the owner's OK first", "a paid
+# line goes to the owner": a paid step that is the owner's call, not what this proof costs (the owner item, if any,
+# is in needs_owner)
+_OWNERS_PAID = re.compile(r"\([^()]*\bpaid\b[^()]*\bowner\b[^()]*\)|[^;.()]*\bpaid\b[^;.()]*\bowner\b[^;.()]*",
+                          re.IGNORECASE)
+# CC46: what only the owner can do for the proof: an owed call, a key into the vault, an owner(-approved) build, an OK
+_OWNER_ITEM = re.compile(r"\bOWED,?\s+waits on (?:the )?owner\b|\bowner OKs?\b|\bowner[- ]approved build\b"
+                         r"|\bkeys? (?:in|into|to) the vault\b|\bby the owner\b|\bowner'?s action\b", re.IGNORECASE)
+# CC46: a recorded proof: "LIVE 11-13 …: 10/10 PASS", a proof sweep's "PS20261112 …", "proven live"; a FAIL in it or
+# a part still owed is not one
+_PROVED = re.compile(r"\bLIVE\b[^\n]*?\bPASS\b|\bPS20\d{6}\b|\bproven live\b")
+_NOT_PROVED = re.compile(r"\bFAIL(?:ED|S)?\b|\bproof owed\b|^\s*OWED\b", re.IGNORECASE)
+_ANSWERED = re.compile(r"answered\b", re.IGNORECASE)  # command_center.ANSWERED: "answered 10-29: …" asks nothing
+_NO_ASK = re.compile(r"(?:no|none|false|-|—)\s*(?:$|[(:;,.])", re.IGNORECASE)
+RANKS = ("proved", "free", "unknown", "paid", "owner")
+COST_RANKS = ("free", "unknown", "paid")
 _ID = r"[A-Z]{0,3}\d+[a-z]?(?:-\d+)?"
 # "Run last." / "Run after A01/A02" in a prompt's body; a quoted mention ("run last") is not a hint
 _RUN_LAST = re.compile(r"(?<![\"“'\w])Run last\b")
@@ -58,14 +73,44 @@ def _truthy(value: Any) -> bool:
 
 
 def cost_rank(text: Any) -> tuple[int, float]:
-    """(0 free | 1 unknown | 2 paid, the largest $ amount named). "no AI credits", "0 credits", "NO build" are free."""
+    """(0 free | 1 unknown | 2 paid, the largest $ amount named). "no AI credits", "0 credits", "0 cr", "NO build"
+    are free; a paid step that goes to the owner first ("a paid live proof goes to the owner first") is not this
+    proof's cost (CC46)."""
     t = str(text or "").strip()
     if not t:
         return 1, 0.0
-    rest = _FREE.sub("", t)
+    rest = _FREE.sub("", _OWNERS_PAID.sub("", t))
     if not _PAID.search(rest):
         return 0, 0.0
     return 2, max((float(x) for x in _DOLLARS.findall(rest)), default=0.0)
+
+
+def needs_owner_item(meta: dict[str, Any]) -> str:
+    """The prompt's ``needs_owner`` text when it asks the owner something. "no", "no (the live proof is …)",
+    "none", empty: "". "No social keys in the vault …" is an ask (a sentence, not the answer "no")."""
+    v = str(meta.get("needs_owner") or "").strip()
+    return "" if not v or _NO_ASK.match(v) or _ANSWERED.match(v) else v
+
+
+def proof_rank(cost: Any, proof: Any, meta: dict[str, Any] | None = None) -> tuple[str, float, str]:
+    """CC46: (rank, dollars, owner item) of a deployed prompt's proof.
+
+    ``proved``: the proof line records a pass (``LIVE … PASS``, ``PS2026…``, ``proven live``) with no FAIL and no part
+    still owed: ready to close, or to close with ``--carry`` when an owner item is left. ``owner``: only the owner can
+    move it (``OWED, waits on owner``, ``needs_owner`` set, a vault key, an owner build or OK). Else the cost ranks:
+    ``free`` (0 credits, the paid steps that go to the owner first left out), ``unknown`` (nothing said), ``paid``.
+    """
+    cost_t, proof_t = str(cost or "").strip(), str(proof or "").strip()
+    owner = needs_owner_item(meta or {})
+    if not owner:
+        m = _OWNER_ITEM.search(_OWNERS_PAID.sub("", f"{cost_t} ; {proof_t}"))
+        owner = m.group(0) if m else ""
+    if _PROVED.search(proof_t) and not _NOT_PROVED.search(proof_t):
+        return "proved", 0.0, owner
+    if owner:
+        return "owner", 0.0, owner
+    rank, dollars = cost_rank(" ; ".join(x for x in (cost_t, proof_t) if x))
+    return COST_RANKS[rank], dollars, ""
 
 
 def done_when_live(body: str) -> str:
@@ -89,19 +134,78 @@ def done_when_live(body: str) -> str:
 
 
 def proof_row(p: pc.Prompt) -> dict[str, Any]:
-    """What proves the prompt: its ``proof:`` line, else the Done-when live bullet; ranked by ``cost`` + ``proof``."""
+    """What proves the prompt: its ``proof:`` line, else the Done-when live bullet; ranked by ``proof_rank`` (CC46)."""
     proof = str(p.meta.get("proof") or "").strip()
     cost = str(p.meta.get("cost") or "").strip()
-    rank, dollars = cost_rank(" ; ".join(x for x in (cost, proof) if x))
+    rank, dollars, owner = proof_rank(cost, proof, p.meta)
     return {"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": p.status,
             "proof": proof or done_when_live(body_of(p)), "source": "proof" if proof else "done-when",
-            "cost": cost, "rank": RANKS[rank], "dollars": dollars, "deployed": p.meta.get("deployed")}
+            "cost": cost, "rank": rank, "dollars": dollars, "deployed": p.meta.get("deployed"),
+            "owner_item": owner, "carry": rank == "proved" and bool(owner)}
 
 
 def proofs(prompts: list[pc.Prompt]) -> list[dict[str, Any]]:
-    """Deployed prompts (live, not proven yet), free first, then the cheapest, then the longest deployed."""
+    """Deployed prompts (live, not proven yet): proved (ready to close) first, then free, unknown, paid (cheapest
+    first), owner last; then the longest deployed."""
     rows = [proof_row(p) for p in prompts if p.status == "deployed"]
     return sorted(rows, key=lambda r: (RANKS.index(r["rank"]), r["dollars"], pc._parse_iso(r["deployed"]) or 0, r["rel"]))
+
+
+# --- flow (CC46) ----------------------------------------------------------------------------------------
+
+FLOW = ("building", "landing", "waits deploy", "proving", "owner to-do", "ready to close")
+FLOW_NEXT = {"building": "a session (next, run)", "landing": "its session lands it (or Stalled)",
+             "waits deploy": "a deploy window or the owner's OK", "proving": "the proof sweep (CC47: deploy-run)",
+             "owner to-do": "the owner", "ready to close": "a session: set done (--carry for an owner item)"}
+OWNER_TODO_KIND = "owner-todo"
+WAITS_DEPLOY = ("on-main", "deployed")  # CC46: Top words these by what they wait on, never with a `run` line
+
+
+def flow_stage(p: pc.Prompt, rank: str | None = None) -> str | None:
+    """CC46: the one stage of an open prompt (None when it is closed). ``rank``: its ``proof_rank`` when deployed."""
+    st = p.status
+    if st in pc.CLOSED:
+        return None
+    if st == "blocked":
+        owner = str(p.meta.get("kind") or "") == OWNER_TODO_KIND or needs_owner_item(p.meta)
+        return "owner to-do" if owner else "building"
+    if st == "on-branch":
+        return "landing"
+    if st == "on-main":
+        return "waits deploy"
+    if st == "deployed":
+        rank = rank or proof_row(p)["rank"]
+        return {"proved": "ready to close", "owner": "owner to-do"}.get(rank, "proving")
+    return "building"  # pending, running
+
+
+def _since(p: pc.Prompt) -> float | None:
+    stages = p.meta.get("stages") if isinstance(p.meta.get("stages"), dict) else {}
+    return pc._parse_iso(stages.get(p.status)) or pc._parse_iso(p.meta.get("updated"))
+
+
+def flow(view: Any, module: str | None = None) -> dict[str, Any]:
+    """CC46: every open prompt in exactly one stage, each stage with its count, its oldest age and who acts next."""
+    by: dict[str, list[dict[str, Any]]] = {s: [] for s in FLOW}
+    for p in view.prompts:
+        if p.legacy or not p.has_frontmatter or (module and p.module != module):
+            continue
+        row = proof_row(p) if p.status == "deployed" else None
+        stage = flow_stage(p, row["rank"] if row else None)
+        if stage is None:
+            continue
+        since = _since(p)
+        by[stage].append({"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": p.status,
+                          "title": p.title, "since": since, "age_s": (view.now - since) if since else None,
+                          "rank": row["rank"] if row else "", "owner_item": (row or {}).get("owner_item")
+                          or needs_owner_item(p.meta), "parent": str(p.meta.get("parent") or "")})
+    stages = []
+    for s in FLOW:
+        items = sorted(by[s], key=lambda r: (r["since"] is None, r["since"] or 0, r["rel"]))
+        ages = [r["age_s"] for r in items if r["age_s"] is not None]
+        stages.append({"stage": s, "count": len(items), "oldest_s": max(ages) if ages else None,
+                       "next": FLOW_NEXT[s], "items": items})
+    return {"total": sum(x["count"] for x in stages), "stages": stages}
 
 
 # --- deploy-plan -----------------------------------------------------------------------------------------
@@ -541,7 +645,8 @@ _CLOSED = pc.CLOSED  # CC41 Do 2: one definition
 _PRIORITY = {"high": 0, "low": 2}
 
 
-def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, module: str | None = None) -> dict[str, Any]:
+def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, module: str | None = None,
+                waits: dict[str, list[str]] | None = None) -> dict[str, Any]:
     """Every open prompt, most important first, with the reason it ranked there. Running prompts have a session
     already and are only counted.
 
@@ -549,6 +654,9 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
     ``low`` last; then what is nearly done (a deploy request not yet done or on-main; on-branch or stalled; waiting on the owner; pending that can start; pending that waits; deployed); then
     how many unfinished prompts of the module wait on it; then the oldest ``updated``, module and order.
     ``requests`` are the deploy requests not yet done; ``owner_ask(p)`` is what a prompt waits on the owner for.
+    CC46: ``waits`` (``module/id`` lower → the short names of the units an on-main prompt's commits need) words an
+    on-main row ``waits deploy: <units>`` (``on main, no unit to restart`` when none); a deployed one reads ``live,
+    proof owed (<rank>)``. Neither is a CC29 fix-lane row: a `run` there finds nothing to do.
     """
     status = {p.rel: view.work_status_of(p) for p in view.prompts}  # CC41: a live session's prompt is busy
     live = [p for p in view.prompts if not p.legacy and p.has_frontmatter]  # no frontmatter: notes, not a prompt
@@ -567,16 +675,20 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
     def tier_why(p: pc.Prompt, st: str) -> tuple[int, str]:
         req = asked.get(f"{p.module}/{p.id}".lower())
         verdict = str((req or {}).get("verdict") or "").split(":")[0].split(" ")[0]
+        units = (waits or {}).get(f"{p.module}/{p.id or p.name}".lower())
         if req and not (st == "deployed" and verdict == "OK"):  # answered OK and since deployed: nothing left to ask
-            return 0, f"deploy request {verdict or req.get('state')}"
-        if st == "on-main":
-            return 0, "on main, waits for a deploy"
+            return 0, f"deploy request {verdict or req.get('state')}" + (
+                f" · waits deploy: {', '.join(units)}" if units and st == "on-main" else "")
+        if st == "on-main" and units:
+            return 0, "waits deploy: " + ", ".join(units)
+        if st == "on-main":  # CC46: with no unit to restart nothing is owed before its proof (a test-only fix)
+            return (0, "on main, waits for a deploy") if waits is None else (5, "on main, no unit to restart")
         if st == "on-branch":
             return 1, "on a branch, land it"
         if st == "stalled":
             return 1, "stalled, its session is gone"
         if st == "deployed":  # first: a needs_owner often outlives its answer
-            return 5, "live, proof owed"
+            return 5, f"live, proof owed ({proof_row(p)['rank']})"
         ask = owner_ask(p)
         if ask:
             return 2, f"needs you: {ask}"
@@ -597,6 +709,8 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
             continue
         tier, why = tier_why(p, st)
         lane, lane_why = pm.lane(p, st, today)  # CC29 Do 5: fix tasks, then today's proof sweep, then the rest
+        if st in WAITS_DEPLOY:  # CC46: a fix on main is no task to claim; it waits on a deploy or its proof
+            lane, lane_why = max(lane, 2), ""
         why = lane_why or why
         count = blocks.get((p.module, (p.id or "").lower()), 0)
         raw = str(p.meta.get("priority") or "").strip()

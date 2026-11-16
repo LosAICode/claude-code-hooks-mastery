@@ -145,7 +145,9 @@ def test_session_summary_is_short_and_names_three_paths_to_run(box, morning_dirs
     assert len(lines) <= pm.SUMMARY_MAX_LINES
     assert lines[0].startswith(f"Morning {TODAY}: 1 proofs owed (1 with no live holder) · 0 fix tasks")
     paths = [ln.split("run ", 1)[1].split()[0] for ln in lines if " run " in ln]
-    assert len(paths) == 3 and all((box / x).is_file() for x in paths)  # CC39: repo-relative, as `run` takes them
+    assert all((box / x).is_file() for x in paths)  # CC39: repo-relative, as `run` takes them
+    # CC46: the on-main A1/A2 and the deployed A3 wait on a deploy or a proof; only the pending A6 is offered
+    assert [Path(x).name for x in paths] == ["Agents-A6-X.md"]
 
 
 def test_session_start_hook_adds_the_summary_on_startup_not_on_resume(box, morning_dirs, monkeypatch):
@@ -214,7 +216,9 @@ def test_report_without_a_night_says_so_and_lists_proofs_and_queue(box, morning_
     text = (morning_dirs[1] / f"{TODAY}.md").read_text()
     assert "No night run recorded" in text
     assert "- agents/A3: deployed 2026-10-20T09:00:00, 10 d · owed · no proof written down" in text
-    assert "## Today's queue (top 5)" in text and "run " in text.split("## Today's queue")[1]
+    queue = text.split("## Today's queue")[1]
+    assert "## Today's queue (top 5)" in text and "agents/A1 (on-main): " in queue
+    assert "run " not in queue  # CC46: every row here is on-main or deployed: nothing to run
     card = cc.view_sections(view())["header"]["morning"]
     assert card.startswith(f"Morning {TODAY} · 1 proofs owed · report ")
     assert card in cc.render_html(view())
