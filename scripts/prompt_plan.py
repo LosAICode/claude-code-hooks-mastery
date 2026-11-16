@@ -141,7 +141,8 @@ def proof_row(p: pc.Prompt) -> dict[str, Any]:
     return {"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": p.status,
             "proof": proof or done_when_live(body_of(p)), "source": "proof" if proof else "done-when",
             "cost": cost, "rank": rank, "dollars": dollars, "deployed": p.meta.get("deployed"),
-            "owner_item": owner, "carry": rank == "proved" and bool(owner)}
+            "owner_item": owner, "carry": rank == "proved" and bool(owner),
+            "auto": bool(str(p.meta.get("proof_cmd") or "").strip())}  # CC47: deploy-run runs it
 
 
 def proofs(prompts: list[pc.Prompt]) -> list[dict[str, Any]]:

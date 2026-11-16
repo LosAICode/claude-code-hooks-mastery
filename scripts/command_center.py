@@ -1440,6 +1440,9 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
             print(why_not, file=sys.stderr)
             return 2
     holder = forced_holder(view, p, args)
+    proof_fields = proof_cmd_fields(view, p, args)
+    if proof_fields is None:
+        return 2
     if args.dry_run:
         if carry is not None:
             print(f"--carry would write {carry_rel(view, p)} (blocked, needs_owner: {carry}) with its own issue")
@@ -1473,7 +1476,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
             # CC41 Do 6: the Pending/Completed move happens inside the prompt's lock, with the write
             written = pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
                                     notes=notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
-                                    proof=args.proof, expect=expect, place_it=bool(view.spec.get("status_folders")))
+                                    proof=args.proof, expect=expect, place_it=bool(view.spec.get("status_folders")),
+                                    **proof_fields)
             new_rel, moved = written.get("_placed") or (p.rel, [])
         except (ValueError, OSError) as e:
             print(e, file=sys.stderr)
@@ -1596,6 +1600,24 @@ def carry_todo(view: View, p: pc.Prompt, item: str, proof: str) -> dict[str, Any
     subprocess.run(["git", "-C", str(view.spec["repo"]), "add", "--", rel], capture_output=True, timeout=30)
     print(f"owner to-do: {rel}" + (f" (#{issue})" if issue else " (no issue: create it, then `issues --fix`)"))
     return {"rel": rel, "id": carry_id(p), "issue": issue, "new": True}
+
+
+def proof_cmd_fields(view: View, p: pc.Prompt, args: argparse.Namespace) -> dict[str, Any] | None:
+    """CC47 Do 1: ``--proof-cmd``/``--proof-account`` checked by ``prompt_proof.validate`` against the live tree's
+    allowlist before anything is written; the fields to write ({} when neither is given), None (printed) if refused."""
+    import prompt_proof as pf
+
+    cmd, acct = getattr(args, "proof_cmd", None), getattr(args, "proof_account", None)
+    if cmd is None and acct is None:
+        return {}
+    try:
+        pf.validate(cmd if cmd is not None else p.meta.get("proof_cmd"),
+                    acct if acct is not None else p.meta.get("proof_account"),
+                    str(view.spec["repo"]), pf.options(view.spec))
+    except ValueError as e:
+        print(f"{ref_of(p)}: {e}; nothing written", file=sys.stderr)
+        return None
+    return {k: str(v).strip() for k, v in (("proof_cmd", cmd), ("proof_account", acct)) if v is not None}
 
 
 def run_owed(view: View, p: pc.Prompt, journal: dict[str, Any]) -> int:
@@ -2982,6 +3004,90 @@ def mark_proof_owed(view: View, rels: list[str], no_commit: bool) -> list[str]:
     return marked
 
 
+PROOF_FAIL_NOTE = re.compile(r"^\d{4}-\d{2}-\d{2}: proof_cmd FAIL")
+
+
+def run_proofs(view: View, rels: list[str] | None, no_commit: bool, umap: dict | None = None,
+               usage: Any = None, spawn_fn: Any = None) -> int:
+    """CC47 Do 2-3: the ``proof_cmd`` of each deployed prompt in ``rels`` (None: every deployed prompt that has one),
+    serially, under the runner's lock and the deploy guards (no Magnus build, no freeze), each checked against
+    ``ai_usage_logs``. PASS → ``set done --close`` with the proof; FAIL → a short note, its inbox gets the last 20
+    lines, it stays owed. The probe's output is never printed. 1 when any failed."""
+    import prompt_proof as pf
+
+    wanted = None if rels is None else set(rels)
+    todo = [p for p in view.prompts if p.status == "deployed" and str(p.meta.get("proof_cmd") or "").strip()
+            and (wanted is None or p.rel in wanted)]
+    if not todo:
+        return 0
+    import prompt_deploy as pd
+    import prompt_ready as pr
+
+    opt = pf.options(view.spec)
+    repo = str(view.spec["repo"])
+    if umap is None:
+        umap = pd.load_map(view.spec) or {}
+    lock = pf.take_lock(str(opt["lock"]))
+    print(f"\nproof_cmd: {len(todo)} to run" + ("" if lock else f": the runner's lock {opt['lock']} is held, so none "
+                                                     "ran (they stay owed; `proofs --run` later)"))
+    if lock is None:
+        return 0
+
+    def waits() -> list[str]:
+        return [f"{c['name']}: {c['detail']}" for c in pr.guards(umap, {"steps": [], "units": []}) if not c["ok"]]
+
+    usage = usage or pf.PsqlUsage(opt)
+    failed, noted = 0, []
+    try:
+        for q in todo:
+            cur = View(view.cfg, view.now)
+            p = next((x for x in cur.prompts if x.rel == q.rel), None)
+            if p is None or p.status != "deployed":
+                continue
+            ref = ref_of(p)
+            got = pf.run_one(p.meta.get("proof_cmd"), p.meta.get("proof_account"), module=p.module,
+                             ident=str(p.id or p.name), repo=repo, opt=opt, now=time.time(), usage=usage,
+                             guards=waits, **({"spawn_fn": spawn_fn} if spawn_fn else {}))
+            where = f" · {got['log']}" if got.get("log") else ""
+            if got["verdict"] == "skipped":
+                print(f"  {ref}: SKIPPED ({got['why']}); stays owed")
+                continue
+            if got["verdict"] == "pass":
+                proof = f"{got['cmd']} exit 0 · {got['usage']}{where}"
+                print(f"  {ref}: PASS · {got['usage']}{where}")
+                holder = pc.live_holder(p.meta, cur.live, own_sid())
+                if holder:  # CC41: a live holder's prompt is never set over it; it is told instead
+                    sent = notify(holder, "proof", f"{ref}: proof_cmd passed ({proof}). Set it: command_center.py set "
+                                  f"{ref} done --proof \"{proof}\" --close", ref=ref)
+                    print(f"  Tell: [{holder[:8]}] · {ref} · proof_cmd passed: set done --close" + (DELIVERED if sent else ""))
+                    continue
+                ns = parse_args(["set", p.rel, "done", "--proof", proof, "--expect-status", "deployed", "--close",
+                                 *(["--no-commit"] if no_commit else [])])
+                if cmd_set(View(view.cfg, view.now), ns) not in (0, 1):  # 1 = written, the close comment not posted
+                    print(f"  {ref}: passed but `set done` was refused; stays owed")
+                continue
+            failed += 1
+            note = (f"proof_cmd FAIL: {got['why']}" + (f" · {got['usage']}" if got.get("usage") else "")
+                    + where).replace("; ", ", ")  # one notes segment, so the next failure can replace it
+            print(f"  {ref}: FAIL ({got['why']}){where}; stays owed")
+            day = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
+            # only the latest failure is kept: the frontmatter stays under pc.HEAD_BYTES however often it fails
+            kept = [x for x in str(p.meta.get("notes") or "").split("; ") if x and not PROOF_FAIL_NOTE.match(x)]
+            if pc.write_meta(Path(repo) / p.rel, {"notes": "; ".join([*kept, f"{day}: {note[:300]}"])},
+                             expect={"status": ("deployed",)}) is not None:
+                noted.append(p)
+            sid = str(p.meta.get("session_id") or "")
+            lines = got.get("tail") or []
+            sent = notify(sid, "proof", f"{ref}: {note}. Last {len(lines)} lines of the log:\n" + "\n".join(lines), ref=ref)
+            print(f"  Tell: {('[' + sid[:8] + ']') if sid else '(no session)'} · {ref} · {note}" + (DELIVERED if sent else ""))
+    finally:
+        lock.close()
+    if noted:
+        commit_change(view, list(dict.fromkeys(p.module for p in noted)), [p.rel for p in noted],
+                      f"docs(prompts): proof_cmd failed ({len(noted)})", no_commit)
+    return 1 if failed else 0
+
+
 # --- planning: inbox, deploy-plan, proofs, next (read-only) ------------------------------------------------
 
 
@@ -3130,7 +3236,7 @@ def _plan_inputs(view: View, args: argparse.Namespace) -> tuple[list[pc.Prompt],
 def _proof_line(r: dict[str, Any]) -> str:
     what = r["proof"] or "(no proof: line and no live bullet under Done when)"
     return f"  {fit(r['module'] + ' ' + (r['id'] or r['name']), 22):<23}{r['rank']:<8}{fit(what, 110)}" + (
-        f"  · cost: {r['cost']}" if r["cost"] else "")
+        f"  · cost: {r['cost']}" if r["cost"] else "") + ("  · auto: proof_cmd runs at deploy" if r.get("auto") else "")
 
 
 def ship_lines(plan: dict[str, Any], umap: dict[str, Any], prod: list[str] | None, query: str | None) -> list[str]:
@@ -3407,7 +3513,9 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         return 3
     if not plan["steps"]:
         print("\nnothing to restart: every needed unit already runs these commits")
-        return _deploy_run_tail(view, args, umap, None)
+        code = _deploy_run_tail(view, args, umap, None)
+        run_proofs(View(view.cfg, view.now), getattr(args, "deployed_rels", []), args.no_commit, umap=umap)
+        return code
     held = _take_lock(sbx) if sbx else None
     before = None
     if sbx and held is not None:
@@ -3434,9 +3542,12 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
             print(f"\nThen: fix it, `{me} deploy-plan`, and rerun `{rerun}` (it runs only the steps not yet live; the "
                   f"window stays open), or `{me} deploy-run --close-window` to give up.")
             return code
-        return _deploy_run_tail(view, args, umap, rec)
+        code = _deploy_run_tail(view, args, umap, rec)
     finally:
         _end_window(view, args, window, code, rerun, me)
+    # CC47 Do 2: after the window ends (a probe never holds main closed), only when every step came up
+    run_proofs(View(view.cfg, view.now), getattr(args, "deployed_rels", []), args.no_commit, umap=umap)
+    return code
 
 
 def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict | None) -> int:
@@ -3463,6 +3574,7 @@ def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict
         print("\n" + "\n".join(lines))
     if rels:
         mark_proof_owed(View(view.cfg, view.now), rels, args.no_commit)
+    args.deployed_rels = rels  # CC47: the prompts this deploy set deployed run their proof_cmd after the window
     return 0
 
 
@@ -3471,6 +3583,8 @@ def cmd_proofs(view: View, args: argparse.Namespace) -> int:
 
     if args.legacy or args.close:
         return proofs_legacy(view, args)
+    if getattr(args, "run", None) is not None:
+        return proofs_run(view, args)
     rows = pp.proofs([p for p in view.prompts if not args.module or p.module == args.module])
     carry = getattr(args, "carry_candidates", False)
     if carry:
@@ -3518,6 +3632,33 @@ def cmd_flow(view: View, args: argparse.Namespace) -> int:
 
 
 CC_PY = "python3 /opt/claude-code-hooks-mastery/scripts/command_center.py"  # CC46: pasteable lines
+
+
+def proofs_run(view: View, args: argparse.Namespace) -> int:
+    """CC47 Do 4: ``proofs --run [ref]``: the owed ``proof_cmd``s now (one prompt's, or every deployed one with one),
+    under the same lock and guards as deploy-run's; never while a restart window is open (units may be down)."""
+    path = str(view.spec.get("restart_window") or "")
+    if path and os.path.exists(path):
+        print("proofs --run: a restart window is open (units may be down); rerun after \"deploy done\"", file=sys.stderr)
+        return 2
+    rels = None
+    if args.run:
+        try:
+            p = find_prompt(view, args.run)
+        except LookupError as e:
+            print(e, file=sys.stderr)
+            return 2
+        if p.status != "deployed" or not str(p.meta.get("proof_cmd") or "").strip():
+            print(f"{ref_of(p)} is {p.status}" + ("" if p.meta.get("proof_cmd") else " and has no proof_cmd:")
+                  + ": nothing to run (a proof_cmd runs on a deployed prompt)", file=sys.stderr)
+            return 2
+        rels = [p.rel]
+    elif not any(p.status == "deployed" and p.meta.get("proof_cmd") for p in view.prompts):
+        print("proofs --run: no deployed prompt has a proof_cmd")
+        return 0
+    return run_proofs(view, rels, args.no_commit)
+
+
 LEGACY_CLOSE = 'command_center.py proofs --legacy --close --owner-ok "<your words>"'
 
 
@@ -4129,6 +4270,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     s.add_argument("--commit", action="append", help="a sha (repeatable: every one is appended)")
     s.add_argument("--deployed")
     s.add_argument("--proof", help="what proves it live (writes `proof:`)")
+    s.add_argument("--proof-cmd", dest="proof_cmd", metavar="CMD",
+                   help="CC47: the free probe that proves it (writes `proof_cmd:`): argv only, a script under "
+                        "tests/browser/ or tests/live_probes/; deploy-run runs it after the restart and sets done on a pass")
+    s.add_argument("--proof-account", dest="proof_account", metavar="IDS",
+                   help="CC47: the probe account(s) whose cookie the proof_cmd reads on stdin (318 320 321 322 323)")
     note_group = s.add_mutually_exclusive_group()
     note_group.add_argument("--notes", metavar="TEXT", help="append `YYYY-MM-DD: TEXT` to the notes (CC41: was a replace)")
     note_group.add_argument("--add-note", dest="add_note", metavar="TEXT", help="the same as --notes (CC34; kept)")
@@ -4231,6 +4377,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
             pl.add_argument("--carry-candidates", dest="carry_candidates", action="store_true",
                             help="CC46: deployed prompts with a recorded proof and an owner item, each with its "
                                  "`set … done --carry` line (a session reviews each; nothing is carried here)")
+            pl.add_argument("--run", nargs="?", const="", default=None, metavar="REF",
+                            help="CC47: run the owed proof_cmds now (one prompt's with REF), same lock and guards as "
+                                 "deploy-run; a pass sets done --close")
     fw = sub.add_parser("flow", help="CC46: each open prompt in one stage (building, landing, waits deploy, proving, "
                                      "owner to-do, ready to close), with counts, oldest ages and who acts next (reads only)")
     fw.add_argument("--module")
