@@ -76,6 +76,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `progress` | how far a running prompt is: `"3/6"` or `"3/6 tests red"` (`set … running --progress 3/6`; a bare `3` takes the numbered items under `## Do` as its total). Shown in the view, `--module`, the module tables, the HTML and `--json` |
 | `tests` | the verdict behind a landing: `"<SUMMARY line> · <results file> · <sha tested>"` (`set --tests`), `"<text> · <sha>"` (a value that is not an existing file is text, whatever its length; its first 300 characters are kept, CC11), or `"none: <why>"` (`--no-tests`, a docs/config landing). `deploy-plan` lists what it would ship without one |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
+| `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
 | `after`, `run_last` | optional: `[ID, …]` that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
@@ -120,6 +121,7 @@ python3 scripts/command_center.py deploy-plan [--module M] [--json]  # guards, m
 python3 scripts/command_center.py deploy-ready [--module M] [--json] # OK or WAIT with every reason, and what would ship; exit 0/1
 python3 scripts/command_center.py deploy-run --owner-ok "<the owner's words>" [--only STEP] [--dry-run] [--no-commit]
 python3 scripts/command_center.py proofs [--module M] [--json]       # deployed prompts and what proves them, free first
+python3 scripts/command_center.py proofs --run [REF] [--no-commit]   # CC47: run the owed proof_cmds now (same lock + guards)
 python3 scripts/command_center.py next [module] [--parallel] [--json] # pending prompts that can start now, and why the rest wait (`next ops` = `next --module ops`)
 python3 scripts/command_center.py migrate [--module M] [--dry-run] [--force]
 ```
@@ -332,7 +334,21 @@ is also written into that session's inbox (`(delivered to inbox)`), so SendMessa
 **`proofs`** lists `deployed` prompts (live, proof open) with their `proof:` line, else the first top-level bullet
 under `## Done when` that says "live". Ranked by `cost` + `proof`: free ("session tokens only", "no AI credits",
 "0 credits", "NO … build") first, then unknown (no cost stated), then paid (credits, `$`, a build; the larger `$` later),
-then the longest deployed.
+then the longest deployed. A row with a `proof_cmd` ends `· auto: proof_cmd runs at deploy`.
+
+**Proofs as code** (CC47, owner 11-16: 0-credit only, auto-close). After `deploy-check --apply` and AFTER the restart
+window ends, `deploy-run` runs the `proof_cmd` of each prompt it set deployed (`prompt_proof.py`): serially, from the
+live tree, under `/run/lock/neurogen-proof-run.lock` (and the browser walkers' lock for a Chrome probe), never while a
+deploy guard fails (a NeuroGen AI build running, a freeze), never after a failed unit; 5 minutes each, then the probe's
+process group is killed. A probe account's cookie comes from `ux_mint.py` through `vault_exec.sh` on a pipe (no
+shell); the probe itself gets no vault. `SELECT max(id) FROM ai_usage_logs` is read (read-only) before and the new rows
+after. **Pass** = exit 0 and no new row on a probe account (rows of other users pass, by `user_id`):
+`set <ref> done --proof "<cmd> exit 0 · ai_usage_logs max <id> unchanged · <log>" --close` (a live holder is told
+instead). **Fail** (exit, timeout, a usage row on a probe account with its cost, a refused command): one short note
+(the frontmatter stays under 4096 B), the last 20 log lines to its session's inbox, still owed. The output goes only to
+`/var/log/neurogen-proofs/<date>/<module>-<ID>.log` (0600), never printed. `proofs --run [REF]` runs owed ones now;
+it refuses while a restart window is open. Allowlist, probe accounts, paths and the limit: `prompts.proof_cmd`
+(defaults in `prompt_proof.DEFAULTS`).
 
 **`top [N]`** (CC16) ranks every open prompt across modules and says why each ranked there. `priority: high` comes
 first and `low` last; then what is nearly done: a deploy request not yet done or on-main; on-branch or stalled; waiting
