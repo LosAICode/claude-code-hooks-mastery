@@ -5397,8 +5397,8 @@
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::decline_handoff::/chat/<token>/decline-handoff::ChatConversation::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-chat",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "share token + ChatConversation id of another visitor (hitl_mode not pending) on a share of 318/322",
@@ -5408,8 +5408,8 @@
    "safe": true,
    "url": "/chat/<share_token>/decline-handoff"
   },
-  "reason": "standalone_chat.py:4912-4915: decline-handoff scoped id+chat_share only, no visitor_id; a link holder resets another visitor's pending handoff to AI",
-  "severity": "P3"
+  "reason": "fixed by 7b31ef2b6 (Security L8A S4-A-7): decline-handoff conversation scoped id + chat_share + visitor_id like its siblings (M06-9); test_l8a_standalone_chat_visitor_scope_2026_11_14",
+  "severity": ""
  },
  "blueprints/features/standalone_chat.py::delete_conversation::/chat/<token>/conversation/<conversation_id>::ChatConversation::1": {
   "by": "review-b4-assistant-chat",
@@ -5432,19 +5432,19 @@
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::CustomerAccount::1": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::CustomerAccount::3": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::CustomerAccount::4": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::Funnel::1": {
@@ -5462,31 +5462,31 @@
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::MeteredBillingRun::1": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::OrgCreditPool::1": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::Tenant::1": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::Tenant::2": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_credit_info::/chat/<token>/credit-info::Tenant::3": {
   "by": "review-b4-assistant-chat",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; P3 note: funnel_member -> True for any signed-in visitor (1024)",
+  "reason": "share token + share gate standalone_chat.py:183-222; balance only if _visitor_owns_balance (1013-1031), org pool never; funnel_member -> True for any signed-in visitor (1036): reviewed P1-Chat 11-18, not a leak: FunnelMemberAccess is keyed by chat_share_id only, so the member link is the credential and any holder (anonymous too) already spends that allocation; the count discloses nothing more",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::get_history::/chat/<token>/history::ChatConversation::1": {
@@ -5546,12 +5546,12 @@
  "blueprints/features/standalone_chat.py::list_my_files::/chat/<token>/files::ChatShare::1": {
   "by": "review-b4-assistant-chat",
   "class": "OK",
-  "reason": "share_token is a random capability (secrets.token_urlsafe), not user-chosen; lists only the caller's own user_storage/<current_user.id> (2206). Returns server paths (2232) - hygiene",
+  "reason": "share_token is a random capability (secrets.token_urlsafe), not user-chosen; lists only the caller's own user_storage/<current_user.id> (2206). server paths no longer returned: fixed by 7b31ef2b6 (L8A), test_my_files_list_builds_no_path",
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::operator_release::/chat/operator/release/<conversation_id>::ChatConversation::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-chat",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "ChatConversation (share-link chat) of an assistant of account 318/322",
@@ -5561,12 +5561,18 @@
    "safe": true,
    "url": "/chat/operator/release/<conversation_id>"
   },
-  "reason": "standalone_chat.py:4604-4609: ChatConversation by id only, 404 missing then operator_id compare answers 403 (M15-15 oracle on conversation ids)",
-  "severity": "P1"
+  "reason": "fixed by f6c263bc2 (P1-Chat, OF-6): _operable_conversation = take-over rule, org_or_user_get(AIAssistant, chat_share.assistant_id); a stranger gets the same 404 as a missing id; the operator_id 403 reaches only accounts that may operate the chat",
+  "severity": ""
+ },
+ "blueprints/features/standalone_chat.py::operator_release::/chat/operator/release/<conversation_id>::ChatShare::1": {
+  "by": "permissions-p1-chat",
+  "class": "OK",
+  "reason": "inside _operable_conversation (f6c263bc2): the share of the loaded conversation, then org_or_user_get(AIAssistant, chat_share.assistant_id); every miss 404",
+  "severity": ""
  },
  "blueprints/features/standalone_chat.py::operator_send_message::/chat/operator/send/<conversation_id>::ChatConversation::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-chat",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "ChatConversation (share-link chat) of an assistant of account 318/322",
@@ -5576,8 +5582,14 @@
    "safe": true,
    "url": "/chat/operator/send/<conversation_id>"
   },
-  "reason": "standalone_chat.py:4536-4541: ChatConversation by id only, 404 missing then operator_id compare answers 403 (M15-15 oracle on conversation ids)",
-  "severity": "P1"
+  "reason": "fixed by f6c263bc2 (P1-Chat, OF-6): _operable_conversation = take-over rule, org_or_user_get(AIAssistant, chat_share.assistant_id); a stranger gets the same 404 as a missing id; the operator_id 403 reaches only accounts that may operate the chat",
+  "severity": ""
+ },
+ "blueprints/features/standalone_chat.py::operator_send_message::/chat/operator/send/<conversation_id>::ChatShare::1": {
+  "by": "permissions-p1-chat",
+  "class": "OK",
+  "reason": "inside _operable_conversation (f6c263bc2): the share of the loaded conversation, then org_or_user_get(AIAssistant, chat_share.assistant_id); every miss 404",
+  "severity": ""
  },
  "blueprints/features/standalone_chat.py::operator_take_over::/chat/operator/take-over/<conversation_id>::ChatConversation::1": {
   "by": "review-b4-assistant-chat",
@@ -5592,8 +5604,8 @@
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::operator_transfer::/chat/operator/transfer/<conversation_id>::ChatConversation::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-chat",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "ChatConversation (share-link chat) of an assistant of account 318/322",
@@ -5603,8 +5615,14 @@
    "safe": true,
    "url": "/chat/operator/transfer/<conversation_id>"
   },
-  "reason": "standalone_chat.py:4678-4683: ChatConversation by id only, 404 missing then operator_id compare answers 403 (M15-15 oracle on conversation ids)",
-  "severity": "P1"
+  "reason": "fixed by f6c263bc2 (P1-Chat, OF-6): _operable_conversation = take-over rule, org_or_user_get(AIAssistant, chat_share.assistant_id); a stranger gets the same 404 as a missing id; the operator_id 403 reaches only accounts that may operate the chat",
+  "severity": ""
+ },
+ "blueprints/features/standalone_chat.py::operator_transfer::/chat/operator/transfer/<conversation_id>::ChatShare::1": {
+  "by": "permissions-p1-chat",
+  "class": "OK",
+  "reason": "inside _operable_conversation (f6c263bc2): the share of the loaded conversation, then org_or_user_get(AIAssistant, chat_share.assistant_id); every miss 404",
+  "severity": ""
  },
  "blueprints/features/standalone_chat.py::pin_conversation::/chat/<token>/conversation/<conversation_id>/pin::ChatConversation::1": {
   "by": "review-b4-assistant-chat",
@@ -5643,8 +5661,8 @@
   "severity": ""
  },
  "blueprints/features/standalone_chat.py::submit_feedback::/chat/<token>/feedback::ChatConversation::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-chat",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "share token + ChatConversation id of another visitor on a share of account 318/322",
@@ -5654,8 +5672,8 @@
    "safe": true,
    "url": "/chat/<share_token>/feedback"
   },
-  "reason": "standalone_chat.py:3727-3730: feedback conversation scoped id+chat_share only, no visitor_id (siblings require it, M06-9); a link holder writes onto another visitor's chat",
-  "severity": "P3"
+  "reason": "fixed by 7b31ef2b6 (Security L8A S4-A-7): feedback conversation scoped id + chat_share + visitor_id like its siblings (M06-9); test_l8a_standalone_chat_visitor_scope_2026_11_14",
+  "severity": ""
  },
  "blueprints/features/standalone_chat.py::upload_file::/chat/<token>/upload::ChatConversation::1": {
   "by": "review-b4-assistant-chat",
