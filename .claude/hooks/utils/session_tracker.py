@@ -697,6 +697,18 @@ def _is_status_commit(subject: str) -> bool:
     return str(subject or "").startswith(STATUS_COMMIT_PREFIX)
 
 
+def _is_claude_data_commit(commit: dict[str, Any]) -> bool:
+    """A commit in a repo under the Claude config dir (``CLAUDE_CONFIG_DIR``, else ``~/.claude``), such as the
+    auto-memory's own git: notes, not project work, so no gate asks for a claim or a status over it (11-19 c1270a5d)."""
+    home = os.path.normpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+    where = os.path.normpath(str(commit.get("dir") or commit.get("repo") or ""))
+    return where == home or where.startswith(home + os.sep)
+
+
+def _work_commits(session: dict[str, Any]) -> list[dict[str, Any]]:
+    return [c for c in session.get("commits") or [] if not _is_claude_data_commit(c)]
+
+
 def _credit_prompt(data: dict[str, Any], rows: list[dict[str, Any]], cfg: dict[str, Any], git: GitRunner) -> None:
     """Append the claimed prompt's work to its ``commits:``: commits in the prompts repo, not a status commit and
     not one that touches only the prompts tree (CC7: R4's fix landed unrecorded, so deploy-check called R4 live),
@@ -1428,7 +1440,7 @@ def prompt_gate_reason(payload: dict[str, Any], session: dict[str, Any] | None, 
         return None
     if open_agents(session):  # CC10: background agents still working; ask when they are done, not mid-work
         return None
-    if not session.get("commits") and not session.get("deploys"):
+    if not _work_commits(session) and not session.get("deploys"):
         return None
     import importlib
 
@@ -1473,7 +1485,7 @@ def progress_gate_reason(payload: dict[str, Any], session: dict[str, Any] | None
     if meta.get("status") != "running" or str(meta.get("session_id") or "") != str(session.get("session_id")):
         return None
     since = parse_iso(str(meta.get("updated") or "")) or 0
-    code = [c for c in session.get("commits") or []
+    code = [c for c in _work_commits(session)
             if not _is_status_commit(c.get("subject") or "") and (parse_iso(c.get("ts")) or 0) > since]
     if not code:
         return None
@@ -1498,7 +1510,7 @@ def claim_gate_reason(payload: dict[str, Any], session: dict[str, Any] | None, c
         return None
     if session.get("claim_gate_blocked") or session.get("prompt_claimed"):
         return None
-    code = [c for c in session.get("commits") or [] if not _is_status_commit(c.get("subject") or "")]
+    code = [c for c in _work_commits(session) if not _is_status_commit(c.get("subject") or "")]
     if not code and not session.get("deploys"):
         return None
     named = session.get("prompt_file") or session.get("prompt_mentioned")

@@ -130,6 +130,25 @@ def test_claim_gate_names_the_prompt_the_session_mentioned(hooked):
     assert "claim Ops-CC9-Thing.md --session cc7cc7cc" in _stop(env, cwd)["reason"]
 
 
+def test_claim_gate_skips_a_commit_in_the_claude_memory_git(hooked):
+    # 11-19 c1270a5d: two commits in the auto-memory's own git (~/.claude/projects/<p>/memory) asked for a claim and
+    # named an unrelated prompt the session had pasted; notes are not project work
+    r, env, cwd = hooked
+    home = cwd / "claude-home"
+    mem = home / "projects" / "-opt-x" / "memory"
+    mem.mkdir(parents=True)
+    git(mem, "init", "-q", "-b", "main")
+    commit_file(mem, "MEMORY.md", "# Memory\n", "memory: base")
+    env = {**env, "CLAUDE_CONFIG_DIR": str(home)}
+    _say_hook(env, cwd, "look at docs/Prompts/ops/Ops-CC9-Thing.md")
+    _hook_bash(env, cwd, f"cd {mem} && git commit -m 'memory: trim'", "t1",
+               lambda: commit_file(mem, "MEMORY.md", "# Memory\n- a\n", "memory: trim"))
+    assert _stop(env, cwd) is None
+    # a project commit afterwards still asks
+    _hook_bash(env, cwd, f"git -C {r} commit -m 'fix: a'", "t2", lambda: commit_file(r, "modules/a.py", "a", "fix: a"))
+    assert "claim Ops-CC9-Thing.md --session cc7cc7cc" in _stop(env, cwd)["reason"]
+
+
 def test_claim_gate_never_asks_a_session_that_only_viewed(hooked):
     r, env, cwd = hooked
     _say_hook(env, cwd, "/cc")
