@@ -147,14 +147,19 @@ def test_deploy_plan_lists_prompts_not_proven_tested(plan, capsys, tmp_path):
     ok = tmp_path / "ok.txt"
     ok.write_text("SUMMARY PASS=1 | files=1 | OK\n")
     c01 = meta_of(plan / "docs/Prompts/agents/Agents-C01-X.md")["commits"]
+    c09 = meta_of(plan / "docs/Prompts/agents/Agents-C09-X.md")["commits"]
     assert run("set", "agents/C10", "on-main", "--tests", str(ok), "--no-commit") == 0
     assert run("set", "agents/C01", "on-main", "--tests", str(ok), "--tested", c01[0], "--no-commit") == 0
+    assert run("set", "agents/C09", "deployed", "--tests", str(ok), "--tested", c09[0], "--no-commit") == 0
     capsys.readouterr()
     data = out_json(capsys, "deploy-plan")
     untested = {u["id"]: u["why"] for u in data["untested"]}
     assert "C10" not in untested
     assert "C02" in untested and "no tests" in untested["C02"]
-    assert "C01" in untested and c01[1] in untested["C01"]  # a commit landed after the tested sha
+    # 11-19: C01's later commit is Documentation/x.md, which no unit runs: a restart ships nothing of it (the 11:00
+    # window's first run would have stopped on CH2's CLAUDE.md commit and NF20261117c's Status-Board commit)
+    assert "C01" not in untested
+    assert "C09" in untested and c09[1] in untested["C09"]  # a CODE commit (modules/tasks) landed after the tested sha
     assert run("deploy-plan") == 0
     assert "Not proven tested" in capsys.readouterr().out
 

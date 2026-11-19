@@ -383,7 +383,9 @@ def untested_why(p: pc.Prompt, e: dict[str, Any], history: pd.History) -> str | 
     got, why = history.landing(shas[-1])
     if got is None:
         return f"the tested {shas[-1]} is not what ships ({why})"
-    later = [c["sha"] for c in e["commits"] if c["landed"] > got["landed"]]
+    # only code a unit runs: a docs/tests-only commit (needs []) after the tested sha is not what a restart ships
+    # (11-19: CH2's CLAUDE.md and NF20261117c's Status-Board commits would have stopped the first 11:00 window)
+    later = [c["sha"] for c in e["commits"] if c["landed"] > got["landed"] and c["needs"]]
     return f"{', '.join(later)} landed after the tested {shas[-1]}" if later else None
 
 
