@@ -6402,8 +6402,8 @@
   "severity": ""
  },
  "blueprints/features/whatsapp_business_api.py::create_whatsapp_business_connection::/api/whatsapp-business/connections::WhatsAppBusinessConnection::2": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-integrations",
+  "class": "OK",
   "probe": {
    "fixed": "400 Invalid credentials (same as an unconnected id)",
    "item": "phone_number_id connected by another account",
@@ -6413,8 +6413,8 @@
    "safe": true,
    "url": "/api/whatsapp-business/connections"
   },
-  "reason": "whatsapp_business_api.py:148 global phone_number_id duplicate check BEFORE validate_credentials (:158): any member learns a number is connected by another account (M15-11 oracle) [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 3eb951e29 (Permissions P1-Integrations OF-11): validate_credentials runs before the global phone_number_id duplicate check, so a bad token answers the same 400 whether or not another account connected the number; the duplicate answer names no account; test_permissions_p1_integrations_wa_dup_2026_11_21",
+  "severity": ""
  },
  "blueprints/features/whatsapp_business_api.py::receive_whatsapp_webhook::/api/whatsapp-business/webhook/<connection_id>::WhatsAppBusinessConnection::1": {
   "by": "review-b8-integrations-files",
