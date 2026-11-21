@@ -4527,8 +4527,8 @@
   "severity": ""
  },
  "blueprints/features/org_api.py::delete_org::/api/org/<org_id>::Tenant::1": {
-  "by": "review-b5-org-tenant",
-  "class": "GAP",
+  "by": "permissions-p1-org",
+  "class": "OK",
   "probe": {
    "fixed": "404 for both",
    "item": "UUID of an active org 321 is not a member of (org ids appear in /api/org/branding/assets/<org_id>/ URLs) vs a random UUID",
@@ -4538,8 +4538,8 @@
    "safe": true,
    "url": "/api/org/<org_id>"
   },
-  "reason": "Tenant by URL id (org_api.py:331) -> 404 if missing, 403 'Only the owner' if exists but caller not member (:343): existence oracle (M15-15). UUID ids, active-flag only -> low",
-  "severity": "P3"
+  "reason": "fixed by a24575527 (Permissions P1-Org #1082): a caller who is not an active member of the target org gets the same 404 'Organization not found' as a missing id (org_api.py:343); a member without delete_organization keeps 403; test_permissions_p1_org_account_oracle_2026_11_20",
+  "severity": ""
  },
  "blueprints/features/org_api.py::delete_org::/api/org/<org_id>::Tenant::2": {
   "by": "review-b5-org-tenant",
@@ -4985,6 +4985,12 @@
   "reason": "hashed bearer token (member_service.py:956) + login + invite email == caller email (org_members_api.py:477); org from invitation",
   "severity": ""
  },
+ "blueprints/features/org_members_api.py::add_member_direct::/api/org/members/add::OrgInvitation::1": {
+  "by": "permissions-p1-org",
+  "class": "OK",
+  "reason": "OrgInvitation by organization_id=org.id (g.org, caller's active org, manage_members org_members_api.py:155) + email: reuse of this org's own pending invitation (member_service._invite_existing_account, a24575527, P1-Org #1082)",
+  "severity": ""
+ },
  "blueprints/features/org_members_api.py::add_member_direct::/api/org/members/add::Tenant::1": {
   "by": "review-b5-org-tenant",
   "class": "OK",
@@ -5004,8 +5010,8 @@
   "severity": ""
  },
  "blueprints/features/org_members_api.py::add_member_direct::/api/org/members/add::TenantUser::5": {
-  "by": "review-b5-org-tenant",
-  "class": "GAP",
+  "by": "permissions-p1-org",
+  "class": "OK",
   "probe": {
    "fixed": "200 with no row error naming an existing account (same answer as an unknown address)",
    "item": "email address of account 318 or 322 (body {\"users\":[{\"email\":\"<318 email>\"}]}); 321 must be in an org with manage_members",
@@ -5015,8 +5021,8 @@
    "safe": true,
    "url": "/api/org/members/import"
   },
-  "reason": "global User lookup by email (member_service.py:254) answers 'A user with this email already exists': platform-wide account oracle; signup hides it (auth_blueprint.py:1480 S1-13)",
-  "severity": "P1"
+  "reason": "fixed by a24575527 (Permissions P1-Org #1082): an existing account that is not an active member here is sent an org invitation (member_service._invite_existing_account) with the same 201 reply as a new account, built from the request only, no user id; only 'already a member of the organization' (own org) differs; test_permissions_p1_org_account_oracle_2026_11_20",
+  "severity": ""
  },
  "blueprints/features/org_members_api.py::change_member_role::/api/org/members/<member_id>/role::OrgMemberAccess::1": {
   "by": "review-b5-org-tenant",
@@ -5079,8 +5085,8 @@
   "severity": ""
  },
  "blueprints/features/org_members_api.py::import_members::/api/org/members/import::TenantUser::6": {
-  "by": "review-b5-org-tenant",
-  "class": "GAP",
+  "by": "permissions-p1-org",
+  "class": "OK",
   "probe": {
    "fixed": "200 with no row error naming an existing account (same answer as an unknown address)",
    "item": "email address of account 318 or 322 (body {\"users\":[{\"email\":\"<318 email>\"}]}); 321 must be in an org with manage_members",
@@ -5090,12 +5096,12 @@
    "safe": true,
    "url": "/api/org/members/import"
   },
-  "reason": "add_member_direct per row: global User lookup by email -> 'already exists' (member_service.py:254): account-existence oracle by email",
-  "severity": "P1"
+  "reason": "fixed by a24575527 (Permissions P1-Org #1082): per row add_member_direct invites an existing account with the same success as a new one (counted in created); test_permissions_p1_org_account_oracle_2026_11_20",
+  "severity": ""
  },
  "blueprints/features/org_members_api.py::import_members::/api/org/members/import::TenantUser::7": {
-  "by": "review-b5-org-tenant",
-  "class": "GAP",
+  "by": "permissions-p1-org",
+  "class": "OK",
   "probe": {
    "fixed": "200 with no row error naming an existing account (same answer as an unknown address)",
    "item": "email address of account 318 or 322 (body {\"users\":[{\"email\":\"<318 email>\"}]}); 321 must be in an org with manage_members",
@@ -5105,8 +5111,8 @@
    "safe": true,
    "url": "/api/org/members/import"
   },
-  "reason": "bulk pre-check User by email (member_service.py:365) -> row error 'A user with this email already exists': account oracle, up to 100 emails/request",
-  "severity": "P1"
+  "reason": "fixed by a24575527 (Permissions P1-Org #1082): bulk pre-check skips only active members of this org; any other existing account counts like a new row (seats included), no error line; test_permissions_p1_org_account_oracle_2026_11_20",
+  "severity": ""
  },
  "blueprints/features/org_members_api.py::import_members::/api/org/members/import::TenantUser::8": {
   "by": "review-b5-org-tenant",
