@@ -375,6 +375,19 @@ class Night:
         return json.loads(out.read_text()).get('results') or []
 
     def run_pure(self, root: Path, files: list[str], tag: str) -> list[dict]:
+        """CCLOAD: the night takes every test and build slot (slots.py) before its chunks, so no session's tests run
+        beside it; the sandbox slot stays the wave lock its sandbox runs take. Its chunks inherit the hold."""
+        if not files:
+            return []
+        import slots
+        try:
+            with slots.acquire_all(wait=max(0, self.left() - 900), classes=('test', 'build')):
+                return self._run_pure(root, files, tag)
+        except slots.SlotTimeout as e:
+            self.night['unfinished'].append(f'pure ({tag}): no slots before the deadline ({e})')
+            return []
+
+    def _run_pure(self, root: Path, files: list[str], tag: str) -> list[dict]:
         """Chunks, one or two at a time by MemAvailable, until done or the deadline."""
         queue = chunks(files, CHUNK)
         results: list[dict] = []

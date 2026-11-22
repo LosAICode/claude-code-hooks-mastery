@@ -4328,6 +4328,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     pk.add_argument("path", help="the worktree")
     pk.add_argument("--archive", action="store_true", help="do it: patch file, scratch check, remove worktree, -D branch")
     pk.add_argument("--owner", metavar="QUOTE", help="with --archive: the owner's words for it in this session (CC42)")
+    sub.add_parser("slots", help="CCLOAD: slot holders and waiters, load, memory pressure, swap (slots.py status)")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
@@ -4534,6 +4535,10 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_prompts(view, args)
     if args.cmd == "park":
         return cmd_park(view, args)
+    if args.cmd == "slots":
+        import slots
+        print(slots.status_text())
+        return 0
     if args.cmd == "sbx-path":
         return cmd_sbx_path(view, args)
     if args.cmd in ("claim", "run"):
