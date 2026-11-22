@@ -10,6 +10,8 @@ prompts, decisions, owner to-dos), if anything. Each blocked prompt, decision (n
 has no run line: it says what it waits on (`waits deploy: <units>`, CC46). Apart from Needs you and the run lines the
 bare view fits one screen (CC39): `work` has the session work (Stalled, Next up, Proofs owed, Parked) and `--full`
 every old section. The `Flow:` line counts each open prompt in one stage; `flow` lists them with who acts next (CC46).
+The `Projects` block has one line per project (CC48); `status <module>` shows one in full: Running now, Run next,
+Can also start now, Held back and why (`held: crm first` is the project order), Waiting on land/deploy/proof/owner.
 `proofs --carry-candidates` lists proven prompts that wait only on an owner item; `set <ref> done --carry "<owner
 item>" --proof "<the proven part>"` closes one and opens its Owner to-do (a session reviews each; never automatic).
 

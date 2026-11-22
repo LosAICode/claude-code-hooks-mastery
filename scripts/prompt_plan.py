@@ -41,7 +41,8 @@ COST_RANKS = ("free", "unknown", "paid")
 _ID = r"[A-Z]{0,3}\d+[a-z]?(?:-\d+)?"
 # "Run last." / "Run after A01/A02" in a prompt's body; a quoted mention ("run last") is not a hint
 _RUN_LAST = re.compile(r"(?<![\"“'\w])Run last\b")
-_RUN_AFTER = re.compile(rf"(?<![\"“'\w])Run after\s+({_ID}(?:\s*(?:/|,|and|&)\s*{_ID})*)")
+_REF = rf"(?:[a-z][a-z-]*/)?{_ID}"  # CC48: `crm/CRM6` names another module's prompt
+_RUN_AFTER = re.compile(rf"(?<![\"“'\w])Run after\s+({_REF}(?:\s*(?:/|,|and|&)\s*{_REF})*)")
 _TICKED = re.compile(r"`([^`\s]+)`")
 
 
@@ -488,7 +489,7 @@ def order_hints(meta: dict[str, Any], body: str) -> tuple[bool, list[str]]:
     if "after" in meta:
         after = _as_list(meta["after"])
     else:
-        after = [i for m in _RUN_AFTER.finditer(body) for i in re.findall(_ID, m.group(1))]
+        after = [i for m in _RUN_AFTER.finditer(body) for i in re.findall(_REF, m.group(1))]
     return run_last, list(dict.fromkeys(after))
 
 
@@ -562,6 +563,16 @@ def _overlap(a: set[str], b: set[str]) -> list[str]:
     return sorted({x for x in a for y in b if x == y or y.startswith(x + "/") or x.startswith(y + "/")})
 
 
+def holds_of(view: Any, status: dict[str, str] | None = None) -> dict[str, Any]:
+    """CC48: ``pc.project_holds`` for the view: the tracker's ``prompts.project_order`` rules, ``after`` read as
+    ``next`` reads it (the key, else the body's "Run after"), once per view when it memoizes (``_once``)."""
+    def load() -> dict[str, Any]:
+        st = status if status is not None else {p.rel: view.work_status_of(p) for p in view.prompts}
+        return pc.project_holds(view.prompts, st, (view.spec or {}).get("project_order"),
+                                lambda p: order_hints(p.meta, body_of(p))[1])
+    return view._once("cc48-holds", load) if hasattr(view, "_once") and status is None else load()
+
+
 def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict[str, list[dict[str, Any]]]:
     """Pending prompts that can start now, and why each other pending one waits.
 
@@ -591,7 +602,9 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
 
     branch = str(spec.get("main_branch") or "main")
     status = {p.rel: view.work_status_of(p) for p in view.prompts}  # CC41: a live session's prompt is busy
-    finished = {(p.module, (p.id or "").lower()) for p in view.prompts if status[p.rel] in pc.FINISHED}
+    finished = {pc.prompt_key(p) for p in view.prompts if status[p.rel] in pc.FINISHED}
+    known = {pc.prompt_key(p) for p in view.prompts if p.id}
+    held_by = holds_of(view, status)["held"]  # CC48: the project_order rules
     busy = [(p, keep(touched(p, view.runs_of(p), repo, branch))) for p in view.prompts if status[p.rel] in BUSY]
     busy = [(p, files, units_of(files)) for p, files in busy]
     tracked = (_git(repo, "ls-files", "-z") or "").split("\0")
@@ -605,11 +618,12 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
     for p in cands:
         body = body_of(p)
         why = []
-        deps = _as_list(p.meta.get("depends_on"))
         run_last, after = order_hints(p.meta, body)
-        waits = [d for d in dict.fromkeys(deps + after) if (p.module, d.lower()) not in finished]
-        if waits:
-            why.append("waits on " + ", ".join(waits) + " (not done)")
+        unmet = pc.waits_text(*pc.unmet_deps(p.module, pc.dep_refs(p, after), finished, known))
+        if unmet:
+            why.append(unmet)
+        if p.rel in held_by:
+            why.append(held_by[p.rel])
         mates = [q.id or q.name for q, _, _ in busy if q.module == p.module]
         if run_last and mates:
             why.append(f"run last, and {', '.join(mates)} of {p.module} is running or on a branch")
@@ -663,16 +677,19 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
     """
     status = {p.rel: view.work_status_of(p) for p in view.prompts}  # CC41: a live session's prompt is busy
     live = [p for p in view.prompts if not p.legacy and p.has_frontmatter]  # no frontmatter: notes, not a prompt
-    finished = {(p.module, (p.id or "").lower()) for p in live if status[p.rel] in pc.FINISHED}
-    waits_on: dict[str, list[str]] = {}
+    finished = {pc.prompt_key(p) for p in live if status[p.rel] in pc.FINISHED}
+    known = {pc.prompt_key(p) for p in view.prompts if p.id}
+    held_by = holds_of(view, status)["held"]  # CC48: a project-order hold is a wait
+    waits_on: dict[str, str] = {}
     blocks: dict[tuple[str, str], int] = {}
     for p in live:
         if status[p.rel] in _CLOSED:
             continue
-        needs = list(dict.fromkeys(_as_list(p.meta.get("depends_on")) + order_hints(p.meta, body_of(p))[1]))
-        waits_on[p.rel] = [d for d in needs if (p.module, d.lower()) not in finished]
-        for d in {d.lower() for d in needs} if status[p.rel] != "deployed" else ():
-            blocks[(p.module, d)] = blocks.get((p.module, d), 0) + 1
+        needs = pc.dep_refs(p, order_hints(p.meta, body_of(p))[1])
+        waits_on[p.rel] = "; ".join(x for x in (pc.waits_text(*pc.unmet_deps(p.module, needs, finished, known)),
+                                               held_by.get(p.rel, "")) if x)
+        for d in {pc.dep_key(p.module, d) for d in needs} if status[p.rel] != "deployed" else ():
+            blocks[d] = blocks.get(d, 0) + 1
     asked = {str(r.get("prompt")).lower(): r for r in requests}  # oldest first, so the newest request wins
 
     def tier_why(p: pc.Prompt, st: str) -> tuple[int, str]:
@@ -699,7 +716,7 @@ def top_prompts(view: Any, requests: list[dict[str, Any]], owner_ask: Any, modul
             notes = str(p.meta.get("notes") or "no reason given")
             return 2, notes if notes.lower().startswith("blocked") else f"blocked: {notes}"
         if waits_on.get(p.rel):
-            return 4, "waits on " + ", ".join(waits_on[p.rel])
+            return 4, waits_on[p.rel]
         return 3, "can start now"
 
     import prompt_morning as pm

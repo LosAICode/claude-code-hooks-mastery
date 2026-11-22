@@ -857,8 +857,119 @@ def live_holder(meta: dict[str, Any], live: set[str], me: str | None) -> str | N
     return sid if sid and sid in live and sid != (me or "") else None
 
 
-def progress(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """One summary per module, sorted by module name."""
+# --- dependencies and project order (CC48) ------------------------------------------------------------
+
+
+def dep_key(module: str, ref: Any) -> tuple[str, str]:
+    """A ``depends_on``/``after`` ref as (module, id lower): ``crm/CRM6`` names another module's prompt, a bare
+    ``CRM6`` one of the prompt's own module."""
+    ref = str(ref).strip()
+    if "/" in ref:
+        mod, _, ident = ref.partition("/")
+        return mod.strip().lower(), ident.strip().lower()
+    return module, ref.lower()
+
+
+def prompt_key(p: Prompt) -> tuple[str, str]:
+    return p.module, (p.id or "").lower()
+
+
+def dep_refs(p: Prompt, after: list[str] | None = None) -> list[str]:
+    """The prompt's ``depends_on`` refs, then ``after`` (the caller's, from the body hints), once each."""
+    deps = p.meta.get("depends_on") or []
+    deps = deps if isinstance(deps, list) else [deps]
+    return list(dict.fromkeys(str(d).strip() for d in [*deps, *(after or [])] if str(d).strip()))
+
+
+def unmet_deps(module: str, refs: list[str], finished: set[tuple[str, str]],
+               known: set[tuple[str, str]]) -> tuple[list[str], list[str]]:
+    """(refs not finished yet, refs that name no prompt). A ref that names no prompt never clears (CC48 Do 2:
+    ``waits on crm/CRM99 (no such prompt)``, never a silent pass)."""
+    waits, missing = [], []
+    for ref in refs:
+        key = dep_key(module, ref)
+        if key in finished:
+            continue
+        (waits if key in known else missing).append(ref)
+    return waits, missing
+
+
+def waits_text(waits: list[str], missing: list[str]) -> str:
+    """``waits on A, B (not done); waits on crm/CRM99 (no such prompt)``; "" when nothing is unmet."""
+    parts = ([f"waits on {', '.join(waits)} (not done)"] if waits else []) + (
+        [f"waits on {', '.join(missing)} (no such prompt)"] if missing else [])
+    return "; ".join(parts)
+
+
+def project_holds(prompts: list[Prompt], status: dict[str, str], rules: Any, after_of: Any = None) -> dict[str, Any]:
+    """CC48 Do 3: the prompts the tracker's ``prompts.project_order`` rules hold back, and each rule's state.
+
+    A rule ``{first: crm, then: engine, only: [EC2, ...], until: [CRM12, ...]}`` holds the open ``then`` prompts named
+    in ``only`` (the whole module when omitted) until every ``until`` prompt of ``first`` (every prompt of it when
+    omitted) is finished (done or deployed, as for ``depends_on``). Deadlock guard: a prompt an open ``until`` prompt
+    waits on, directly or through others, in any module, is never held (``not held: crm needs it (CRM16)``).
+    ``status``: rel -> status; ``after_of(p)``: the prompt's ``after`` refs (default: its ``after`` key).
+    Returns ``{"held": {rel: why}, "exempt": {rel: why}, "rules": [state per rule]}``."""
+    out: dict[str, Any] = {"held": {}, "exempt": {}, "rules": []}
+    if not isinstance(rules, list):
+        return out
+    live = [p for p in prompts if not p.legacy and p.has_frontmatter and p.id]
+    by_key = {prompt_key(p): p for p in live}
+    finished = {k for k, p in by_key.items() if status.get(p.rel, p.status) in FINISHED}
+
+    def after(p: Prompt) -> list[str]:
+        if after_of is not None:
+            return list(after_of(p))
+        a = p.meta.get("after") or []
+        return [str(x) for x in (a if isinstance(a, list) else [a])]
+
+    for rule in rules:
+        if not isinstance(rule, dict) or not rule.get("first") or not rule.get("then"):
+            continue
+        first, then = str(rule["first"]).lower(), str(rule["then"]).lower()
+        until_ids = [str(x).strip().lower() for x in rule.get("until") or [] if str(x).strip()]
+        until = ([(first, i) for i in dict.fromkeys(until_ids)] if until_ids else
+                 [prompt_key(p) for p in live if p.module == first and p.status not in NOT_COUNTED])
+        missing = [k[1].upper() for k in until if k not in by_key]
+        open_keys = [k for k in until if k not in finished]
+        open_ids = [by_key[k].id if k in by_key else k[1].upper() for k in open_keys]
+        needed: dict[tuple[str, str], str] = {}  # what the open until prompts wait on: key -> the until prompt
+        stack = [(k, by_key[k].id or k[1]) for k in open_keys if k in by_key]
+        while stack:
+            k, root = stack.pop()
+            p = by_key.get(k)
+            if p is None:
+                continue
+            for ref in dep_refs(p, after(p)):
+                d = dep_key(p.module, ref)
+                if d not in needed and d not in finished and d not in until:
+                    needed[d] = root
+                    stack.append((d, root))
+        only = [str(x).strip().lower() for x in rule.get("only") or [] if str(x).strip()]
+        why = f"held: {first} first ({len(open_keys)} of {len(until)} open)" + (
+            f" (no such prompt: {', '.join(missing)})" if missing else "")
+        held, exempt = [], []
+        for p in live if open_keys else []:
+            if p.module != then or (only and (p.id or "").lower() not in only):
+                continue
+            if status.get(p.rel, p.status) not in ("pending", "blocked"):  # a started one is not held back
+                continue
+            k = prompt_key(p)
+            if k in needed:
+                out["exempt"].setdefault(p.rel, f"not held: {first} needs it ({needed[k]})")
+                exempt.append(p.id)
+            else:
+                out["held"].setdefault(p.rel, why)
+                held.append(p.id)
+        out["rules"].append({"first": first, "then": then, "only": [x.upper() for x in only], "open": len(open_keys),
+                             "total": len(until), "open_ids": open_ids, "missing": missing, "held": held,
+                             "exempt": exempt, "why": why})
+    return out
+
+
+def progress(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]], rules: Any = None) -> list[dict[str, Any]]:
+    """One summary per module, sorted by module name. CC48: ``next`` resolves ``<module>/<ID>`` deps across modules
+    and skips a prompt the ``project_order`` ``rules`` hold back."""
     mods: dict[str, dict[str, Any]] = {}
     for p in prompts:
         m = mods.setdefault(p.module, {"module": p.module, "total": 0, "finished": 0, "counts": {},
@@ -882,12 +993,14 @@ def progress(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]]) -> li
             live = [r for r in runs.get(p.rel, []) if r.get("live")]
             if live:
                 m["active"].append((p, live[0]))
+    status = {p.rel: s for m in mods.values() for p, s in m["prompts"]}
+    finished = {prompt_key(p) for p in prompts if p.id and status[p.rel] in FINISHED}
+    held = project_holds(prompts, status, rules)["held"] if rules else {}
     for m in mods.values():
-        done_ids = {p.id for p, s in m["prompts"] if s in FINISHED}
         for p, s in sorted(m["prompts"], key=lambda ps: (_order_key(ps[0].order), ps[0].name)):
-            deps = p.meta.get("depends_on") or []
-            deps = deps if isinstance(deps, list) else [deps]
-            if s == "pending" and all(str(d) in done_ids for d in deps) and not any(
+            if s != "pending" or p.rel in held:
+                continue
+            if all(dep_key(p.module, d) in finished for d in dep_refs(p)) and not any(
                     r.get("live") for r in runs.get(p.rel, [])):  # CC41: a live session works on it already
                 m["next"] = p
                 break
