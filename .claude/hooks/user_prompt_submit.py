@@ -157,6 +157,15 @@ def inbox_text(session_id, kinds=None):
         return ""
 
 
+def context_gate_text(input_data):
+    """CC49: the context gate's advice (utils/context_gate.py), or "" on any error."""
+    try:
+        from context_gate import gate_text
+        return gate_text(input_data)
+    except Exception:
+        return ""
+
+
 def main():
     try:
         # Parse command line arguments
@@ -194,14 +203,19 @@ def main():
                 print(f"Prompt blocked: {reason}", file=sys.stderr)
                 sys.exit(2)
         
-        # CC24: a claim's plan-room warning; stdout at exit 0 is added to the session's context. Never refuses.
-        if notice:
-            print(notice)
-
         # CC40: the command center's messages to this session (Tell: lines, verdicts, windows), once each
         inbox = inbox_text(session_id)
-        if inbox:
-            print(inbox)
+        # CC49: past 250k tokens of context, handoff advice through additionalContext (never a block)
+        gate = context_gate_text(input_data)
+        # CC24: a claim's plan-room warning; stdout at exit 0 is added to the session's context. Never refuses.
+        if gate:
+            text = "\n\n".join(x for x in (notice, inbox, gate) if x)
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
+        else:
+            if notice:
+                print(notice)
+            if inbox:
+                print(inbox)
         
         # Success - prompt will be processed
         sys.exit(0)
