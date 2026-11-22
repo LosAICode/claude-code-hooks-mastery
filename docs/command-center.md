@@ -8,7 +8,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 
 | Command | What it shows / does | Writes? |
 |---|---|---|
-| `/cc` (`/command-center` is the same) | The landing: header counts, the `Flow:` line, **Needs you** (verify, decisions, waiting sessions, blocked, owner to-dos, MEMORY.md), live sessions, Top 3, modules with work | no |
+| `/cc` (`/command-center` is the same) | The landing: header counts, the `Flow:` line, **Projects** (CC48: one line per project, project order first), **Needs you** (verify, decisions, waiting sessions, blocked, owner to-dos, MEMORY.md), live sessions, Top 3, modules with work | no |
 | `/cc flow [--all] [--module M]` | Each open prompt in one stage (building, landing, waits deploy, proving, owner to-do, ready to close), with counts, oldest ages and who acts next | no |
 | `/cc work` | Session work: Stalled, Next up, Proofs owed, Parked worktrees | no |
 | `/cc --full` / `--all` / `--module M` | Every old section / every prompt incl. skipped / one module | no |
@@ -17,6 +17,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc-prompts-pending [module] [--status S]` | Full path of every prompt in each `Pending/` folder; flags misfiled ones | no |
 | `/cc-prompts-completed [module]` | The same for `Completed/` | no |
 | `/cc next [--parallel]` | Startable prompts (dependencies met, nobody on them) | no |
+| `/cc status [module]` (`/cc-status`) | CC48: one project in full (Running now, Run next, Can also start now, Held back and why, Waiting on land/deploy/proof/owner) / one line per project | no |
 | `/cc proofs [--carry-candidates]` | Deployed prompts and their owed proof: proved, free, unknown, paid, owner / the proven ones with an owner item | no |
 | `/cc inbox [--mine]` | Every open owner ask, oldest first / this session's Tell: lines | no |
 | `/cc morning [--dry-run]` | The morning summary (the SessionStart text); `--write` also closes the night-proven fixes and the open issues of closed prompts | `--write` |
@@ -71,13 +72,13 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 |---|---|
 | `module`, `id`, `order` | folder, short id, sort key in the module table (defaults: folder, from the name, the id) |
 | `status` | `pending` ⚪ · `running` ▶ · `on-branch` ◐ (built, not landed) · `on-main` 🔵 (landed, deploy held) · `deployed` 🟡 (live, proof open) · `done` 🟢 · `blocked` 🔴 (owner) · `skipped` (refuted / do not run) · `superseded` (`notes: by …`) |
-| `needs_owner`, `cost`, `depends_on` | what the owner must decide (`inbox`; "answered …" closes it), what the run costs (`inbox`, `proofs` rank it: free · unknown · paid), ids that must be done first |
+| `needs_owner`, `cost`, `depends_on` | what the owner must decide (`inbox`; "answered …" closes it), what the run costs (`inbox`, `proofs` rank it: free · unknown · paid), ids that must be done first: a bare `CRM6` is in the prompt's own module, `crm/CRM6` names another module's (CC48); a ref naming no prompt never clears (`waits on crm/CRM99 (no such prompt)`) |
 | `session_id`, `commits`, `deployed`, `updated`, `notes` | who claimed it, every commit it shipped (`[sha, …]`; `set --commit` appends; the older single `commit:` is still read and folded in on the next `set`), when it went live, last change, one line |
 | `progress` | how far a running prompt is: `"3/6"` or `"3/6 tests red"` (`set … running --progress 3/6`; a bare `3` takes the numbered items under `## Do` as its total). Shown in the view, `--module`, the module tables, the HTML and `--json` |
 | `tests` | the verdict behind a landing: `"<SUMMARY line> · <results file> · <sha tested>"` (`set --tests`), `"<text> · <sha>"` (a value that is not an existing file is text, whatever its length; its first 300 characters are kept, CC11), or `"none: <why>"` (`--no-tests`, a docs/config landing). `deploy-plan` lists what it would ship without one |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
-| `after`, `run_last` | optional: `[ID, …]` that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
+| `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
@@ -1063,6 +1064,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |
+| `project_order` | (CC48) `[{"first": "crm", "then": "engine", "only": ["EC2", …], "until": ["CRM12", …]}]`: `next`, `top`, `status` and the module's Next hold the `then` prompts named in `only` (the whole module when omitted) as `held: crm first (n of m open)` until every `until` prompt of `first` (all of them when omitted) is done or deployed; a prompt an open `until` prompt waits on is never held (`not held: crm needs it (CRM16)`). It also orders `status` and the landing's Projects |
 | `prod_revision` | `deploy-plan`: a read-only shell query printing prod's `alembic_version` head(s), e.g. `psql -h 127.0.0.1 -U postgres -d neurogenserver -tAc 'SELECT version_num FROM alembic_version'`; unset = "alembic_version unread" |
 
 ## Migration
@@ -1190,3 +1192,39 @@ stage each one is in, ranks proofs honestly and closes what is already proven (a
   holds them equal).
 
 Tests: `tests/test_command_center_cc46.py`.
+
+## Project status, project order, prompt order (CC48)
+
+Owner ask 2026-11-22: see each project's progress, what is running, what to run next, what holds a prompt back and
+what can run at the same time, with "CRM first, then the Engine" built in.
+
+- **Cross-module `depends_on`.** `depends_on` and `after` take `<module>/<ID>` (`crm/CRM6`); a bare `<ID>` stays in
+  the prompt's own module. One resolver (`prompt_center.dep_key` / `unmet_deps` / `waits_text`) serves `next`, `top`
+  and the module's Next (`prompt_center.progress`). Before CC48 each resolved only within the module, so a Funnels
+  `depends_on: [CRM6]` never cleared. A ref that names no prompt reads `waits on crm/CRM99 (no such prompt)` and
+  never clears. "Run after crm/CRM6" in a body counts too.
+- **Project order.** The config's `prompts.project_order` rules (see Config), read by `prompt_center.project_holds`
+  and `prompt_plan.holds_of`. A held prompt reads `held: crm first (n of m open)` in `next`, `top` (a wait, tier 4)
+  and `status`, and is never a module's Next. Only `pending`/`blocked` prompts are held, not one already started.
+  **Deadlock guard:** a prompt an open `until` prompt waits on, directly or through others, in any module, is never
+  held. Live rule (owner 11-22): `{first: crm, then: engine, only: [EC2, EC3, EC4, EC5], until: [CRM12, CRM12b,
+  CRM13, CRM14, CRM15, CRM16, CRM17, CRM18, CRM19, CRM20, CRM22, CRM22-S, CRM23]}`. CRM16 depends on
+  `engine/EC2` and `engine/EC3`, so those two run and EC4/EC5 wait.
+- **Prompt order.** Within a project, **Run next** is the startable prompt with the lowest `order:` (`next
+  --parallel`: deps done, not held, no file or unit overlap with a running, on-branch or listed prompt). Every
+  other startable prompt is under **Can also start now**. Each has its full `run <path>` line.
+- **`status [module] [--module M] [--json]`** (`/cc-status`, `/cc status`). One module shows:
+  - a header: done/total bar, stage counts from `flow`, the project-order rule on it (holds, or what it waits on);
+  - **Running now**: ref, session, age, `progress:`;
+  - **Run next**, then **Can also start now**;
+  - **Held back**: deps, project order, overlaps (the first 2, then `+n more overlaps`), and blocked prompts with
+    their notes;
+  - **Waiting on land / deploy / proof / owner**: the `flow` stages after building, with the open deploy request
+    (`req 8e3c open`), the proof rank or the owner item.
+
+  No module: one line per project with open work, the `project_order` modules first. Reads only.
+- **Plain `/cc`.** A **Projects** block under the header: the `project_order` projects, then those with a prompt
+  running, at most 6 (`PROJECTS_SHOWN`), one clipped line each, with how many more `status` lists. No rule and
+  nothing running: no block.
+
+Tests: `tests/test_command_center_cc48.py`.

@@ -145,7 +145,7 @@ class View:
                          if d.is_dir() else [])
         self._memo: dict[str, Any] = {}
         self.runs = pc.join(self.prompts, self.sessions, cfg, now, alive=self.alive)
-        self.modules = pc.progress(self.prompts, self.runs)
+        self.modules = pc.progress(self.prompts, self.runs, (self.spec or {}).get("project_order"))  # CC48
 
     # CC43 Do 3: each store is read once per view, on first use
     def _once(self, key: str, load: Callable[[], Any]) -> Any:
@@ -648,6 +648,7 @@ def view_sections(view: View) -> dict[str, Any]:
                    "morning": morning_header(view), "morning_report": morning_report(view)},
         "needs_you": items,
         "flow": _flow(view),  # CC46: each open prompt in one stage
+        "projects": landing_projects(view),  # CC48 Do 6
         "repo": str(view.spec["repo"]),  # CC45: the landing's run lines are absolute
         "open_requests": reqs,
         "sessions": rows,
@@ -827,15 +828,19 @@ def short_unit(name: str, umap: dict[str, Any]) -> str:
 
 
 
-def _next(view: View) -> dict[str, list[dict[str, Any]]]:
-    """``next_prompts`` (first per module), with the unit map when one loads."""
+def _next(view: View, parallel: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """``next_prompts`` (first per module; ``parallel``: every startable one), with the unit map when one loads; once
+    per view and mode (CC48: the landing's projects and its startable count both read it)."""
     import prompt_plan as pp
 
-    try:
-        umap = view.unit_map()
-    except (OSError, ValueError):
-        umap = None
-    return pp.next_prompts(view, umap, False)
+    def load() -> dict[str, list[dict[str, Any]]]:
+        try:
+            umap = view.unit_map()
+        except (OSError, ValueError):
+            umap = None
+        return pp.next_prompts(view, umap, parallel)
+
+    return view._once(f"next-{parallel}", load)
 
 
 def work_queue(view: View, startable: int | None = None) -> dict[str, int]:
@@ -3738,6 +3743,144 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+# --- CC48: status, the progress of each project ------------------------------------------------------------
+
+OVERLAPS_SHOWN = 2  # CC48 Do 5: a held row names its first 2 overlaps, then "+n more" (`next` names every one)
+_OVERLAP = ("overlaps ", "shares units with ")
+
+
+def collapse_why(why: str, shown: int = OVERLAPS_SHOWN) -> str:
+    """A ``next`` held reason with its overlap parts cut to the first ``shown``, then ``+n more overlaps``."""
+    parts = [x for x in str(why or "").split("; ") if x]
+    laps = [x for x in parts if x.startswith(_OVERLAP)]
+    rest = [x for x in parts if not x.startswith(_OVERLAP)]
+    more = [f"+{len(laps) - shown} more overlap{'s' if len(laps) - shown != 1 else ''}"] if len(laps) > shown else []
+    return "; ".join(rest + laps[:shown] + more)
+
+
+def project_order_of(view: View) -> list[str]:
+    """The modules the ``project_order`` rules name, first ones first (CC48: the summary's order)."""
+    rules = (view.spec or {}).get("project_order")
+    names = [str(r.get(k) or "").lower() for r in rules if isinstance(r, dict) for k in ("first", "then")] \
+        if isinstance(rules, list) else []
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def _req_word(r: dict[str, Any]) -> str:
+    return f"req {str(r.get('id') or '')[-4:]} {r.get('state') or ''}".strip()
+
+
+def project_status(view: View, module: str) -> dict[str, Any]:
+    """CC48 Do 5: one project (module): progress, stage counts, holds, Running now, Run next + Can also start now,
+    Held back (deps, project order, overlaps collapsed; blocked prompts with their notes) and what waits on a
+    deploy, a proof or the owner (with the deploy request where there is one)."""
+    import prompt_plan as pp
+    import prompt_requests as pq
+
+    m = next(x for x in view.modules if x["module"] == module)
+    fl = pp.flow(view, module)
+    nx = _next(view, parallel=True)
+    holds = pp.holds_of(view)
+    rules = [r for r in holds["rules"] if module in (r["first"], r["then"])]
+    by_rel = {p.rel: p for p in view.prompts}
+    running = []
+    for p in sorted((p for p in view.prompts if p.module == module and view.work_status_of(p) == "running"),
+                    key=lambda p: (pc._order_key(p.order), p.name)):
+        run = next((r for r in view.runs_of(p) if r.get("live")), None)
+        since = pp._since(p)
+        running.append({"ref": ref_of(p), "rel": p.rel, "title": p.title, "sid8": (run or {}).get("sid8")
+                        or str(p.meta.get("session_id") or "")[:8], "age_s": (view.now - since) if since else None,
+                        "progress": str(p.meta.get("progress") or "")})
+    start = [{**r, "ref": f"{r['module']}/{r['id'] or r['name']}", "title": by_rel[r["rel"]].title}
+             for r in nx["start"] if r["module"] == module]
+    held = [{"ref": f"{r['module']}/{r['id'] or r['name']}", "rel": r["rel"], "title": by_rel[r["rel"]].title,
+             "why": collapse_why(r["why"]), "order": by_rel[r["rel"]].order} for r in nx["held"] if r["module"] == module]
+    for p in view.prompts:  # a blocked prompt is held too, by its notes (one waiting on the owner: Waiting)
+        if (p.module == module and view.work_status_of(p) == "blocked" and p.has_frontmatter and not p.legacy
+                and pp.flow_stage(p) == "building"):
+            note = str(p.meta.get("notes") or "no reason given").strip()
+            held.append({"ref": ref_of(p), "rel": p.rel, "title": p.title, "order": p.order,
+                         "why": "blocked: " + fit(note, 140), "blocked": True})
+    held.sort(key=lambda r: (pc._order_key(r["order"]), r["ref"]))
+    reqs = {}
+    for r in view.requests:  # oldest first: the newest open request per prompt wins
+        if r.get("state") not in pq.REQUEST_CLOSED:
+            reqs[str(r.get("prompt") or "").lower()] = r
+    waiting = []
+    for st in fl["stages"]:
+        if st["stage"] == "building":
+            continue
+        for it in st["items"]:
+            ref = f"{it['module']}/{it['id'] or it['name']}"
+            req = reqs.get(ref.lower())
+            waiting.append({"stage": st["stage"], "ref": ref, "rel": it["rel"], "title": it["title"],
+                            "age_s": it["age_s"], "rank": it.get("rank") or "", "owner_item": it.get("owner_item") or "",
+                            "request": _req_word(req) if req else ""})
+    stages = {st["stage"]: st["count"] for st in fl["stages"]}
+    return {"module": module, "finished": m["finished"], "total": m["total"], "stages": stages,
+            "rules": rules, "running": running, "run_next": start[:1], "also": start[1:], "held": held,
+            "waiting": waiting}
+
+
+def project_summaries(view: View, modules: list[str] | None = None) -> list[dict[str, Any]]:
+    """CC48 Do 5/6: one summary per project with open work, the ``project_order`` modules first (in that order),
+    then by name: progress, running, the prompt to run next, how many are held."""
+    order = project_order_of(view)
+    names = modules or [m["module"] for m in view.modules
+                        if m["finished"] < m["total"] or m["running"] or m.get("active")]
+    names = sorted(names, key=lambda n: (order.index(n) if n in order else len(order), n))
+    out = []
+    for n in names:
+        st = project_status(view, n)
+        out.append({"module": n, "finished": st["finished"], "total": st["total"], "running": len(st["running"]),
+                    "run_next": st["run_next"][0]["ref"] if st["run_next"] else "", "also": len(st["also"]),
+                    "held": len(st["held"]), "landing": st["stages"].get("landing", 0),
+                    "waits_deploy": st["stages"].get("waits deploy", 0),
+                    "hold": next((r["why"] for r in st["rules"] if r["then"] == n and r["held"]), ""),
+                    "holds_others": [f"{r['then']} ({len(r['held'])} held)" for r in st["rules"]
+                                     if r["first"] == n and r["held"]]})
+    return out
+
+
+PROJECTS_SHOWN = 6  # CC48 Do 6: the landing's Projects block; `status` lists every one
+
+
+def landing_projects(view: View) -> dict[str, Any] | None:
+    """CC48 Do 6: the bare /cc's one line per project: the ``project_order`` ones first, then those with a prompt
+    running; at most ``PROJECTS_SHOWN``, with how many other projects have open work. None when there are none."""
+    try:
+        open_names = [m["module"] for m in view.modules if m["finished"] < m["total"] or m["running"] or m.get("active")]
+        lead = [n for n in project_order_of(view) if n in open_names]
+        lead += [m["module"] for m in view.modules if m["running"] and m["module"] not in lead]
+        if not lead:
+            return None
+        return {"rows": project_summaries(view, lead[:PROJECTS_SHOWN]),
+                "more": len(open_names) - min(len(lead), PROJECTS_SHOWN)}
+    except Exception:  # noqa: BLE001 - one block never breaks the view (as morning_header)
+        return None
+
+
+def cmd_status(view: View, args: argparse.Namespace) -> int:
+    """CC48 Do 5: ``status [module]``: one project in full, or one line per project (in project order). Reads only."""
+    module = (args.module or args.module_pos or "").lower() or None
+    if module and module not in {m["module"] for m in view.modules}:
+        print(f"no prompts in module {module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
+        return 2
+    if module:
+        got: dict[str, Any] = project_status(view, module)
+    else:
+        got = {"projects": project_summaries(view)}
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), **got}, indent=1, default=str))
+        return 0
+    stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
+    w = cc_render.width()
+    lines = (cc_render.status_lines(got, str(view.spec["repo"]), stamp, w) if module
+             else cc_render.summary_lines(got["projects"], stamp, w))
+    print("\n".join(lines))
+    return 0
+
+
 def cmd_top(view: View, args: argparse.Namespace) -> int:
     """The most important open prompts across all modules, each with why it ranked there (CC16). Reads only."""
     module = (args.module or args.module_pos or "").lower() or None
@@ -4391,6 +4534,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     nx.add_argument("--module", help="one module's prompts")
     nx.add_argument("--parallel", action="store_true", help="every startable prompt, not just the first per module")
     nx.add_argument("--json", action="store_true")
+    st = sub.add_parser("status", help="CC48: each project's progress: running now, run next, can also start, held "
+                                       "back and why, waiting on deploy/proof/owner (reads only)",
+                        usage="%(prog)s [module] [--module M] [--json]")
+    st.add_argument("module_pos", nargs="?", metavar="module", help="one project in full (as --module)")
+    st.add_argument("--module", help="one project in full")
+    st.add_argument("--json", action="store_true")
     tp = sub.add_parser("top", help="the most important open prompts across all modules, with why (reads only)",
                         usage="%(prog)s [N] [module] [--module M] [--json]  (e.g. top 8 security)")
     tp.add_argument("words", nargs="*", metavar="N|module", help="how many (default 10) and/or one module, either order")
@@ -4556,6 +4705,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_next(view, args)
     if args.cmd == "top":
         return cmd_top(view, args)
+    if args.cmd == "status":
+        return cmd_status(view, args)
     if args.cmd == "proof-sweep":
         return cmd_proof_sweep(view, args)
     if args.cmd == "morning":
