@@ -43,7 +43,16 @@ When invoked, you must follow these steps:
    - HTML elements instead of React Native components (`View`, `Text`, `Image`)
    - `className` attribute instead of `StyleSheet`
    - Imports from `react-dom` or web-specific packages
-7. **Score and output** the structured JSON result
+7. **Merge duplicates (CC52)**: every finding quotes the exact code it is about (`quote`). Findings that quote the
+   same code are ONE finding: keep the most severe, list every check that found it in `checks`.
+8. **Second read of every error (CC52)**: re-read each error's quoted lines and its callers and try to refute it (is
+   it guarded elsewhere, unreachable, already handled?). Keep it only if it survives. An unsure result counts as
+   refuted: move it to `refuted` with the reason, never into `errors`.
+9. **Fail closed (CC52)**: if any file could not be read, a check (ruff included) could not run, or the review was cut
+   short, list it in `not_run` and set `verdict` to `"incomplete"`. An incomplete review is never a pass, whatever
+   the score.
+10. **Score and output** the structured JSON result. `verdict`: `"incomplete"` if `not_run` is non-empty, else
+   `"fail"` if `errors` is non-empty, else `"pass"`.
 
 **Best Practices:**
 - Only report what you can directly observe in the provided code
@@ -58,14 +67,18 @@ Return ONLY this JSON structure:
 
 ```json
 {
+  "verdict": "pass | fail | incomplete",
   "code_quality_score": 0-10,
   "fix_required": true,
   "errors": [
     {
       "check": "check_name",
+      "checks": ["check_name", "other_check_that_found_the_same_code"],
       "file": "path/to/file.py",
       "line": 8,
+      "quote": "the exact code the finding is about",
       "finding": "description of the issue",
+      "second_read": "why it survived the attempt to refute it",
       "fix": "exact replacement code"
     }
   ],
@@ -74,9 +87,14 @@ Return ONLY this JSON structure:
       "check": "check_name",
       "file": "path/to/file.py",
       "line": 15,
+      "quote": "the exact code",
       "finding": "description of the issue"
     }
   ],
+  "refuted": [
+    {"file": "path/to/file.py", "line": 30, "quote": "the exact code", "finding": "what was suspected", "why": "why it did not hold (or: unsure)"}
+  ],
+  "not_run": ["what could not be read or run, and why (empty when everything ran)"],
   "passed_checks": ["async_await", "imports", "undefined_refs", "route_handlers", "tailwind_cdn"],
   "summary": "1-2 sentence overall assessment"
 }

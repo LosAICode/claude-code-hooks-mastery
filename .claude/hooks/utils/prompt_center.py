@@ -21,7 +21,7 @@ from typing import Any
 
 KNOWN_KEYS = (
     "module", "id", "order", "title", "status", "needs_owner", "cost", "depends_on",
-    "session_id", "progress", "commits", "commit", "tests", "deployed", "updated", "notes", "todo", "issue", "proof", "after",
+    "session_id", "progress", "commits", "commit", "tests", "tests_red", "deployed", "updated", "notes", "todo", "issue", "proof", "after",
     "run_last", "priority",
 )
 MAX_FRONTMATTER_LINES = 60

@@ -120,7 +120,7 @@ def test_set_tests_stores_summary_path_and_sha_and_refuses_a_fail(plan, capsys, 
     ok.write_text("PASS            tests/a.py: 1 passed\nSUMMARY PASS=2 | files=2 | OK\n")
     path = plan / "docs/Prompts/agents/Agents-C10-X.md"
     sha = meta_of(path)["commit"]
-    assert run("set", "agents/C10", "on-main", "--tests", str(ok), "--no-commit") == 0
+    assert run("set", "agents/C10", "on-main", "--tests", str(ok), "--no-red", "fixture", "--no-commit") == 0
     assert meta_of(path)["tests"] == f"SUMMARY PASS=2 | files=2 | OK · {ok} · {sha[:9]}"
     bad = tmp_path / "bad.txt"
     bad.write_text("SUMMARY NEW-FAILURES=1, PASS=1 | files=2 | FAIL\n")
@@ -135,11 +135,11 @@ def test_set_tests_stores_summary_path_and_sha_and_refuses_a_fail(plan, capsys, 
 
 
 def test_set_on_main_without_tests_warns(plan, capsys):
-    assert run("set", "agents/C10", "on-main", "--no-commit") == 0
+    assert run("set", "agents/C10", "on-main", "--no-red", "fixture", "--no-commit") == 0
     assert "no --tests" in capsys.readouterr().err
     assert run("set", "agents/C10", "on-main", "--no-tests", "docs only", "--no-commit") == 0
     capsys.readouterr()
-    assert run("set", "agents/C10", "on-main", "--no-commit") == 0
+    assert run("set", "agents/C10", "on-main", "--no-red", "fixture", "--no-commit") == 0
     assert "no --tests" not in capsys.readouterr().err  # it has a verdict already
 
 
@@ -148,8 +148,8 @@ def test_deploy_plan_lists_prompts_not_proven_tested(plan, capsys, tmp_path):
     ok.write_text("SUMMARY PASS=1 | files=1 | OK\n")
     c01 = meta_of(plan / "docs/Prompts/agents/Agents-C01-X.md")["commits"]
     c09 = meta_of(plan / "docs/Prompts/agents/Agents-C09-X.md")["commits"]
-    assert run("set", "agents/C10", "on-main", "--tests", str(ok), "--no-commit") == 0
-    assert run("set", "agents/C01", "on-main", "--tests", str(ok), "--tested", c01[0], "--no-commit") == 0
+    assert run("set", "agents/C10", "on-main", "--tests", str(ok), "--no-red", "fixture", "--no-commit") == 0
+    assert run("set", "agents/C01", "on-main", "--tests", str(ok), "--tested", c01[0], "--no-red", "fixture", "--no-commit") == 0
     assert run("set", "agents/C09", "deployed", "--tests", str(ok), "--tested", c09[0], "--no-commit") == 0
     capsys.readouterr()
     data = out_json(capsys, "deploy-plan")
