@@ -1814,7 +1814,6 @@ def tests_value(p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
     return f"{summary} · {path.resolve()} · {sha[:9]}"
 
 
-
 def _app_commits(view: View, p: pc.Prompt, args: argparse.Namespace) -> list[str]:
     """CC52: the prompt's commits (its ``commits`` plus ``--commit``) that resolve in the prompts (app) repo, full shas."""
     import prompt_cleanup as pcl
@@ -1846,8 +1845,8 @@ RED_EXPECTED = ("--red takes a scripts/run_tests.py --out .json of the branch's 
 
 def red_value(view: View, p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
     """CC52: the ``tests_red:`` line to store: "<SUMMARY> · <red file> · <merge base>" or "none: <why>"; None = leave
-    it (or not owed); False = refused (printed). Owed by an app-repo prompt set on-main with a test verdict and no
-    ``tests_red`` yet; a prompt whose commits are only in another repo (hooks) and a --no-tests landing are exempt."""
+    it (or not owed); False = refused (printed). Owed by an app-repo prompt set on-main with no ``tests_red``
+    yet; a prompt whose commits are only in another repo (hooks) and a --no-tests landing are exempt."""
     if args.no_red is not None:
         return f"none: {args.no_red}"
     owed = args.status == "on-main" and args.no_tests is None and not p.meta.get("tests_red")
@@ -1875,7 +1874,7 @@ def red_value(view: View, p: pc.Prompt, args: argparse.Namespace) -> str | None 
         print(f"--red refused: {path} is not a run_tests.py --out .json. {RED_EXPECTED}", file=sys.stderr)
         return False
     head = str(data.get("head_sha") or "")
-    if not head:
+    if len(head) < 7:
         print(f"--red refused: {path} has no head_sha (a run_tests.py from before CC52?). {RED_EXPECTED}", file=sys.stderr)
         return False
     repo = str(view.spec["repo"])
