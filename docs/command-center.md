@@ -76,6 +76,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `session_id`, `commits`, `deployed`, `updated`, `notes` | who claimed it, every commit it shipped (`[sha, …]`; `set --commit` appends; the older single `commit:` is still read and folded in on the next `set`), when it went live, last change, one line |
 | `progress` | how far a running prompt is: `"3/6"` or `"3/6 tests red"` (`set … running --progress 3/6`; a bare `3` takes the numbered items under `## Do` as its total). Shown in the view, `--module`, the module tables, the HTML and `--json` |
 | `tests` | the verdict behind a landing: `"<SUMMARY line> · <results file> · <sha tested>"` (`set --tests`), `"<text> · <sha>"` (a value that is not an existing file is text, whatever its length; its first 300 characters are kept, CC11), or `"none: <why>"` (`--no-tests`, a docs/config landing). `deploy-plan` lists what it would ship without one |
+| `tests_red` | CC52, the fail-first proof of an app-repo landing: `"<SUMMARY> · <red .json> · <merge base>"` (`set --red`: a `run_tests.py --out` run of the branch's test files on the merge base, one failing, BROKEN counts) or `"none: <why>"` (`--no-red`). `set … on-main` refuses a prompt with a commit in the prompts repo without one, unless it has `tests_red` already or lands `--no-tests`; hooks-repo prompts are exempt |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
@@ -101,7 +102,7 @@ python3 scripts/command_center.py --json          # for scripts (ops checks); --
 python3 scripts/command_center.py --board         # rewrite the status block of every module README + the root board; prints what changed
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
 python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT | --add-note TEXT | --replace-notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
-                                  [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text …]]
+                                  [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--red FILE | --no-red WHY] [--progress N[/M] [text …]]
                                   [--clear KEY]… [--comment] [--close] [--no-commit]
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
 python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
@@ -818,6 +819,12 @@ commands whose obvious form failed.
 
   A refusal names these forms. For a directory it prints which file it read (`--tests: read … N min old`):
   `/var/lib/neurogen-test/results` is shared, so its newest run can be another session's.
+- **`--red FILE` / `--no-red WHY`** (CC52): the fail-first proof, owed when an app-repo prompt (a commit of it resolves in
+  the prompts repo) is set on-main. FILE is a `run_tests.py --out` `.json` (or the `.txt` beside it) of the branch's
+  test files run on a checkout of the merge base (`merge-base C^1 C^2` of its merge commit; `C^1` of a plain commit).
+  Refused: no `head_sha` (a `run_tests.py` from before CC52), a `head_sha` that is not the merge base (the refusal names
+  it), nothing failing, or failing files the `--tests` `.json` did not run. How to make one: the Prompts README.
+  Reviews follow the rules in `docs/agents.md` § Review rules (CC52).
 - **Pipes.** `… | head` ends quietly (exit 0) instead of a BrokenPipeError traceback.
 
 ## Claims and sets never undo work (CC34, 2026-11-13)

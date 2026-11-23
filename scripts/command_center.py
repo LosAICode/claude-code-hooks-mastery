@@ -1459,6 +1459,9 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     tests = tests_value(p, args)
     if tests is False:
         return 2
+    tests_red = red_value(view, p, args)  # CC52: the fail-first proof of an app-repo landing
+    if tests_red is False:
+        return 2
     progress = progress_value(p, args.progress)
     if args.tests is None and args.no_tests is None and args.status == "on-main" and not p.meta.get("tests"):
         print(f"warning: no --tests: {p.module} {p.id or p.name} lands on main with no test verdict "
@@ -1482,6 +1485,7 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
             written = pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
                                     notes=notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
                                     proof=args.proof, expect=expect, place_it=bool(view.spec.get("status_folders")),
+                                    tests_red=tests_red,
                                     **proof_fields)
             new_rel, moved = written.get("_placed") or (p.rel, [])
         except (ValueError, OSError) as e:
@@ -1808,6 +1812,104 @@ def tests_value(p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
               file=sys.stderr)
         return False
     return f"{summary} · {path.resolve()} · {sha[:9]}"
+
+
+def _app_commits(view: View, p: pc.Prompt, args: argparse.Namespace) -> list[str]:
+    """CC52: the prompt's commits (its ``commits`` plus ``--commit``) that resolve in the prompts (app) repo, full shas."""
+    import prompt_cleanup as pcl
+
+    repo = str(view.spec["repo"])
+    out = []
+    for ref in dict.fromkeys(pc.commits_of(p.meta) + list(args.commit or [])):
+        full = pcl.git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").stdout.strip()
+        if full:
+            out.append(full)
+    return out
+
+
+def _merge_base(repo: str, sha: str) -> str | None:
+    """CC52: where a commit's branch left main: ``merge-base C^1 C^2`` for a merge, else ``C^1``."""
+    import prompt_cleanup as pcl
+
+    parents = pcl.git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.split()[1:]
+    if len(parents) >= 2:
+        return pcl.git(repo, "merge-base", parents[0], parents[1]).stdout.strip() or None
+    return parents[0] if parents else None
+
+
+RED_EXPECTED = ("--red takes a scripts/run_tests.py --out .json of the branch's test files run on a checkout of the merge "
+                "base (`git worktree add --detach <dir> <merge base>`, `git -C <dir> checkout <branch> -- <test files>`, "
+                "`run_tests.py --root <dir> --out red.json …`), with at least one file failing; or --no-red \"<why>\" "
+                "(a refactor, config or docs landing)")
+
+
+def red_value(view: View, p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
+    """CC52: the ``tests_red:`` line to store: "<SUMMARY> · <red file> · <merge base>" or "none: <why>"; None = leave
+    it (or not owed); False = refused (printed). Owed by an app-repo prompt set on-main with no ``tests_red``
+    yet; a prompt whose commits are only in another repo (hooks) and a --no-tests landing are exempt."""
+    if args.no_red is not None:
+        return f"none: {args.no_red}"
+    owed = args.status == "on-main" and args.no_tests is None and not p.meta.get("tests_red")
+    if args.red is None and not owed:
+        return None
+    shas = _app_commits(view, p, args)
+    if not shas:
+        if args.red is not None:
+            print(f"--red: {p.module} {p.id or p.name} has no commit in {view.spec['repo']} (exempt: drop --red)",
+                  file=sys.stderr)
+            return False
+        return None
+    name = f"{p.module} {p.id or p.name}"
+    if args.red is None:
+        print(f"refused: {name} lands app-repo code on main with no fail-first proof. {RED_EXPECTED}", file=sys.stderr)
+        return False
+    path = Path(args.red).expanduser()
+    if path.suffix == ".txt" and path.with_suffix(".json").is_file():
+        path = path.with_suffix(".json")  # run_tests.py writes <ts>.txt and <ts>.json side by side
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+        tally = {str(k): int(v) for k, v in data["tally"].items()}
+        rows = [r for r in data.get("results") or [] if isinstance(r, dict)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print(f"--red refused: {path} is not a run_tests.py --out .json. {RED_EXPECTED}", file=sys.stderr)
+        return False
+    head = str(data.get("head_sha") or "")
+    if len(head) < 7:
+        print(f"--red refused: {path} has no head_sha (a run_tests.py from before CC52?). {RED_EXPECTED}", file=sys.stderr)
+        return False
+    repo = str(view.spec["repo"])
+    bases = [b for b in (_merge_base(repo, s) for s in shas) if b]
+    if not any(b.startswith(head) or head.startswith(b) for b in bases):
+        print(f"--red refused: {path} ran on {head[:9]}, not the merge base of {name} "
+              f"({', '.join(b[:9] for b in bases) or 'none found'})", file=sys.stderr)
+        return False
+    failed = {str(r.get("file")) for r in rows if r.get("verdict") in ("NEW-FAILURES", "BROKEN")}
+    if not (tally.get("NEW-FAILURES", 0) + tally.get("BROKEN", 0)) or (rows and not failed):
+        print(f"--red refused: nothing failed in {path}: a test that passes on the merge base proves nothing", file=sys.stderr)
+        return False
+    green = _tested_files(args)
+    if green and failed and not failed & green:
+        print(f"--red refused: no file that failed in {path} ({', '.join(sorted(failed))}) is one the branch ran "
+              f"({', '.join(sorted(green))})", file=sys.stderr)
+        return False
+    summary = ("SUMMARY " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items()))
+               + f" | files={len(rows)} | RED")
+    return f"{summary} · {path.resolve()} · {head[:9]}"
+
+
+def _tested_files(args: argparse.Namespace) -> set[str]:
+    """CC52: the files of the --tests .json (the green side), to check the red run is of the same files; empty when
+    --tests is not such a file."""
+    if not args.tests:
+        return set()
+    path = Path(args.tests).expanduser()
+    if path.suffix == ".txt":
+        path = path.with_suffix(".json")
+    try:
+        data = json.loads(path.read_text(errors="replace")) if path.is_file() else {}
+        return {str(r["file"]) for r in data.get("results") or [] if isinstance(r, dict) and r.get("file")}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return set()
 
 
 TESTS_EXPECTED = ("--tests takes: a scripts/run_tests.py results .txt (its last `SUMMARY … | OK` line) or its --out "
@@ -4434,6 +4536,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                               "DIR/results.json, a directory holding them (results.json, else the newest), or a verdict")
     verdict.add_argument("--no-tests", dest="no_tests", metavar="WHY", help="a landing with nothing to test (docs, config)")
     s.add_argument("--tested", metavar="SHA", help="with --tests: the commit tested (default: --commit, else its last commit)")
+    red = s.add_mutually_exclusive_group()
+    red.add_argument("--red", metavar="FILE", help="CC52: a run_tests.py --out .json of the branch's test files on the "
+                     "merge base, one failing (BROKEN counts); owed by an app-repo prompt set on-main")
+    red.add_argument("--no-red", dest="no_red", metavar="WHY", help="CC52: no fail-first proof (a refactor, config, docs)")
     s.add_argument("--progress", nargs="+", metavar="N[/M] [text]",
                    help="how far a running prompt is, e.g. --progress 3/6 text (the words after it are its text); "
                         "M defaults to its ## Do items")
