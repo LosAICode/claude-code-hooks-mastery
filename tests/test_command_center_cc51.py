@@ -162,6 +162,9 @@ def test_salvage_changes_nothing_in_any_repo_or_tree(tree, capsys, tmp_path):
     ("stale", "deployed", "", "superseded"),
     ("stale", "skipped", "", "superseded"),
     ("none", "running", "", "skip"),
+    ("merged", "running", "F3-1: revoke the old keys", "needs owner"),
+    ("none", "running", "F3-1: revoke the old keys", "needs owner"),
+    ("stale", "done", "F3-1: revoke the old keys", "needs owner"),
 ])
 def test_suggest(bucket, status, ask, want):
     assert ps.suggest(bucket, status, ask) == want

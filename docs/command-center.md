@@ -1257,11 +1257,12 @@ Each tree, branch or recorded tip sha goes in one bucket (`scripts/prompt_salvag
 
 Each row gets one suggested outcome:
 
-- **salvage** (land it): ready, with no owner ask.
+- **needs owner**: any prompt with an open owner ask (`needs_owner`), whatever its bucket.
+- **salvage** (land it): ready.
 - **already present**: merged.
 - **superseded**: stale, and the prompt is on-main, deployed or closed.
 - **skip**: nothing on it, so release the claim.
-- **needs owner**: everything else.
+- **needs owner** also: everything else.
 
 A prompt takes the worst outcome among its trees. Each row names its next step, for example `run <full path>`,
 `tidy`, `set … pending`, or an owner-batch `park … --archive --owner`. Nothing runs it.
