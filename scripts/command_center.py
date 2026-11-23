@@ -941,13 +941,13 @@ def prompt_work(view: View, p: pc.Prompt, recorded: str | None = None) -> list[d
             if not (pcl.is_prompts_tree(wt, p.module, pid, fm_branch, fm_wt)
                     or (recorded and wt["path"].rstrip("/") == recorded.rstrip("/"))):
                 continue
-            out.append({"path": wt["path"], "name": wt.get("branch") or os.path.basename(wt["path"]),
+            out.append({"path": wt["path"], "name": wt.get("branch") or os.path.basename(wt["path"]), "repo": repo,
                         **pcl.tree_work(repo, wt, main)})
         for b in refs:
             if b in on_tree or b == main or not pcl.is_prompts_tree({"path": "", "branch": b}, p.module, pid, fm_branch):
                 continue
             count = pcl.git(repo, "rev-list", "--count", f"{main}..{b}")
-            out.append({"path": None, "name": b, "edits": 0,
+            out.append({"path": None, "name": b, "edits": 0, "repo": repo,
                         "ahead": int(count.stdout) if count.returncode == 0 and count.stdout.strip().isdigit() else None})
     return out
 
@@ -4255,6 +4255,103 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
 NIGHT_LOCK = "/run/lock/neurogen-nightly.lock"
 
 
+def salvage_rows(view: View, module: str | None = None) -> list[dict[str, Any]]:
+    """CC51 Do 2: one row per stalled prompt (running with its session gone, or on-branch 3 d+ with none) and one per
+    parked tree of the disk report (CC33b names its owning prompt) not already under a stalled prompt, each with its
+    bucket, age, size and suggested outcome (``prompt_salvage``). Reads only."""
+    import prompt_salvage as ps
+
+    main = str(view.spec.get("main_branch") or "main")
+    root = str(view.spec["repo"])
+    rep = disk_report(view) or {}
+    sizes = {str(r.get("path") or "").rstrip("/"): r.get("size") for r in rep.get("kept") or []
+             if r.get("kind") == "worktree"}
+    trees = {wt["path"].rstrip("/"): (repo, wt) for repo, wts, _refs in _repo_trees(view) for wt in wts
+             if not wt.get("main")}
+    repos = [repo for repo, _wts, _refs in _repo_trees(view)]
+
+    def judge(repo: str, wt: dict[str, Any], status: str, ask: str) -> dict[str, Any]:
+        path = (wt.get("path") or "").rstrip("/") or None
+        t = {"path": path, "branch": wt.get("branch"), "repo": repo, "size": sizes.get(path or "")}
+        t.update(ps.tree_bucket(repo, wt, main, view.now))
+        t["outcome"] = ps.suggest(t["bucket"], status, ask)
+        return t
+
+    def wanted(p: pc.Prompt | None) -> bool:
+        return not module or bool(p and p.module.lower() == module.lower())
+
+    stalled = [(p, "running") for m in view.modules for p in m["stalled"]]
+    stalled += [(p, "on-branch") for _mod, p, _tip, _age in stale_branches(view)]
+    rows, seen = [], set()
+    for p, kind in stalled:
+        if not wanted(p):
+            continue
+        status, ask = str(p.meta.get("status") or p.status), owner_ask(p)
+        rec = next((str(r["worktree"]) for r in view.runs_of(p) if r.get("worktree")), None)
+        held = [w for w in prompt_work(view, p, rec) if w["ahead"] is None or w["edits"] is None or w["ahead"] or w["edits"]]
+        found = []
+        for w in held:
+            if w["path"]:
+                repo, wt = trees.get(w["path"].rstrip("/"), (w["repo"], {"path": w["path"], "head": ""}))
+                found.append(judge(repo, wt, status, ask))
+            else:
+                found.append(judge(w["repo"], {"path": None, "head": w["name"], "branch": w["name"]}, status, ask))
+        tip = (pc.commits_of(p.meta) or [None])[-1]
+        if not found and tip:  # no tree or branch left (or it worked in the live tree): judge its recorded tip
+            repo = next((r for r in repos if _has_commit(r, tip)), None)
+            found = [judge(repo, {"path": None, "head": tip, "branch": None}, status, ask)] if repo else [
+                {"path": None, "branch": None, "bucket": "unknown", "outcome": "needs owner", "size": None}]
+        lead = min(found, key=lambda t: ps.OUTCOMES.index(t["outcome"])) if found else None
+        since = _since(p)
+        known = [t["size"] for t in found if t.get("size") and t["path"] not in seen]  # a shared tree counts once
+        seen.update(t["path"] for t in found if t["path"])
+        row = {"kind": kind, "ref": ref_of(p), "module": p.module, "prompt": os.path.join(root, p.rel),
+               "status": status, "trees": found, "bucket": lead["bucket"] if lead else "none",
+               "outcome": lead["outcome"] if lead else ps.suggest("none", status, ask),
+               "age_days": None if since is None else int((view.now - since) // 86400),
+               "size": sum(known) if known else None}
+        row["next"] = ps.next_step(row)
+        rows.append(row)
+    by_rel = {p.rel: p for p in view.prompts}
+    groups, _total = parked_disk(rep)
+    for rel, kept in groups:
+        p = by_rel.get(str(rel)) if rel else None
+        if not wanted(p):
+            continue
+        for k in kept:
+            path = str(k.get("path") or "").rstrip("/")
+            if path in seen or path not in trees or not os.path.isdir(path):
+                continue  # under its stalled prompt already, or gone since the report
+            repo, wt = trees[path]
+            status = str(p.meta.get("status") or p.status) if p else ""
+            t = judge(repo, wt, status, owner_ask(p) if p else "")
+            seen.add(path)
+            row = {"kind": "tree", "ref": ref_of(p) if p else None, "module": p.module if p else None,
+                   "prompt": os.path.join(root, p.rel) if p else None, "status": status, **t}
+            row["next"] = ps.next_step(row)
+            rows.append(row)
+    rows.sort(key=lambda r: (ps.OUTCOMES.index(r["outcome"]), -(r.get("age_days") or 0)))
+    return rows
+
+
+def _has_commit(repo: str, sha: str) -> bool:
+    import prompt_cleanup as pcl
+
+    return pcl.git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+
+def cmd_salvage(view: View, args: argparse.Namespace) -> int:
+    """CC51 Do 2: the salvage list, report only (``prompt_salvage`` words it). Never checks out, merges or writes."""
+    import prompt_salvage as ps
+
+    rows = salvage_rows(view, args.module)
+    if args.json:
+        print(json.dumps({"rows": rows, "totals": ps.totals(rows)}, indent=1, default=str))
+    else:
+        print(ps.render(rows))
+    return 0
+
+
 # --- owner holds and deploy requests (CC10) ------------------------------------------------------------------
 
 
@@ -4667,6 +4764,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                                      "close stale deploy requests (CC29b)")
     td.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
     td.add_argument("--no-commit", action="store_true")
+    sv = sub.add_parser("salvage", help="CC51: each stalled prompt and parked tree with its bucket (merged, ready, "
+                                        "conflicting, uncommitted, stale), age, size and suggested outcome (reads only)")
+    sv.add_argument("--module", help="only this module's prompts")
+    sv.add_argument("--json", action="store_true")
     mo = sub.add_parser("morning", help="the morning report (prints; --write saves reports/morning/<date>.md)")
     mo.add_argument("--date", help="YYYY-MM-DD (default today)")
     mo.add_argument("--write", action="store_true")
@@ -4824,6 +4925,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_morning(view, args)
     if args.cmd == "night-fixes":
         return cmd_night_fixes(view, args)
+    if args.cmd == "salvage":
+        return cmd_salvage(view, args)
     if args.cmd == "tidy":
         return cmd_tidy(view, args)
     if args.cmd == "issues":
