@@ -26,6 +26,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc tidy`, `sort`, `audit`, `issues`, `board-check`, `map-check` | Housekeeping: stale claims, misfiled prompts, data problems, GitHub mismatches; `tidy` closes closed prompts' open issues | `tidy`/`sort` yes |
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
 | `/cc request(s)`, `deploy-plan`, `deploy-ready`, `deploy-check`, `deploy-run`, `hold`/`unhold` | The deploy queue and the one restart path (owner OK only) | `deploy-run` restarts |
+| `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
 | `/deploy` | The owner's restart: deploy-run with the owner's OK, detached | restarts |
 | `/sessions` | Every session the hooks have seen (state, task, worktree, last commit) | no |
@@ -1236,3 +1237,37 @@ what can run at the same time, with "CRM first, then the Engine" built in.
   nothing running: no block.
 
 Tests: `tests/test_command_center_cc48.py`.
+
+## Salvage pass over stale work (CC51, 2026-11-23)
+
+Idea copied from ECC's worktree lifecycle and stale-PR salvage ledger (nothing installed).
+`salvage [--module M] [--json]` only reads. It lists one row per stalled prompt (running with its session gone, or
+on-branch 3 d+ with none), plus one per parked tree in the disk report (CC33b names the tree's owning prompt) that no
+stalled prompt already shows. A tree that two prompts share counts its size once.
+
+Each tree, branch or recorded tip sha goes in one bucket (`scripts/prompt_salvage.py`):
+
+- **merged**: `landed()`: an ancestor, patch-equivalent, or a merge would add nothing.
+- **uncommitted**: edits that are not noise. This is checked first, so a merged tree with edits still holds work.
+- **conflicting**: `git merge-tree` predicts a conflict.
+- **ready**: clean, ahead, no conflict, and the last commit is under 7 days old.
+- **stale**: the same as ready, but with no commit for 7 days.
+- **unknown**: git could not answer. Never read as ready.
+- **none**: nothing on it.
+
+Each row gets one suggested outcome:
+
+- **salvage** (land it): ready, with no owner ask.
+- **already present**: merged.
+- **superseded**: stale, and the prompt is on-main, deployed or closed.
+- **skip**: nothing on it, so release the claim.
+- **needs owner**: everything else.
+
+A prompt takes the worst outcome among its trees. Each row names its next step, for example `run <full path>`,
+`tidy`, `set … pending`, or an owner-batch `park … --archive --owner`. Nothing runs it.
+
+The merge preview (`prompt_cleanup.merge_preview`) writes its objects into a scratch object store and reads the
+repo's own store as an alternate. It never checks out, merges or writes. `landed()` uses it too, so `tidy` and
+`set … done` no longer leave loose merge objects behind.
+
+Tests: `tests/test_command_center_cc51.py`.

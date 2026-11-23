@@ -112,11 +112,31 @@ def landed(repo: str | Path, head: str, main: str = "main") -> str | None:
     cherry = git(repo, "cherry", main, head)
     if cherry.returncode == 0 and all(line.startswith("-") for line in cherry.stdout.splitlines()):
         return "patch-equivalent"
-    merged = git(repo, "merge-tree", "--write-tree", main, head)
-    tree = merged.stdout.split("\n", 1)[0].strip()
-    if merged.returncode == 0 and tree and tree == git(repo, "rev-parse", f"{main}^{{tree}}").stdout.strip():
+    clean, tree = merge_preview(repo, main, head)
+    if clean and tree and tree == git(repo, "rev-parse", f"{main}^{{tree}}").stdout.strip():
         return "merge adds nothing"
     return None
+
+
+def merge_preview(repo: str | Path, main: str, head: str) -> tuple[bool | None, str]:
+    """CC51: (clean, merged tree id) of merging ``head`` into ``main``, from ``git merge-tree --write-tree`` with its
+    new objects sent to a scratch object store (the repo's own is read as an alternate), so the preview writes
+    nothing into the repo and never checks out or merges. clean: True, False (a conflict) or None (git could not
+    answer: never read as clean)."""
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+    if not common:
+        return None, ""
+    with tempfile.TemporaryDirectory(prefix="merge-preview-") as scratch:
+        env = {**os.environ, "GIT_OBJECT_DIRECTORY": scratch,
+               "GIT_ALTERNATE_OBJECT_DIRECTORIES": os.path.join(common, "objects")}
+        try:
+            res = subprocess.run(["git", "-C", str(repo), "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                                  main, head], capture_output=True, text=True, env=env, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            return None, ""
+    if res.returncode not in (0, 1):
+        return None, ""
+    return res.returncode == 0, res.stdout.split("\n", 1)[0].strip()
 
 
 def delete_branch(repo: str | Path, branch: str, main: str = "main") -> tuple[bool, str]:
