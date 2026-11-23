@@ -66,13 +66,16 @@ def _bucket(repo: str | Path, head: str, work: dict, main: str, now: float, when
 
 
 def suggest(bucket: str, status: str, ask: str = "") -> str:
-    """The suggested outcome for one bucket of a prompt in ``status`` (``ask``: its ``needs_owner`` text)."""
+    """The suggested outcome for one bucket of a prompt in ``status`` (``ask``: its ``needs_owner`` text). An open
+    owner ask wins over every bucket (live 11-23: security/F's commits are on main, its key revokes wait on the owner)."""
+    if ask:
+        return "needs owner"
     if bucket == "none":
         return "skip"
     if bucket == "merged":
         return "already present"
     if bucket == "ready":
-        return "needs owner" if ask else "salvage"
+        return "salvage"
     if bucket == "stale" and status in LANDED_STATUSES:
         return "superseded"
     return "needs owner"  # uncommitted, conflicting, unknown, or stale work of an open prompt: never dropped unasked
