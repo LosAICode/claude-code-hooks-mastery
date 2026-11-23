@@ -35,6 +35,13 @@ def no_real_transcripts(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_handoffs(tmp_path_factory, monkeypatch):
+    """CC50: SessionEnd/PreCompact write a handoff draft; a test that runs those hooks writes it to a tmp dir, never
+    to the repo's reports/handoffs/ (the suite left abcd1234.md there)."""
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path_factory.mktemp("handoffs")))
+
+
+@pytest.fixture(autouse=True)
 def no_landing_cache(monkeypatch):
     """CC32: no test reads or writes the real landing cache; test_command_center_cc32 points it at a tmp file."""
     import prompt_deploy as pd
