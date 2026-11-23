@@ -70,7 +70,7 @@ def cap_bytes(ucfg: dict[str, Any] | None) -> int:
 
 def split_section(text: str) -> tuple[str, list[str], list[str], str]:
     """(head through the ``## Current work`` line, lines before the first entry, entries, the rest from the
-    section's trailing blank lines on). An entry is a ``- `` line plus the indented lines under it."""
+    section's trailing blank lines on). An entry is a ``- `` line plus every line under it up to the next ``- ``."""
     lines = text.splitlines(keepends=True)
     try:
         start = next(i for i, ln in enumerate(lines) if ln.rstrip("\n") == SECTION)
@@ -87,12 +87,13 @@ def split_section(text: str) -> tuple[str, list[str], list[str], str]:
     for ln in body[:cut]:
         if ln.startswith("- "):
             entries.append(ln)
-        elif entries and (ln.startswith((" ", "\t")) or not ln.strip()):
-            entries[-1] += ln
+        elif entries:
+            entries[-1] += ln  # indented, blank or stray text under an entry stays with it (order kept)
         else:
             pre.append(ln)
-    if body[:cut] and not body[cut - 1].endswith("\n"):
-        entries[-1] += "\n"  # the file ended without a newline right after the last entry
+    last = entries or pre
+    if last and not last[-1].endswith("\n"):
+        last[-1] += "\n"  # the file ended without a newline right after the section
     return "".join(lines[:start + 1]), pre, entries, tail
 
 

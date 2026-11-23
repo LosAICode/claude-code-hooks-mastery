@@ -3,6 +3,7 @@
 the fork point, and the last 5 user asks (200 characters each). Deterministic: no model, no network. A line that
 looks like a secret is dropped. Any error writes nothing and the hook still exits 0."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -141,8 +142,7 @@ def test_any_error_writes_nothing(env, monkeypatch):
 @pytest.mark.parametrize("hook", ["session_end.py", "pre_compact.py"])
 def test_hooks_write_the_draft_and_exit_0(env, hook, tmp_path):
     p = subprocess.run([sys.executable, str(HOOKS / hook)], input=json.dumps(payload(env, trigger="auto")),
-                       capture_output=True, text=True, cwd=tmp_path, timeout=60,
-                       env={**__import__("os").environ})
+                       capture_output=True, text=True, cwd=tmp_path, timeout=60, env=dict(os.environ))
     assert p.returncode == 0, p.stderr
     assert (env["out"] / "cc50bbbb.md").exists()
 

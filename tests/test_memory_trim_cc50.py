@@ -232,6 +232,19 @@ def test_cap_not_reachable_exits_1_and_says_why(memdir, capsys):
     assert "cap not reached" in capsys.readouterr().out
 
 
+def test_text_between_entries_stays_with_its_entry():
+    text = HEAD + "## Current work\n" + L_CC49 + "  indented note\nstray paragraph\n" + L_CC48 + TAIL
+    head, pre, entries, tail = mt.split_section(text)
+    assert pre == [] and entries == [L_CC49 + "  indented note\nstray paragraph\n", L_CC48]
+    assert head + "".join(entries) + tail == text
+
+
+def test_section_last_without_newline():
+    head, pre, entries, tail = mt.split_section("# M\n## Current work\n" + L_CC49.rstrip("\n"))
+    assert entries == [L_CC49] and tail == ""
+    assert mt.split_section("# M\n## Current work\nonly text")[1] == ["only text\n"]
+
+
 def test_cap_read_like_usage_cache():
     assert mt.cap_bytes({"memory_md_cap_kb": 10}) == 10_000
     assert mt.cap_bytes({}) == 10_000
