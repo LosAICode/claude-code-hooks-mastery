@@ -6,7 +6,7 @@ short, and runs at low priority (nice 10, idle I/O, a systemd scope in user.slic
 never system.slice, where production runs).
 
     slots.py run --class test|sandbox|build [--wait SECONDS] -- <cmd...>
-    slots.py status      holders, waiters, load, memory pressure, swap
+    slots.py status      holders, the queue (each waiter and why), load, memory pressure, swap
     slots.py free        free test slots (cap parallel builders/subagents at this)
 
 Slots: test 2, sandbox 1, build 1. The sandbox slot IS /run/lock/neurogen-wave-sandbox.lock, so old `flock` callers
@@ -137,40 +137,105 @@ def _held(cls, take):
             os.environ[HELD_ENV] = prev
 
 
+def _wait_file(pid):
+    return os.path.join(_lock_dir(), f"neurogen-slot-wait-{pid}.lock")
+
+
+def _queue_entry(fh, classes, why):
+    """This waiter's queue entry for `status`: a file it holds a flock on (a crash frees it) naming its classes and
+    why it waits. Written and locked under a temp name, then renamed in, so status never sees an unlocked one."""
+    line = f"{','.join(classes)}\t{why}\n"
+    try:
+        if fh is None:
+            tmp = os.path.join(_lock_dir(), f"neurogen-slot-wait-{os.getpid()}.tmp")
+            fh = open(tmp, "w")  # noqa: SIM115 - held while waiting
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.write(line)
+            fh.flush()
+            os.replace(tmp, _wait_file(os.getpid()))
+            return fh
+        fh.seek(0)
+        fh.truncate()
+        fh.write(line)
+        fh.flush()
+    except OSError:  # the entry only feeds `status`: waiting goes on without it
+        pass
+    return fh
+
+
+def _drop_entry(fh):
+    if fh is not None:
+        with contextlib.suppress(OSError):
+            os.unlink(_wait_file(os.getpid()))
+        fh.close()
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:  # its waiter just left
+        return 0.0
+
+
+def waiters():
+    """Live waiters, oldest first: [(pid, [classes], why)]. An entry nobody holds (its waiter crashed) is removed."""
+    out = []
+    try:
+        names = [n for n in os.listdir(_lock_dir()) if n.startswith("neurogen-slot-wait-") and n.endswith(".lock")]
+    except OSError:
+        return out
+    for path in sorted((os.path.join(_lock_dir(), n) for n in names), key=_mtime):
+        fh = _try_lock(path)
+        if fh:  # stale
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            fh.close()
+            continue
+        classes, _, why = _read(path).strip().partition("\t")
+        pid = os.path.basename(path)[len("neurogen-slot-wait-"):-len(".lock")]
+        if classes and pid.isdigit():
+            out.append((int(pid), classes.split(","), why))
+    return out
+
+
 def _wait_for(classes, wait, all_slots):
     deadline = None if wait is None else time.time() + wait
-    said = None
-    while True:
-        why = guard_reason()
-        got = []
-        if why is None:
-            for cls in classes:
-                paths = lock_paths(cls)
-                if cls == "sandbox" and _wave_lock_held_here(paths[0]):
-                    continue
-                if all_slots:
-                    got_cls = [fh for fh in (_try_lock(p) for p in paths) if fh]
-                    if len(got_cls) < len(paths):
-                        for fh in got_cls:
-                            fh.close()
-                        got_cls = None
-                else:
-                    fh = next((f for f in (_try_lock(p) for p in paths) if f), None)
-                    got_cls = [fh] if fh else None
-                if got_cls is None:
-                    why = f"all {cls} slots busy"
-                    break
-                got += got_cls
-        if why is None:
-            return got
-        for fh in got:
-            fh.close()
-        if why != said:
-            print(f"slots: waiting: {why}", flush=True)
-            said = why
-        if deadline is not None and time.time() >= deadline:
-            raise SlotTimeout(why)
-        time.sleep(_poll() if deadline is None else max(0.0, min(_poll(), deadline - time.time())))
+    said, entry = None, None
+    try:
+        while True:
+            why = guard_reason()
+            got = []
+            if why is None:
+                for cls in classes:
+                    paths = lock_paths(cls)
+                    if cls == "sandbox" and _wave_lock_held_here(paths[0]):
+                        continue
+                    if all_slots:
+                        got_cls = [fh for fh in (_try_lock(p) for p in paths) if fh]
+                        if len(got_cls) < len(paths):
+                            for fh in got_cls:
+                                fh.close()
+                            got_cls = None
+                    else:
+                        fh = next((f for f in (_try_lock(p) for p in paths) if f), None)
+                        got_cls = [fh] if fh else None
+                    if got_cls is None:
+                        why = f"all {cls} slots busy"
+                        break
+                    got += got_cls
+            if why is None:
+                return got
+            for fh in got:
+                fh.close()
+            if why != said:
+                print(f"slots: waiting: {why}", flush=True)
+                said = why
+                entry = _queue_entry(entry, classes, why)
+            if deadline is not None and time.time() >= deadline:
+                raise SlotTimeout(why)
+            time.sleep(_poll() if deadline is None else max(0.0, min(_poll(), deadline - time.time())))
+    finally:
+        _drop_entry(entry)
 
 
 def acquire(cls, wait=None):
@@ -209,16 +274,24 @@ def _holders():
     return [p for p in (ln.split() for ln in out.splitlines()) if len(p) >= 3 and p[0].isdigit()]
 
 
+def _cmdline(pid, width):
+    return _read(f"/proc/{pid}/cmdline").replace(chr(0), " ")[:width].strip()
+
+
 def status_text():
-    rows, locks = [], _holders()
+    rows, locks, queued = [], _holders(), waiters()
     for cls in CLASSES:
         for p in lock_paths(cls):
             on = [r for r in locks if r[-1] == p]
             held = [r[0] for r in on if not r[1].endswith("*")]
             wait = [r[0] for r in on if r[1].endswith("*")]
-            who = " ".join(f"{pid} ({_read(f'/proc/{pid}/cmdline').replace(chr(0), ' ')[:70].strip()})"
-                           for pid in held) or ("busy" if free_one(p) == 0 else "free")
+            who = " ".join(f"{pid} ({_cmdline(pid, 70)})" for pid in held) or ("busy" if free_one(p) == 0 else "free")
             rows.append(f"{cls:8s} {os.path.basename(p):32s} {who}" + (f"  waiting: {len(wait)}" if wait else ""))
+        queue = [w for w in queued if cls in w[1]]
+        if queue:
+            rows.append(f"{cls:8s} queue {len(queue)}: " + ", ".join(
+                f"{pid} ({_cmdline(pid, 50)}) [{why}]"
+                for pid, _, why in queue))
     m = memory()
     load = _read("/proc/loadavg").split()[:3]
     swap = 100 * (1 - m["swap_free_kb"] / m["swap_total_kb"]) if m["swap_total_kb"] else 0

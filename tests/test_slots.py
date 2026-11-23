@@ -170,3 +170,70 @@ def test_command_center_slots_view(env, capsys):
     import command_center as cc
     assert cc.main(["slots"]) == 0
     assert "neurogen-slot-test-0.lock" in capsys.readouterr().out
+
+
+def _waiter(cls):
+    code = ("import sys; sys.path.insert(0, %r); import slots\n"
+            "with slots.acquire(%r, wait=30):\n print('in', flush=True); sys.stdin.readline()\n") % (
+        str(Path(slots.__file__).parent), cls)
+    return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                            env=os.environ.copy())
+
+
+def _until(pred, timeout=10):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _queue_line(cls):
+    return next((ln for ln in slots.status_text().splitlines() if ln.startswith(f"{cls:8s} queue")), "")
+
+
+def test_status_lists_a_waiter_with_its_reason_then_drops_it_once_admitted(env):
+    a = slots.acquire("build", wait=1)
+    a.__enter__()
+    os.environ.pop("NEUROGEN_SLOT_HELD")
+    p = _waiter("build")
+    try:
+        assert _until(lambda: str(p.pid) in _queue_line("build")), slots.status_text()
+        line = _queue_line("build")
+        assert "queue 1:" in line and "all build slots busy" in line
+        a.__exit__(None, None, None)
+        assert p.stdout.readline().strip() == "slots: waiting: all build slots busy"
+        assert p.stdout.readline().strip() == "in"
+        assert _queue_line("build") == ""
+        assert not list(env["locks"].glob("neurogen-slot-wait-*"))
+    finally:
+        p.kill()
+        p.wait(10)
+
+
+def test_status_shows_the_memory_guard_as_the_reason(env):
+    env["mem"].write_text(meminfo(1 * GB))
+    p = _waiter("test")
+    try:
+        assert _until(lambda: "MemAvailable" in _queue_line("test")), slots.status_text()
+    finally:
+        p.kill()
+        p.wait(10)
+
+
+def test_a_killed_waiter_is_not_listed_and_its_file_goes(env):
+    a = slots.acquire("build", wait=1)
+    a.__enter__()
+    os.environ.pop("NEUROGEN_SLOT_HELD")
+    p = _waiter("build")
+    try:
+        assert _until(lambda: str(p.pid) in _queue_line("build")), slots.status_text()
+        p.send_signal(signal.SIGKILL)
+        p.wait(10)
+        assert _queue_line("build") == ""
+        assert not list(env["locks"].glob("neurogen-slot-wait-*"))
+    finally:
+        a.__exit__(None, None, None)
+        if p.poll() is None:
+            p.kill()
