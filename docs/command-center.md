@@ -882,7 +882,8 @@ Now:
   refuses without `--owner-ok`. A prompt that moved since it was listed is skipped and named.
 - **MEMORY.md over its cap** (measured by the usage cache, `usage_cache.memory_over`) is the last Needs-you item:
   `MEMORY.md 20 KB > 10 KB: move the oldest "Current work" lines to memory_index_more.md`. It is report only. /cc
-  never edits a memory file; a session moves the lines.
+  never edits a memory file; `scripts/memory_trim.py --apply` moves the lines (nightly, or by hand: CC50,
+  `docs/memory.md`).
 
 ## One screen (CC39, 2026-11-14)
 
