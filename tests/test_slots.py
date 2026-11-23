@@ -126,6 +126,8 @@ def test_run_wraps_with_priority_and_returns_child_code(env, monkeypatch):
     assert c[:2] == ["systemd-run", "--scope"] and "CPUWeight=50" in c and "MemoryMax=2G" in c
     assert c[-7:] == ["nice", "-n", "10", "ionice", "-c3", "echo", "hi"]
     assert seen["held"] == "test"
+    # Root's transient scopes default to system.slice, beside production: the sessions' own slice instead.
+    assert "--slice=user.slice" in c
 
 
 def test_run_without_systemd_falls_back(env, monkeypatch):

@@ -2,7 +2,8 @@
 """CCLOAD (2026-11-21): a slot gate so sessions share the 4 cores and 7 GB without starving production.
 
 Heavy work (tests, the sandbox, builds) takes one of N flock slots per class, waits while none is free or memory is
-short, and runs at low priority (nice 10, idle I/O, a systemd scope with CPUWeight=50 and a MemoryMax).
+short, and runs at low priority (nice 10, idle I/O, a systemd scope in user.slice with CPUWeight=50 and a MemoryMax;
+never system.slice, where production runs).
 
     slots.py run --class test|sandbox|build [--wait SECONDS] -- <cmd...>
     slots.py status      holders, waiters, load, memory pressure, swap
@@ -193,7 +194,9 @@ def _systemd_ok():
 def wrap(cls, cmd):
     low = ["nice", "-n", "10", "ionice", "-c3", *cmd]
     if _systemd_ok():
-        return ["systemd-run", "--scope", "-q", "-p", "CPUWeight=50", "-p", f"MemoryMax={MEMORY_MAX[cls]}", *low]
+        # Root's transient scope would land in system.slice, beside production: keep it in the sessions' slice.
+        return ["systemd-run", "--scope", "-q", "--slice=user.slice", "-p", "CPUWeight=50",
+                "-p", f"MemoryMax={MEMORY_MAX[cls]}", *low]
     return low
 
 
