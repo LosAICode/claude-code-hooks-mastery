@@ -662,6 +662,20 @@ def age_of(seconds: int | None) -> str:
     return "?" if seconds is None else f"{max(0, int(seconds)) // 86400}d"
 
 
+def swap_lines(pct: float | None = None) -> list[str]:
+    """CCLOAD: one line when swap is over 80 % used (the box runs out of memory before cores)."""
+    if pct is None:
+        try:
+            import slots
+            pct = slots.swap_used_pct()
+        except Exception:  # noqa: BLE001 - the report still writes without it
+            return []
+    if pct <= 80:
+        return []
+    return ["", "## Box",
+            f"- swap {pct:.0f} % used: heavy work queues on `slots.py status`; the real fix is RAM or a second box"]
+
+
 def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[str, Any] | None,
                  fixes: list[str] | None = None, requests: list[dict[str, Any]] | None = None,
                  decisions: list[dict[str, Any]] | None = None) -> str:
@@ -675,7 +689,7 @@ def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[st
              "", f"## Open deploy requests ({len(requests)})", *deploy_request_lines(requests),
              "", f"## Decisions over 7 days ({len(decisions)})", *decision_lines(decisions),
              "", "## Night", *night_lines(night), *(fixes or []), "",
-             "## Deploys (last 24 h)", *deploy_lines(view.now),
+             "## Deploys (last 24 h)", *deploy_lines(view.now), *swap_lines(),
              "", f"## Proofs owed ({len(rows)} deployed, {sum(1 for r in rows if r['owed'])} with no live holder"
                  + (f", {len(legacy)} before proofs were tracked" if legacy else "") + ")"]
     lines += [_proof_row_line(r) for r in tracked] or ["- none"]
