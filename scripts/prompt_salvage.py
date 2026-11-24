@@ -11,9 +11,9 @@ Each stalled prompt and parked tree goes in one bucket, judged from git alone:
 - ``unknown``: git could not answer (never read as ready or merged);
 - ``none``: a stalled prompt with nothing on it.
 
-and gets one suggested outcome: salvage (land it), already present, superseded, skip, needs owner. Report only: the
-merge preview writes into a scratch object store (``prompt_cleanup.merge_preview``); nothing is checked out, merged,
-written or removed. ``command_center.py salvage`` builds the rows; this module judges and words them.
+and gets one suggested outcome: salvage (land it), rebase (CC55: merge main in, resolve, land), already present,
+superseded, skip, needs owner. Report only: the merge preview writes into a scratch object store
+(``prompt_cleanup.merge_preview``); nothing is checked out, merged, written or removed. ``command_center.py salvage`` builds the rows; this module judges and words them.
 """
 from __future__ import annotations
 
@@ -25,7 +25,9 @@ import prompt_cleanup as pcl
 STALE_S = 7 * 86400
 # the prompt's work landed (or it was closed) another way: a stale tree of it is superseded
 LANDED_STATUSES = ("on-main", "deployed", "done", "skipped", "superseded")
-OUTCOMES = ("needs owner", "salvage", "superseded", "already present", "skip")  # worst first: a prompt takes its worst
+# worst first: a prompt takes its worst. CC55: rebase = a session merges main in, resolves and lands (not the owner)
+OUTCOMES = ("needs owner", "rebase", "salvage", "superseded", "already present", "skip")
+OPEN_STATUSES = ("running", "on-branch", "blocked", "pending")  # an open prompt a session can take over
 
 
 def commit_time(repo: str | Path, head: str) -> float | None:
@@ -78,7 +80,12 @@ def suggest(bucket: str, status: str, ask: str = "") -> str:
         return "salvage"
     if bucket == "stale" and status in LANDED_STATUSES:
         return "superseded"
-    return "needs owner"  # uncommitted, conflicting, unknown, or stale work of an open prompt: never dropped unasked
+    if status in OPEN_STATUSES:  # CC55 (owner 11-23): resuming or rebasing an open prompt's branch is a session's job
+        if bucket == "stale":
+            return "salvage"
+        if bucket == "conflicting":
+            return "rebase"
+    return "needs owner"  # uncommitted or unknown work, or a tree no open prompt owns: never dropped unasked
 
 
 def owner_batch(tree: dict[str, Any]) -> str:
@@ -88,12 +95,27 @@ def owner_batch(tree: dict[str, Any]) -> str:
     return f"owner batch: branch {name} in {tree.get('repo')} (no worktree: keep it, or archive it on the owner's word)"
 
 
+def _where(tree: dict[str, Any]) -> str:
+    """CC55: where a session finds the work: `` (<branch> in <worktree>)``, `` (branch <name>, no worktree)``."""
+    branch = tree.get("branch") or ""
+    if tree.get("path"):
+        return f" ({branch} in {tree['path']})" if branch else f" (in {tree['path']})"
+    return f" (branch {branch}, no worktree)" if branch else ""
+
+
 def next_step(row: dict[str, Any]) -> str:
     """What a session does with the row (the suggestion only: nothing here runs it)."""
     out, ref, prompt = row["outcome"], row.get("ref"), row.get("prompt")
     trees = [t for t in row.get("trees") or [] if t.get("path") or t.get("branch")] or ([row] if row["kind"] == "tree" else [])
+    where = _where(trees[0]) if trees else ""
     if out == "salvage":
+        if row.get("bucket") == "stale" and prompt:
+            return (f"run {prompt}: merge main into its branch{where}, rerun its affected tests, then land it "
+                    "(merge --no-ff)")
         return f"run {prompt}, then land it (merge --no-ff) once its tests have a verdict" if prompt else "land it"
+    if out == "rebase":
+        return (f"run {prompt}: merge main into its branch{where}, resolve the conflicts, rerun its affected tests, "
+                "then land it (merge --no-ff)" if prompt else "a session merges main in, resolves and lands it")
     if out == "already present":
         return (f"its work is on main: set {ref} superseded (or on-main) with the reason; tidy removes the clean tree"
                 if row["kind"] != "tree" else "tidy removes it once it is clean and nobody uses it")

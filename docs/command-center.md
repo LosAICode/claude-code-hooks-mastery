@@ -22,6 +22,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc inbox [--mine]` | Every open owner ask, oldest first / this session's Tell: lines | no |
 | `/cc morning [--dry-run]` | The morning summary (the SessionStart text); `--write` also closes the night-proven fixes and the open issues of closed prompts | `--write` |
 | `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue (all deployed prompts) | yes |
+| `/cc land-sweep` | CC55: writes today's `Ops-LS<date>-Land-Sweep.md` + issue (every stalled landing: salvage, rebase, needs owner) | yes |
 | `/cc night-fixes` | Writes one NF fix prompt per new nightly failure | yes |
 | `/cc tidy`, `sort`, `audit`, `issues`, `board-check`, `map-check` | Housekeeping: stale claims, misfiled prompts, data problems, GitHub mismatches; `tidy` closes closed prompts' open issues | `tidy`/`sort` yes |
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
@@ -641,7 +642,7 @@ The rest of CC29, once CC27's nights and CC28's deploy windows existed. Logic in
     its worktree's uncommitted-edit count and the `claim <ref> --session <yours>` line. Report only, dry or not.
 
   Every KEEP prints its reason. The first real dry run (11-10) would have removed 24 landed, clean worktrees.
-- **`scripts/morning_run.py [--date D] [--again]`** runs `night-fixes`, `tidy`, `proof-sweep` and `morning --write`
+- **`scripts/morning_run.py [--date D] [--again]`** runs `night-fixes`, `tidy`, `proof-sweep`, `land-sweep` (CC55) and `morning --write`
   in order, each in its own process, so one failure does not stop the rest. It then sends one line to the owner through
   `ops_watch.send()` (e-mail + the admin bell, under `vault_exec.sh` with NeuroGen's venv): `Morning <date>: <n> proofs
   owed … · night <date> <verdict>[ · FAILED: <steps>]`.
@@ -1263,7 +1264,9 @@ Each row gets one suggested outcome:
 - **already present**: merged.
 - **superseded**: stale, and the prompt is on-main, deployed or closed.
 - **skip**: nothing on it, so release the claim.
-- **needs owner** also: everything else.
+- **rebase** (CC55): conflicting, and the prompt is open. A session merges main in, resolves and lands.
+- **salvage** also (CC55): stale, and the prompt is open. A session merges main in, reruns the affected tests and lands.
+- **needs owner** also: uncommitted or unknown work, or a tree no open prompt owns.
 
 A prompt takes the worst outcome among its trees. Each row names its next step, for example `run <full path>`,
 `tidy`, `set … pending`, or an owner-batch `park … --archive --owner`. Nothing runs it.
@@ -1273,3 +1276,38 @@ repo's own store as an alternate. It never checks out, merges or writes. `landed
 `set … done` no longer leave loose merge objects behind.
 
 Tests: `tests/test_command_center_cc51.py`.
+
+## Finish before start (CC55, 2026-11-24)
+
+Owner, 11-23: "too many prompts landing and waiting deploy, some for over 7 days, it's unacceptable". The causes
+were in `/cc` itself:
+
+- **No-unit work leaves waits deploy.** `deploy-check --apply` also sets an on-main prompt that no unit runs (docs,
+  tests, scripts: state `no-unit`) deployed, with `deployed:` its landing time. Before, it stayed on-main forever
+  (NF20261113k/km, CC33b). `tidy` and `morning --write` apply it too (`apply_no_unit`: no-unit ones only; a `live`
+  one is its deploy's to set), so a window that WAITs no longer holds it.
+- **The night closes no-unit fixes** (`prompt_morning.night_closes`):
+  - "No unit runs it" comes from the unit map (`prompt_deploy.needs`), with `tests/`-only as the fallback when there
+    is no map. Such a fix closes `--no-deploy "no unit runs it"`.
+  - An on-main fix that needs units is listed as `waits deploy of <units>`. It used to be skipped silently.
+  - A file passes node by node (`file_passed`). That means PASS, or KNOWN-FAILURES with no new failure where the
+    prompt's `nodes:` in that file are none of its known failures. NF20261120a's file carried another test's known
+    failure.
+  - The newest finished night since the prompt's on-main (or current) stage whose main holds its commits decides. An
+    unfinished or missed night no longer holds a proven fix another day.
+- **Stalled landings go to a session.** `salvage` says `salvage` for a stale branch of an open prompt and `rebase`
+  for a conflicting one (above). Each next step names the branch and worktree. 26 of 32 rows were "needs owner"
+  before.
+- **`land-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes `Ops/Pending/Ops-LS<yyyymmdd>-Land-Sweep.md`
+  (`kind: land-sweep`, `sweep_date:`) and its issue. It lists every stalled prompt of the salvage pass: salvage
+  first, then rebase, then needs owner (with the question), oldest first. Each row carries its full `run` line. It
+  follows the proof sweep's rules (`write_sweep`): an older pending sweep is superseded and its issue closed, and a
+  claimed one is never rewritten (exit 1). Its session triages: no merge, no restart. Each landing is one fresh
+  session. The morning chain writes it after the proof sweep.
+- **Finish first.** In `status <module>`, a branch that no session has held for 3 days and whose salvage outcome is
+  `salvage` or `rebase` is **Run next** ("land it"), oldest first. An owner question, uncommitted work or an unknown
+  bucket keeps it out. The module's new work moves to Can also start. The git check runs only when such a branch exists.
+- **Late marks.** In `flow`, a landing older than 3 days and a waits-deploy older than 1 day carry `⚠`, and each
+  stage header counts them (`⚠ N late`). `status` Waiting rows carry the same mark (`prompt_plan.LATE_S`, `is_late`).
+
+Tests: `tests/test_command_center_cc55.py`.

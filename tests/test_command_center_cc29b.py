@@ -251,7 +251,7 @@ def test_report_runs_the_morning_steps_in_order_then_pushes_one_line(tmp_path):
     rc = mr.morning(TODAY, run=fake, report_dir=tmp_path / "m", out_dir=out, lock=str(tmp_path / "l"), log=logs.append)
     assert rc == 0
     cc_steps = [c[2] for c in fake.calls if c[1].endswith("command_center.py")]
-    assert cc_steps == ["night-fixes", "tidy", "proof-sweep", "morning", "morning"]
+    assert cc_steps == ["night-fixes", "tidy", "proof-sweep", "land-sweep", "morning", "morning"]  # CC55: land sweep
     push = fake.calls[-1]
     assert push[0].endswith("scripts/vault_exec.sh") and push[1].endswith("venv/bin/python")
     alert = json.loads(push[-1])

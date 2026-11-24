@@ -265,9 +265,9 @@ def night_lines(night: dict[str, Any] | None) -> list[str]:
 _TEST_FILE = re.compile(r"(?<![\w/])tests/[\w./-]*?\w\.py\b")
 
 
-def night_verdicts(date: str) -> dict[str, str] | None:
-    """{test file: verdict} of the night ``date`` (``<NIGHTLY_DIR>/<date>/results.json``: PASS, EMPTY,
-    KNOWN-FAILURES, NEW-FAILURES), or None when it has none."""
+def night_rows(date: str) -> dict[str, dict[str, Any]] | None:
+    """{test file: its result row} of the night ``date`` (``<NIGHTLY_DIR>/<date>/results.json``: ``verdict`` PASS,
+    EMPTY, KNOWN-FAILURES, NEW-FAILURES, with ``new_failures`` and ``known_failures`` node lists), or None."""
     path = Path(os.environ.get("NIGHTLY_RESULTS_DIR") or NIGHTLY_DIR) / date / "results.json"
     try:
         data = json.loads(path.read_text())
@@ -276,7 +276,13 @@ def night_verdicts(date: str) -> dict[str, str] | None:
     rows = data.get("results") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         return None
-    return {str(r["file"]): str(r.get("verdict") or "") for r in rows if isinstance(r, dict) and r.get("file")}
+    return {str(r["file"]): r for r in rows if isinstance(r, dict) and r.get("file")}
+
+
+def night_verdicts(date: str) -> dict[str, str] | None:
+    """{test file: verdict} of the night ``date``, or None when it has none."""
+    rows = night_rows(date)
+    return None if rows is None else {f: str(r.get("verdict") or "") for f, r in rows.items()}
 
 
 def proof_files(p: pc.Prompt) -> list[str]:
@@ -314,18 +320,94 @@ def test_only(repo: str, commits: list[str]) -> bool:
     return True
 
 
+def _nodes_of(p: pc.Prompt, file: str) -> set[str]:
+    nodes = p.meta.get("nodes")
+    nodes = nodes.split() if isinstance(nodes, str) else nodes if isinstance(nodes, list) else []
+    return {str(n) for n in nodes if str(n).split("::", 1)[0] == file}
+
+
+def file_passed(row: dict[str, Any] | None, nodes: set[str]) -> bool:
+    """CC55: PASS, or KNOWN-FAILURES with no new failure where the prompt names its nodes in that file and none of
+    them is a known failure (live 11-23: NF20261120a's file carries another test's known failure, so its file was
+    never PASS while its own nodes passed every night)."""
+    verdict = str((row or {}).get("verdict") or "")
+    if verdict == "PASS":
+        return True
+    known = {str(n) for n in (row or {}).get("known_failures") or []}
+    return (verdict == "KNOWN-FAILURES" and not (row or {}).get("new_failures") and bool(nodes)
+            and not nodes & known)
+
+
+def unit_needs(view: Any, repo: str, commits: list[str]) -> tuple[set[str] | None, list[str] | None]:
+    """CC55: (the units the commits need by the project's unit map, the map's unit order); (None, None) without a
+    map. A commit git cannot list counts as needing a unit (``?``), never as none."""
+    try:
+        umap = view.unit_map() if hasattr(view, "unit_map") else None
+    except (OSError, ValueError):
+        umap = None
+    if not umap:
+        return None, None
+    import prompt_deploy as pd
+
+    units: set[str] = set()
+    for sha in commits:
+        files = changed_files(repo, sha)
+        units |= pd.needs(files, umap)[0] if files else {"?"}
+    return units, pd.compact(sorted(units, key=lambda u: (umap["order"].index(u) if u in umap["order"]
+                                                          else len(umap["order"]), u)), umap)
+
+
+def _nights_back(night_date: str, night: dict[str, Any] | None, since: float | None) -> list[tuple[str, dict]]:
+    """The night ``night_date`` (as given), then each older night on disk named on or after the day of ``since``,
+    newest first. No ``since``: the given night only."""
+    out: list[tuple[str, dict]] = [(night_date, night or {})]
+    if since is None:
+        return out
+    first = datetime.fromtimestamp(since).strftime("%Y-%m-%d")
+    folder = Path(os.environ.get("NIGHTLY_RESULTS_DIR") or NIGHTLY_DIR)
+    try:
+        names = sorted((f.stem for f in folder.glob("????-??-??.json")), reverse=True)
+    except OSError:
+        names = []
+    for d in names:
+        if first <= d < night_date:
+            got = load_nightly(d)
+            if got is not None:
+                out.append((d, got))
+    return out
+
+
+def _judge(repo: str, p: pc.Prompt, files: list[str], commits: list[str], date: str,
+           night: dict[str, Any]) -> tuple[bool | None, str, str]:
+    """(True: proves it / False: decides against it / None: cannot judge it, why, main sha) for one night."""
+    sha = str(night.get("main_sha") or "")
+    if not is_real_night(night):
+        return None, f"no finished night {date}", sha
+    rows = night_rows(date)
+    if rows is None:
+        return None, f"night {date} has no per-file results", sha
+    if not commits:
+        return None, "no commits: listed", sha
+    miss = next((c for c in commits if not sha or not is_ancestor(repo, c, sha)), None)
+    if miss:
+        return None, f"its commit {miss[:9]} is not in the night's main {sha[:9] or '?'}", sha
+    bad = [f"{f} {(rows.get(f) or {}).get('verdict') or 'not run'}" for f in files
+           if not file_passed(rows.get(f), _nodes_of(p, f))]
+    return (False, "; ".join(bad), sha) if bad else (True, "", sha)
+
+
 def night_closes(view: Any, night_date: str, night: dict[str, Any] | None,
                  holder: Any = None) -> list[dict[str, Any]]:
     """CC46 Do 4 (owner 11-16: auto): each fix prompt (``kind: night-fix`` or ``fix_for:``) the night can close or
-    must keep, with why. It closes when the night is a real one, each test file its proof names is PASS that night,
-    and every commit of the prompt is in the night's main; a deployed one with ``set done --proof "night <date> <sha>:
-    PASS <files>" --close``, an on-main one whose commits change only ``tests/`` the same way with ``--no-deploy
-    "test-only change"``. A FAIL, an EMPTY, a missing file or night, or a commit not in that main keeps it open.
-    ``holder(p)``: the live session holding it, if any (its session closes it). Reads only."""
+    must keep, with why. It closes when a real night whose main holds every commit of the prompt passes each test
+    file its proof names; a deployed one with ``set done --proof "night <date> <sha>: PASS <files>" --close``, an
+    on-main one that no unit runs the same way with ``--no-deploy``. A FAIL, an EMPTY or a missing file keeps it open.
+    CC55: no unit runs it = the unit map names no unit for its commits (``tests/`` only without a map); an on-main
+    one that needs units is listed as waiting on them (it was skipped silently); a file passes node by node
+    (``file_passed``); and the newest finished night since its stage that holds its commits decides (an unfinished
+    or missed night no longer holds a proven fix another day). ``holder(p)``: the live session holding it, if any
+    (its session closes it). Reads only."""
     repo = str(view.spec["repo"])
-    real = is_real_night(night)
-    sha = str((night or {}).get("main_sha") or "")
-    verdicts = night_verdicts(night_date) if real else None
     out: list[dict[str, Any]] = []
     for p in view.prompts:
         if p.legacy or not p.has_frontmatter or p.status not in ("deployed", "on-main"):
@@ -336,35 +418,51 @@ def night_closes(view: Any, night_date: str, night: dict[str, Any] | None,
         files = proof_files(p)
         commits = pc.commits_of(p.meta)
         row: dict[str, Any] = {"ref": ref, "rel": p.rel, "status": p.status, "files": files, "close": False}
-        test_change = p.status == "on-main" and bool(commits) and test_only(repo, commits)
-        if p.status == "on-main" and not test_change:
-            continue  # it changes code a unit runs: it waits on its deploy first
-        why = ""
+        no_deploy = ""
+        if p.status == "on-main":
+            units, shown = unit_needs(view, repo, commits) if commits else (None, None)
+            if units is None:
+                if not (commits and test_only(repo, commits)):
+                    row["why"] = "waits deploy (it changes code a unit runs)"
+                    out.append(row)
+                    continue
+                no_deploy = "test-only change"
+            elif units:
+                row["why"] = f"waits deploy of {', '.join(shown or sorted(units))}"
+                out.append(row)
+                continue
+            else:
+                no_deploy = "no unit runs it"
+        stages = p.meta.get("stages") if isinstance(p.meta.get("stages"), dict) else {}
+        since = pc._parse_iso(stages.get("on-main")) or pc._parse_iso(stages.get(p.status))
+        why, proved = "", None
         if not files:
             why = "its proof names no test file"
-        elif not real:
-            why = f"no finished night {night_date}"
-        elif verdicts is None:
-            why = f"night {night_date} has no per-file results"
-        elif not commits:
-            why = "no commits: listed"
-        elif not sha or any(not is_ancestor(repo, c, sha) for c in commits):
-            miss = next((c for c in commits if not sha or not is_ancestor(repo, c, sha)), commits[-1])
-            why = f"its commit {miss[:9]} is not in the night's main {sha[:9] or '?'}"
         else:
-            bad = [f"{f} {verdicts.get(f) or 'not run'}" for f in files if verdicts.get(f) != "PASS"]
-            if bad:
-                why = "; ".join(bad)
+            first_why = None
+            for date, night in _nights_back(night_date, night, since):
+                verdict, w, sha = _judge(repo, p, files, commits, date, night)
+                first_why = w if first_why is None else first_why
+                if verdict is None:
+                    continue
+                if verdict:
+                    proved = (date, sha)
+                else:
+                    why = w
+                break
+            if proved is None and not why:
+                why = first_why or f"no finished night {night_date}"
         live = holder(p) if holder and not why else None
         if live:
             why = f"held by live {str(live)[:8]}: its session closes it"
         if why:
             row["why"] = why
         else:
-            proof = f"night {night_date} {sha[:9]}: PASS {' '.join(files)}"
-            row.update(close=True, proof=proof, why="test-only change" if test_change else "",
+            date, sha = proved
+            proof = f"night {date} {sha[:9]}: PASS {' '.join(files)}"
+            row.update(close=True, proof=proof, why=no_deploy,
                        args=["set", ref, "done", "--proof", proof, "--close", "--expect-status", p.status]
-                       + (["--no-deploy", "test-only change"] if test_change else []))
+                       + (["--no-deploy", no_deploy] if no_deploy else []))
         out.append(row)
     return sorted(out, key=lambda r: (not r["close"], r["ref"]))
 

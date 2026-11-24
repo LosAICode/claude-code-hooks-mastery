@@ -161,6 +161,14 @@ FLOW_NEXT = {"building": "a session (next, run)", "landing": "its session lands 
              "owner to-do": "the owner", "ready to close": "a session: set done (--carry for an owner item)"}
 OWNER_TODO_KIND = "owner-todo"
 WAITS_DEPLOY = ("on-main", "deployed")  # CC46: Top words these by what they wait on, never with a `run` line
+# CC55 (owner 11-23: "some for over 7 days, it's unacceptable"): a stage held longer than this is late (⚠)
+LATE_S = {"landing": 3 * 86400, "waits deploy": 86400}
+
+
+def is_late(stage: str, age_s: float | None) -> bool:
+    """CC55 Do 6: a landing past 3 days, a waits-deploy past 1 day."""
+    limit = LATE_S.get(stage)
+    return limit is not None and age_s is not None and age_s > limit
 
 
 def flow_stage(p: pc.Prompt, rank: str | None = None) -> str | None:
