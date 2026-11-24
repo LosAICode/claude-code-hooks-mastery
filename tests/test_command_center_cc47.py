@@ -27,13 +27,11 @@ CHROME_OK = "import ux_walk\nsb = ux_walk.load_sandboxed_browser()  # sandboxed_
 DB_PROBE = "import os\nprint('skip=' + str(os.environ.get('NEUROGEN_SKIP_EVENTLET_MONKEYPATCH')))\n\n\n" \
            "def main():\n    from channel_listeners_server import build_app\n    return build_app()\n"
 DOC_PROBE = '"""Rows come from build_app() in the minter (build_app, never the factory)."""\n' + OK_PROBE
-
-
 NOW_TS = datetime.fromisoformat(NOW).timestamp()
 
 
 def view():
-    return cc.View(cc.load_config(), datetime.fromisoformat(NOW).timestamp())
+    return cc.View(cc.load_config(), NOW_TS)
 
 
 def meta_of(box, rel):

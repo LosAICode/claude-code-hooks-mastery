@@ -49,8 +49,8 @@ OUT = "{out}"  # the one non-argv token: the probe's own output dir
 _META = re.compile(r"""[;|&<>$`\\()\[\]*?!~#'"{}\n\r]""")
 _BOOTS = re.compile(r"\bcreate_app\b|^\s*from\s+app\s+import\b|^\s*import\s+app\b", re.MULTILINE)
 # CC54: the import, not the word (an HTTP probe's docstring may name build_app); indented: probes import it in main()
-_DB = re.compile(r"^\s*(?:from\s+channel_listeners_server\s+import\b[^\n]*\bbuild_app\b|import\s+channel_listeners_server\b)",
-                 re.MULTILINE)
+_DB = re.compile(r"^\s*(?:from\s+channel_listeners_server\s+import\b[^\n]*\bbuild_app\b"
+                 r"|import\s+channel_listeners_server\b)", re.MULTILINE)
 _CHROME = re.compile(r"playwright|chromium|pyppeteer|selenium", re.IGNORECASE)
 TAIL_LINES = 20
 
