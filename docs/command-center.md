@@ -344,7 +344,8 @@ window ends, `deploy-run` runs the `proof_cmd` of each prompt it set deployed (`
 live tree, under `/run/lock/neurogen-proof-run.lock` (and the browser walkers' lock for a Chrome probe), never while a
 deploy guard fails (a NeuroGen AI build running, a freeze), never after a failed unit; 5 minutes each, then the probe's
 process group is killed. A probe account's cookie comes from `ux_mint.py` through `vault_exec.sh` on a pipe (no
-shell); the probe itself gets no vault. `SELECT max(id) FROM ai_usage_logs` is read (read-only) before and the new rows
+shell). A probe that imports `build_app` (it writes its own rows) runs under `vault_exec.sh` with
+`NEUROGEN_SKIP_EVENTLET_MONKEYPATCH=1` (CC54); an HTTP-only probe gets no vault. `SELECT max(id) FROM ai_usage_logs` is read (read-only) before and the new rows
 after. **Pass** = exit 0 and no new row on a probe account (rows of other users pass, by `user_id`):
 `set <ref> done --proof "<cmd> exit 0 · ai_usage_logs max <id> unchanged · <log>" --close` (a live holder is told
 instead). **Fail** (exit, timeout, a usage row on a probe account with its cost, a refused command): one short note

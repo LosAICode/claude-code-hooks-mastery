@@ -9,7 +9,9 @@ Owner's choice 11-16: 0-credit only, auto-close. So:
   ``sandboxed_browser`` (never Chrome as root), and any ``proof_account`` outside the probe accounts.
 - ``run_one`` checks the guards (no Magnus build, no freeze) and reads ``max(id)`` of ``ai_usage_logs`` (read-only).
   It then runs the probe from the live tree with a 5-minute limit; a probe account's cookie comes from ``ux_mint.py``
-  through ``vault_exec.sh`` on a pipe, never a shell. It reads the usage rows the run added.
+  through ``vault_exec.sh`` on a pipe, never a shell. A probe that imports ``build_app`` writes its own rows, so it
+  runs under ``vault_exec.sh`` too (its ``DATABASE_URL``; CC54), with ``NEUROGEN_SKIP_EVENTLET_MONKEYPATCH=1``; an
+  HTTP-only probe gets no vault. It reads the usage rows the run added.
 - ``judge``: PASS = exit 0, and either no new usage row or new rows on non-probe accounts only (by ``user_id``).
   Anything else fails; a row on a probe account fails with its cost.
 - The probe's output goes to ``/var/log/neurogen-proofs/<date>/<module>-<ID>.log`` (root-only) and is never printed.
@@ -46,6 +48,9 @@ DEFAULTS: dict[str, Any] = {
 OUT = "{out}"  # the one non-argv token: the probe's own output dir
 _META = re.compile(r"""[;|&<>$`\\()\[\]*?!~#'"{}\n\r]""")
 _BOOTS = re.compile(r"\bcreate_app\b|^\s*from\s+app\s+import\b|^\s*import\s+app\b", re.MULTILINE)
+# CC54: the import, not the word (an HTTP probe's docstring may name build_app); indented: probes import it in main()
+_DB = re.compile(r"^\s*(?:from\s+channel_listeners_server\s+import\b[^\n]*\bbuild_app\b|import\s+channel_listeners_server\b)",
+                 re.MULTILINE)
 _CHROME = re.compile(r"playwright|chromium|pyppeteer|selenium", re.IGNORECASE)
 TAIL_LINES = 20
 
@@ -74,7 +79,7 @@ def accounts_of(value: Any, opt: dict[str, Any]) -> list[int]:
 
 
 def validate(cmd: Any, account: Any, repo: str | Path, opt: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The checked command: ``{"argv", "script", "accounts", "chrome"}``; ValueError with the reason otherwise."""
+    """The checked command: ``{"argv", "script", "accounts", "chrome", "vault"}``; ValueError with the reason otherwise."""
     opt = opt or DEFAULTS
     text = str(cmd or "").strip()
     if not text:
@@ -109,8 +114,9 @@ def validate(cmd: Any, account: Any, repo: str | Path, opt: dict[str, Any] | Non
         raise ValueError(f"proof_cmd script {script} launches a browser without sandboxed_browser: Chrome runs as "
                          "neurogen-render, never as root")
     rel = os.path.relpath(real, root)
-    argv = ([opt["python"], rel] if real.endswith(".py") else [rel]) + rest
-    return {"argv": argv, "script": rel, "accounts": accounts_of(account, opt), "chrome": chrome}
+    vault = bool(_DB.search(body))
+    argv = ([opt["vault"]] if vault else []) + ([opt["python"], rel] if real.endswith(".py") else [rel]) + rest
+    return {"argv": argv, "script": rel, "accounts": accounts_of(account, opt), "chrome": chrome, "vault": vault}
 
 
 # --- locks, usage, spawn (the real ones; tests pass fakes) ---------------------------------------------------------
@@ -174,8 +180,11 @@ def _kill(p: subprocess.Popen | None) -> None:
 def spawn(argv: list[str], accounts: list[int], repo: str, opt: dict[str, Any], log_path: str,
           timeout: float) -> dict[str, Any]:
     """Run the probe from ``repo``; a probe account's cookie comes from ``ux_mint.py`` on a pipe (via the vault).
+    A probe under the vault (``validate`` put it first) also gets ``NEUROGEN_SKIP_EVENTLET_MONKEYPATCH=1``.
     Each process gets its own group, and both are killed at the limit. ``{"code": int|None, "timed_out": bool}``."""
     env = dict(os.environ, PYTHONPATH="tests/browser")
+    if argv and argv[0] == opt["vault"]:
+        env["NEUROGEN_SKIP_EVENTLET_MONKEYPATCH"] = "1"
     with open(log_path, "ab") as log:
         minter = None
         stdin: Any = subprocess.DEVNULL
