@@ -120,11 +120,12 @@ def test_apply_sets_deployed_only_when_every_unit_restarted_and_never_backwards(
     assert meta("A10")["status"] == "deployed"
     assert datetime.fromisoformat(meta("A10")["deployed"]).timestamp() == ts("2026-10-30T15:01:00")
     assert meta("A07")["status"] == "deployed"
-    for ident in ("A05", "A06", "A08", "A11", "A12"):
+    assert meta("A08")["status"] == "deployed"  # CC55: docs only, no unit runs it: deployed at its landing
+    for ident in ("A05", "A06", "A11", "A12"):
         assert meta(ident)["status"] == "on-main", ident
     assert meta("A09")["status"] == "deployed" and "deployed" not in meta("A09")  # untouched
     # CC26 Do 2: a proof-owed commit may follow it (prompts deployed with no live session)
-    assert "docs(prompts): deploy-check: 2 prompts deployed (agents A07, A10)" in git(deploy, "log", "-2", "--format=%s")
+    assert "docs(prompts): deploy-check: 3 prompts deployed (agents A07, A08, A10)" in git(deploy, "log", "-2", "--format=%s")
     assert "committed" in out
 
 

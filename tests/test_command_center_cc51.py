@@ -154,10 +154,10 @@ def test_salvage_changes_nothing_in_any_repo_or_tree(tree, capsys, tmp_path):
     ("merged", "running", "", "already present"),
     ("ready", "on-branch", "", "salvage"),
     ("ready", "on-branch", "the owner picks the copy", "needs owner"),
-    ("conflicting", "on-branch", "", "needs owner"),
+    ("conflicting", "on-branch", "", "rebase"),  # CC55: a session's job
     ("uncommitted", "running", "", "needs owner"),
     ("unknown", "running", "", "needs owner"),
-    ("stale", "on-branch", "", "needs owner"),
+    ("stale", "on-branch", "", "salvage"),  # CC55: a session's job
     ("stale", "done", "", "superseded"),
     ("stale", "deployed", "", "superseded"),
     ("stale", "skipped", "", "superseded"),
@@ -198,7 +198,7 @@ def test_an_on_branch_prompt_3_days_idle_is_judged_by_its_branch(tree, capsys, t
     sha = commit_file(wt, "a.py", "a\n", "a", when=OLD)
     add(tree, "Zeta", "R", "on-branch", updated=OLD, commits=f"[{sha[:9]}]")
     r = row_of(salvage_json(capsys), "zeta/R")
-    assert (r["kind"], r["bucket"], r["outcome"]) == ("on-branch", "stale", "needs owner")
+    assert (r["kind"], r["bucket"], r["outcome"]) == ("on-branch", "stale", "salvage")  # CC55
     assert r["age_days"] == 10
 
 
@@ -295,4 +295,5 @@ def test_a_bare_branch_needing_the_owner_is_named_in_the_next_step(tree, capsys)
     git(tree, "checkout", "-q", "main")
     add(tree, "Zeta", "R", "on-branch", updated=OLD)
     r = row_of(salvage_json(capsys), "zeta/R")
-    assert r["outcome"] == "needs owner" and "zeta-r-left" in r["next"] and "ask the owner" not in r["next"]
+    # CC55: a clean stale branch is a session's to land (salvage), named so the session finds it
+    assert r["outcome"] == "salvage" and "zeta-r-left" in r["next"] and "ask the owner" not in r["next"]

@@ -681,6 +681,8 @@ def summary_lines(rows: list[dict[str, Any]], stamp: str, w: int) -> list[str]:
 
 def status_lines(d: dict[str, Any], repo: str, stamp: str, w: int) -> list[str]:
     """CC48 Do 5: one project in full. The run lines are absolute and never clipped (CC45)."""
+    import prompt_plan as pp
+
     s = {"repo": repo}
     stages = " · ".join(f"{d['stages'].get(k, 0)} {word}" for k, word in STATUS_STAGES if d["stages"].get(k))
     out = [f"{d['module']} · {stamp} · {bar(d['finished'], d['total'])} {d['finished']}/{d['total']} done"
@@ -703,7 +705,11 @@ def status_lines(d: dict[str, Any], repo: str, stamp: str, w: int) -> list[str]:
         out.append("  none")
     out += ["", "Run next"]
     for r in d["run_next"]:
-        out.append(f"  {r['ref']:<22}{fit(r['title'] or '', 90)}")
+        if r.get("land"):  # CC55 Do 5: finish before start
+            when = age(r["age_s"]) if r.get("age_s") is not None else "?"
+            out.append(f"  {r['ref']:<22}land it ({when} on a branch, no session): {fit(r['title'] or '', 70)}")
+        else:
+            out.append(f"  {r['ref']:<22}{fit(r['title'] or '', 90)}")
         out.append(run_line(s, r["rel"]))
     if not d["run_next"]:
         out.append("  nothing can start now (Held back says why)")
@@ -722,7 +728,8 @@ def status_lines(d: dict[str, Any], repo: str, stamp: str, w: int) -> list[str]:
         when = age(r["age_s"]) if r.get("age_s") is not None else "?"
         rank = r.get("rank") if r.get("rank") != "owner" else ""  # the stage says owner already
         tail = " · ".join(x for x in (r.get("request"), rank, r.get("owner_item") and fit(r["owner_item"], 120)) if x)
-        out.append(f"  {r['ref']:<22}{r['stage']:<15}{when:>5}" + (f"  {tail}" if tail else ""))
+        late = "⚠" if pp.is_late(r["stage"], r.get("age_s")) else ""  # CC55 Do 6
+        out.append(f"  {r['ref']:<22}{r['stage']:<15}{when:>5}{late}" + (f"  {tail}" if tail else ""))
     if not d["waiting"]:
         out.append("  none")
     return wrapped(out, w)
