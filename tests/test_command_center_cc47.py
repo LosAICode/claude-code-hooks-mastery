@@ -22,9 +22,16 @@ OK_PROBE = "import sys\nprint('checks ok')\nsys.exit(0)\n"
 CHROME_OK = "import ux_walk\nsb = ux_walk.load_sandboxed_browser()  # sandboxed_browser drops to neurogen-render\n" \
             "from playwright.sync_api import sync_playwright\n"
 
+# CC54: a probe that imports build_app writes its own rows, so it needs the vault's DATABASE_URL; it prints the
+# eventlet switch the runner gives it. One that only names build_app in its docstring talks HTTP and stays out.
+DB_PROBE = "import os\nprint('skip=' + str(os.environ.get('NEUROGEN_SKIP_EVENTLET_MONKEYPATCH')))\n\n\n" \
+           "def main():\n    from channel_listeners_server import build_app\n    return build_app()\n"
+DOC_PROBE = '"""Rows come from build_app() in the minter (build_app, never the factory)."""\n' + OK_PROBE
+NOW_TS = datetime.fromisoformat(NOW).timestamp()
+
 
 def view():
-    return cc.View(cc.load_config(), datetime.fromisoformat(NOW).timestamp())
+    return cc.View(cc.load_config(), NOW_TS)
 
 
 def meta_of(box, rel):
@@ -71,6 +78,10 @@ def probes(box, tmp_path, monkeypatch):
     (b / "boot_probe.py").write_text("from app import create_app\n")
     (box / "scripts" / "evil.py").write_text(OK_PROBE)
     (b / "link_probe.py").symlink_to(box / "scripts" / "evil.py")
+    live = box / "tests" / "live_probes"
+    live.mkdir(parents=True)
+    (live / "db_probe.py").write_text(DB_PROBE)
+    (b / "doc_probe.py").write_text(DOC_PROBE)
     cfg = json.loads(open(os.environ["SESSION_TRACKER_CONFIG"]).read())
     cfg["prompts"]["proof_cmd"] = {"log_root": str(tmp_path / "proof-logs"), "lock": str(tmp_path / "proof.lock"),
                                    "walk_lock": str(tmp_path / "walk.lock"), "python": sys.executable,
@@ -88,6 +99,45 @@ def deployed(box, rel=P1, sid=GONE, **meta):
          "proof_account": "\"322\"", **meta}
     write_prompt(box, rel.split("docs/Prompts/", 1)[1], {k: v for k, v in m.items() if v is not None})
     return rel
+
+
+# --- CC54: a DB-writing probe runs under the vault -------------------------------------------------------------------
+
+
+def test_validate_runs_a_probe_that_imports_build_app_under_the_vault(box, probes):
+    got = pf.validate("tests/live_probes/db_probe.py --owner 321", "", box, probes["opt"])
+    assert got["argv"] == [probes["opt"]["vault"], sys.executable, "tests/live_probes/db_probe.py", "--owner", "321"]
+    assert got["vault"] is True
+
+
+@pytest.mark.parametrize("script", ["tests/browser/ok_probe.py", "tests/browser/doc_probe.py"])
+def test_validate_keeps_an_http_probe_out_of_the_vault(box, probes, script):
+    got = pf.validate(script, "", box, probes["opt"])
+    assert got["argv"] == [sys.executable, script] and got["vault"] is False
+
+
+def test_run_proofs_spawns_a_db_probe_under_the_vault(box, probes):
+    rel = deployed(box, proof_cmd="\"tests/live_probes/db_probe.py --owner 321\"", proof_account=None)
+    spawn = Spawn()
+    assert cc.run_proofs(view(), [rel], True, umap={}, usage=Usage(), spawn_fn=spawn) == 0
+    assert spawn.calls[0]["argv"][:3] == [probes["opt"]["vault"], sys.executable, "tests/live_probes/db_probe.py"]
+
+
+def test_the_real_spawn_gives_only_the_vault_probe_the_eventlet_switch(box, probes, fakebin, monkeypatch):
+    monkeypatch.delenv("NEUROGEN_SKIP_EVENTLET_MONKEYPATCH", raising=False)
+    vault = fakebin / "vault_exec.sh"  # /dev/shm: /tmp is noexec
+    vault.write_text("#!/bin/sh\necho vault-ran\nexec \"$@\"\n")
+    vault.chmod(0o755)
+    (box / "tests/browser/env_probe.py").write_text(DB_PROBE.split("\n\n\n")[0] + "\n")
+    opt = {**probes["opt"], "vault": str(vault)}
+    logs = {}
+    for name, cmd in (("db", "tests/live_probes/db_probe.py"), ("http", "tests/browser/env_probe.py")):
+        got = pf.run_one(cmd, None, module="ops", ident=f"CC54-{name}", repo=str(box), opt=opt, now=NOW_TS,
+                         usage=Usage(), guards=lambda: [])
+        assert got["verdict"] == "pass", got
+        logs[name] = open(got["log"]).read()
+    assert "vault-ran" in logs["db"] and "skip=1" in logs["db"]
+    assert "vault-ran" not in logs["http"] and "skip=None" in logs["http"]
 
 
 # --- Do 1: the allowlist ---------------------------------------------------------------------------------------------
