@@ -2925,8 +2925,8 @@
   "severity": ""
  },
  "blueprints/features/magnus_api.py::internal_record_migration_applied::/api/magnus/internal/deployments/<deployment_id>/migration-applied::MagnusDeployment::2": {
-  "by": "review-b1-magnus-api",
-  "class": "GAP",
+  "by": "permissions-p1-magnus",
+  "class": "OK",
   "probe": {
    "fixed": "401 (same as a random uuid)",
    "item": "MagnusDeployment id of another account; header X-Magnus-Deploy-Token: bogus; body {}",
@@ -2936,12 +2936,12 @@
    "safe": true,
    "url": "/api/magnus/internal/deployments/<deployment_id>/migration-applied"
   },
-  "reason": "unknown deployment id -> 404, known id + bad token -> 401 (magnus_api.py:7796-7802): unauthenticated existence oracle on uuid4 ids [severity P1 per the P1 scale: unauthenticated cross-account existence/metadata]",
-  "severity": "P1"
+  "reason": "fixed by a99f002b4 (Permissions P1-Magnus OF-12): an unknown deployment id answers 401 like a bad token, so no existence oracle; tests/test_permissions_p1_magnus_owner_filters.py::test_migration_applied_unknown_id_and_bad_token_answer_the_same",
+  "severity": ""
  },
  "blueprints/features/magnus_api.py::invoke_magnus_api::/api/magnus/invoke::AgentFeedItem::1": {
-  "by": "review-b1-magnus-api",
-  "class": "GAP",
+  "by": "permissions-p1-magnus",
+  "class": "OK",
   "probe": {
    "fixed": "400/404, or feed_item_id ignored (reply lands in the caller's own new thread)",
    "item": "AgentFeedItem id (thread root) owned by another account, sent as body feed_item_id with a 'request'",
@@ -2951,8 +2951,8 @@
    "safe": false,
    "url": "/api/magnus/invoke"
   },
-  "reason": "body feed_item_id passed unchecked (magnus_api.py:2318): build posts replies under another's thread, bumps thread_count, sweeps it (agent_feed_service.py:377; magnus_llm.py:3752,3761)",
-  "severity": "P0"
+  "reason": "fixed by a99f002b4 (Permissions P1-Magnus OF-1): a body feed_item_id the caller cannot see (other account, or an org they are not an active member of) answers 404 like a missing id; create_feed_item(parent_id) refuses an unseen parent; the build sweep is scoped by user_id; tests/test_permissions_p1_magnus_owner_filters.py::test_invoke_refuses_another_accounts_feed_item_like_a_missing_one",
+  "severity": ""
  },
  "blueprints/features/magnus_api.py::invoke_magnus_api::/api/magnus/invoke::TenantUser::1": {
   "by": "review-b1-magnus-api",
@@ -3099,9 +3099,15 @@
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit::/p/<project_slug>/submit::MagnusDeployment::4": {
-  "by": "review-b1-magnus-api",
+  "by": "permissions-p1-magnus",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "public lead form (3/min); project from slug/referer/site host, cross-project refusal (magnus_api.py:5560); writes scoped user_id=project.user_id (5766)",
+  "reason": "public lead form: _project_is_live (Permissions P1-Magnus a99f002b4) checks the already-resolved project has an ACTIVE deployment (filter project_id=project.id); returns a bool, exposes nothing",
+  "severity": ""
+ },
+ "blueprints/features/magnus_api.py::project_form_submit::/p/<project_slug>/submit::MagnusDeployment::5": {
+  "by": "permissions-p1-magnus",
+  "class": "PUBLIC-BY-DESIGN",
+  "reason": "public lead form: Referer /d/<subdomain>/ resolves only an ACTIVE deployment and its non-deleted project (U8227-05); was ::4 before _project_is_live shifted the index (P1-Magnus)",
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit::/p/<project_slug>/submit::MagnusProject::1": {
@@ -3123,8 +3129,8 @@
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit::/p/<project_slug>/submit::MagnusProject::4": {
-  "by": "review-b1-magnus-api",
-  "class": "GAP",
+  "by": "permissions-p1-magnus",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "never-published, never-deployed MagnusProject id of another account; body {project_id, email:*@neurogen.invalid}",
@@ -3134,8 +3140,8 @@
    "safe": false,
    "url": "/p/submit"
   },
-  "reason": "body project_id accepts ANY non-deleted project, never published or deployed too (magnus_api.py:5401-5404): leads/autoresponder for a draft; uuid4 ids",
-  "severity": "P3"
+  "reason": "fixed by a99f002b4 (Permissions P1-Magnus OF-15): a body project_id resolves only a live project (published slug, ACTIVE deployment or published session; org not off) via _project_is_live; a draft resolves nothing; tests/test_permissions_p1_magnus_owner_filters.py::test_body_project_id_of_a_draft_does_not_resolve",
+  "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit::/p/<project_slug>/submit::MagnusProject::5": {
   "by": "review-b1-magnus-api",
@@ -3159,6 +3165,12 @@
   "by": "review-b1-magnus-api",
   "class": "PUBLIC-BY-DESIGN",
   "reason": "public lead form (3/min); project from slug/referer/site host, cross-project refusal (magnus_api.py:5560); writes scoped user_id=project.user_id (5766)",
+  "severity": ""
+ },
+ "blueprints/features/magnus_api.py::project_form_submit::/p/<project_slug>/submit::MagnusSession::2": {
+  "by": "permissions-p1-magnus",
+  "class": "PUBLIC-BY-DESIGN",
+  "reason": "public lead form: _project_is_live (Permissions P1-Magnus a99f002b4) checks the already-resolved project has a published session (filter project_id=project.id); returns a bool, exposes nothing",
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::Contact::1": {
@@ -3186,9 +3198,15 @@
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::MagnusDeployment::4": {
-  "by": "review-b1-magnus-api",
+  "by": "permissions-p1-magnus",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "public lead form; _resolve_published_project (magnus_api.py:5392) + expiry/org-off (5657); contacts scoped user_id=project.user_id (5766)",
+  "reason": "public lead form: _project_is_live (Permissions P1-Magnus a99f002b4) checks the already-resolved project has an ACTIVE deployment (filter project_id=project.id); returns a bool, exposes nothing",
+  "severity": ""
+ },
+ "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::MagnusDeployment::5": {
+  "by": "permissions-p1-magnus",
+  "class": "PUBLIC-BY-DESIGN",
+  "reason": "public lead form: Referer /d/<subdomain>/ resolves only an ACTIVE deployment and its non-deleted project (U8227-05); was ::4 before _project_is_live shifted the index (P1-Magnus)",
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::MagnusProject::1": {
@@ -3210,8 +3228,8 @@
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::MagnusProject::4": {
-  "by": "review-b1-magnus-api",
-  "class": "GAP",
+  "by": "permissions-p1-magnus",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "never-published, never-deployed MagnusProject id of another account; body {project_id, email:*@neurogen.invalid}",
@@ -3221,8 +3239,8 @@
    "safe": false,
    "url": "/p/submit"
   },
-  "reason": "body project_id accepts ANY non-deleted project, never published or deployed too (magnus_api.py:5401-5404): leads/autoresponder for a draft; uuid4 ids",
-  "severity": "P3"
+  "reason": "fixed by a99f002b4 (Permissions P1-Magnus OF-15): a body project_id resolves only a live project (published slug, ACTIVE deployment or published session; org not off) via _project_is_live; a draft resolves nothing; tests/test_permissions_p1_magnus_owner_filters.py::test_body_project_id_of_a_draft_does_not_resolve",
+  "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::MagnusProject::5": {
   "by": "review-b1-magnus-api",
@@ -3255,9 +3273,9 @@
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_form_submit_slugless::/p/submit::MagnusSession::2": {
-  "by": "review-b1-magnus-api",
+  "by": "permissions-p1-magnus",
   "class": "PUBLIC-BY-DESIGN",
-  "reason": "public lead form; _resolve_published_project (magnus_api.py:5392) + expiry/org-off (5657); contacts scoped user_id=project.user_id (5766)",
+  "reason": "public lead form: _project_is_live (Permissions P1-Magnus a99f002b4) checks the already-resolved project has a published session (filter project_id=project.id); returns a bool, exposes nothing",
   "severity": ""
  },
  "blueprints/features/magnus_api.py::project_llms_txt::/p/<project_slug>/llms.txt::MagnusProject::1": {
@@ -4167,8 +4185,8 @@
   "severity": ""
  },
  "blueprints/features/magnus_project_api.py::github_webhook_receive::/api/magnus/github/webhook/receive::MagnusDeployment::2": {
-  "by": "review-b2-magnus-project",
-  "class": "GAP",
+  "by": "permissions-p1-magnus",
+  "class": "OK",
   "probe": {
    "fixed": "200 with no project_id in results",
    "item": "repo full_name of a GitHub-linked deployment (two-way sync on) owned by 318/322; headers X-GitHub-Event: push, X-Hub-Signature-256: sha256=00; body {repository:{full_name}, ref:'refs/heads/<branch>', commits:[{message:'x'}]}",
@@ -4178,12 +4196,12 @@
    "safe": true,
    "url": "/api/magnus/github/webhook/receive"
   },
-  "reason": "Unsigned push: signature_mismatch result echoes dep.project_id to unauthenticated caller per repo full_name (magnus_github_export_service.py:858); .all() scan :839 [severity P1 per the P1 scale: unauthenticated cross-account existence/metadata]",
-  "severity": "P1"
+  "reason": "fixed by a99f002b4 (Permissions P1-Magnus OF-13): an unsigned push gets one generic result with no project_id; the .all() deployment scan is gone; tests/test_permissions_p1_magnus_owner_filters.py::test_unsigned_push_gets_no_project_ids_back, test_webhook_push_never_scans_every_deployment",
+  "severity": ""
  },
  "blueprints/features/magnus_project_api.py::github_webhook_receive::/api/magnus/github/webhook/receive::MagnusDeployment::3": {
-  "by": "review-b2-magnus-project",
-  "class": "GAP",
+  "by": "permissions-p1-magnus",
+  "class": "OK",
   "probe": {
    "fixed": "200 with no project_id in results",
    "item": "repo full_name of a GitHub-linked deployment (two-way sync on) owned by 318/322; headers X-GitHub-Event: push, X-Hub-Signature-256: sha256=00; body {repository:{full_name}, ref:'refs/heads/<branch>', commits:[{message:'x'}]}",
@@ -4193,8 +4211,8 @@
    "safe": true,
    "url": "/api/magnus/github/webhook/receive"
   },
-  "reason": "Unsigned push: signature_mismatch result echoes dep.project_id to unauthenticated caller per repo full_name (magnus_github_export_service.py:858); .all() scan :839 [severity P1 per the P1 scale: unauthenticated cross-account existence/metadata]",
-  "severity": "P1"
+  "reason": "fixed by a99f002b4 (Permissions P1-Magnus OF-13): an unsigned push gets one generic result with no project_id; the .all() deployment scan is gone; tests/test_permissions_p1_magnus_owner_filters.py::test_unsigned_push_gets_no_project_ids_back, test_webhook_push_never_scans_every_deployment",
+  "severity": ""
  },
  "blueprints/features/magnus_project_api.py::github_webhook_receive::/api/magnus/github/webhook/receive::MagnusProject::1": {
   "by": "review-b2-magnus-project",
