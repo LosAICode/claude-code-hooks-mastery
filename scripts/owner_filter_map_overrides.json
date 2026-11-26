@@ -504,10 +504,10 @@
   "severity": ""
  },
  "blueprints/features/ab_testing.py::add_variant::/api/experiments/<experiment_id>/variants::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -515,14 +515,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/variants"
   },
-  "reason": "ab_testing.py:591/596-597: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::add_variant::/api/experiments/<experiment_id>/variants::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -530,14 +530,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/variants"
   },
-  "reason": "ab_testing.py:591/596-597: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::create_experiment::/api/assistant/<assistant_id>/experiments::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -545,14 +545,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments"
   },
-  "reason": "get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::delete_experiment::/api/assistant/<assistant_id>/experiments/<experiment_id>::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "DELETE",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -560,14 +560,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments/<any-uuid>"
   },
-  "reason": "get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::delete_experiment::/api/assistant/<assistant_id>/experiments/<experiment_id>::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "DELETE",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -575,14 +575,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments/<any-uuid>"
   },
-  "reason": "load itself scoped to the guarded assistant, but the route answers via get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::delete_variant::/api/experiments/<experiment_id>/variants/<variant_id>::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "DELETE",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -590,14 +590,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/variants/<any-uuid>"
   },
-  "reason": "ab_testing.py:718/723-724: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::delete_variant::/api/experiments/<experiment_id>/variants/<variant_id>::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "DELETE",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -605,14 +605,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/variants/<any-uuid>"
   },
-  "reason": "ab_testing.py:718/723-724: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::get_experiment::/api/assistant/<assistant_id>/experiments/<experiment_id>::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "GET",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -620,14 +620,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments/<any-uuid>"
   },
-  "reason": "get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::get_experiment::/api/assistant/<assistant_id>/experiments/<experiment_id>::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "GET",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -635,14 +635,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments/<any-uuid>"
   },
-  "reason": "load itself scoped to the guarded assistant, but the route answers via get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::list_experiments::/api/assistant/<assistant_id>/experiments::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "GET",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -650,14 +650,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments"
   },
-  "reason": "get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::list_experiments::/api/assistant/<assistant_id>/experiments::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "GET",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -665,14 +665,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments"
   },
-  "reason": "load itself scoped to the guarded assistant, but the route answers via get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::pause_experiment::/api/experiments/<experiment_id>/pause::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -680,14 +680,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/pause"
   },
-  "reason": "ab_testing.py:456/461-462: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::pause_experiment::/api/experiments/<experiment_id>/pause::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -695,14 +695,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/pause"
   },
-  "reason": "ab_testing.py:456/461-462: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::start_experiment::/api/experiments/<experiment_id>/start::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -710,14 +710,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/start"
   },
-  "reason": "ab_testing.py:388/394-395: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::start_experiment::/api/experiments/<experiment_id>/start::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -725,14 +725,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/start"
   },
-  "reason": "ab_testing.py:388/394-395: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::stop_experiment::/api/experiments/<experiment_id>/stop::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -740,14 +740,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/stop"
   },
-  "reason": "ab_testing.py:489/494-495: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::stop_experiment::/api/experiments/<experiment_id>/stop::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "POST",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -755,14 +755,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/stop"
   },
-  "reason": "ab_testing.py:489/494-495: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::update_experiment::/api/assistant/<assistant_id>/experiments/<experiment_id>::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "PUT",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -770,14 +770,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments/<any-uuid>"
   },
-  "reason": "get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::update_experiment::/api/assistant/<assistant_id>/experiments/<experiment_id>::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (assistant_id) owned by account 318/322",
    "method": "PUT",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -785,14 +785,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/experiments/<any-uuid>"
   },
-  "reason": "load itself scoped to the guarded assistant, but the route answers via get_assistant_or_404 ab_testing.py:50-54 answers 404 missing / 403 \"Access denied\" not owned (M15-15 oracle on assistant ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::update_variant::/api/experiments/<experiment_id>/variants/<variant_id>::AIAssistant::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "PUT",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -800,14 +800,14 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/variants/<any-uuid>"
   },
-  "reason": "ab_testing.py:649/654-655: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/ab_testing.py::update_variant::/api/experiments/<experiment_id>/variants/<variant_id>::PromptExperiment::1": {
-  "by": "review-b4-assistant-chat",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "PromptExperiment (experiment_id) on an assistant of account 318/322",
    "method": "PUT",
    "note": "today 403 \"Access denied\" vs 404 for an unknown id; refused before any write. 321 must pass gate_blueprint(ab_testing) (professional+, ab_testing.py:41) or the tier gate answers 403 first (body has \"module\"); id is a UUID",
@@ -815,8 +815,8 @@
    "safe": true,
    "url": "/api/experiments/<experiment_id>/variants/<any-uuid>"
   },
-  "reason": "ab_testing.py:649/654-655: experiment by id, 404 missing then owner compare answers 403 (M15-15 oracle on experiment ids)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): ab_testing get_assistant_or_404 / _experiment_or_404 goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/academic_search.py::academic_download_paper::/api/academic/download/<path:id>::(path)::1": {
   "by": "review-b8-integrations-files",
@@ -1785,10 +1785,10 @@
   "severity": ""
  },
  "blueprints/features/flow_builder.py::compile_flow_endpoint::/api/assistant/<assistant_id>/flows/<flow_id>/compile::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1796,14 +1796,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::compile_flow_endpoint::/api/assistant/<assistant_id>/flows/<flow_id>/compile::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1811,14 +1811,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::create_flow::/api/assistant/<assistant_id>/flows::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1826,14 +1826,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58; create_flow",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::create_flow::/api/assistant/<assistant_id>/flows::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1841,14 +1841,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::delete_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1856,14 +1856,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::delete_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1871,8 +1871,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::get_execution::/api/assistant/flows/execution/<execution_id>::AIAssistant::1": {
   "by": "review-b6-agents-flow",
@@ -1887,10 +1887,10 @@
   "severity": ""
  },
  "blueprints/features/flow_builder.py::get_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1898,14 +1898,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::get_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1913,14 +1913,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::get_flow_analytics::/api/assistant/<assistant_id>/flows/<flow_id>/analytics::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1928,14 +1928,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::get_flow_analytics::/api/assistant/<assistant_id>/flows/<flow_id>/analytics::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1943,14 +1943,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::get_flow_heatmap::/api/assistant/<assistant_id>/flows/<flow_id>/heatmap::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1958,14 +1958,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::get_flow_heatmap::/api/assistant/<assistant_id>/flows/<flow_id>/heatmap::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1973,14 +1973,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::list_flows::/api/assistant/<assistant_id>/flows::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -1988,14 +1988,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::list_flows::/api/assistant/<assistant_id>/flows::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2003,14 +2003,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::list_versions::/api/assistant/<assistant_id>/flows/<flow_id>/versions::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2018,14 +2018,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::list_versions::/api/assistant/<assistant_id>/flows/<flow_id>/versions::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2033,14 +2033,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::list_versions::/api/assistant/<assistant_id>/flows/<flow_id>/versions::FlowVersion::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2048,14 +2048,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::restore_version::/api/assistant/<assistant_id>/flows/<flow_id>/versions/<int:version>/restore::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2063,14 +2063,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::restore_version::/api/assistant/<assistant_id>/flows/<flow_id>/versions/<int:version>/restore::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2078,14 +2078,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::restore_version::/api/assistant/<assistant_id>/flows/<flow_id>/versions/<int:version>/restore::FlowVersion::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2093,14 +2093,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::start_execution::/api/assistant/flows/<flow_id>/execute::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AssistantFlow (UUID) of an assistant owned by 318/322",
    "method": "POST",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404). Send an empty JSON body {}: the 403 comes before the body check (flow_builder.py:869-876), so nothing is written.",
@@ -2108,14 +2108,14 @@
    "safe": true,
    "url": "/api/assistant/flows/<flow_id>/execute"
   },
-  "reason": "start_execution: flow by id, then get_assistant_or_404 returns 403 for another account flow vs 404 missing flow_builder.py:866-871 (flow-id oracle)",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::start_execution::/api/assistant/flows/<flow_id>/execute::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AssistantFlow (UUID) of an assistant owned by 318/322",
    "method": "POST",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404). Send an empty JSON body {}: the 403 comes before the body check (flow_builder.py:869-876), so nothing is written.",
@@ -2123,8 +2123,8 @@
    "safe": true,
    "url": "/api/assistant/flows/<flow_id>/execute"
   },
-  "reason": "start_execution: AssistantFlow by id then get_assistant_or_404 403 for another account flow vs 404 missing flow_builder.py:866-871",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::step_execution::/api/assistant/flows/execution/<execution_id>/step::AIAssistant::1": {
   "by": "review-b6-agents-flow",
@@ -2139,10 +2139,10 @@
   "severity": ""
  },
  "blueprints/features/flow_builder.py::test_flow::/api/assistant/<assistant_id>/flows/<flow_id>/test::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2150,14 +2150,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::test_flow::/api/assistant/<assistant_id>/flows/<flow_id>/test::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2165,14 +2165,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::update_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2180,14 +2180,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::update_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2195,14 +2195,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::update_flow::/api/assistant/<assistant_id>/flows/<flow_id>::AssistantFlow::2": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2210,14 +2210,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::validate_flow_endpoint::/api/assistant/<assistant_id>/flows/<flow_id>/validate::AIAssistant::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2225,14 +2225,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "get_assistant_or_404 answers 403 Access denied for another account assistant vs 404 missing (M15-15 oracle) flow_builder.py:52-58",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/flow_builder.py::validate_flow_endpoint::/api/assistant/<assistant_id>/flows/<flow_id>/validate::AssistantFlow::1": {
-  "by": "review-b6-agents-flow",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (UUID) owned by 318/322",
    "method": "GET",
    "note": "flow_builder is professional+ (gate_blueprint flow_builder.py:38): 321 must pass the tier gate or it 403s before the oracle. Compare with a random UUID (404).",
@@ -2240,8 +2240,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/flows"
   },
-  "reason": "flow query keyed on assistant_id, reached only after get_assistant_or_404 which answers 403 vs 404 (M15-15 oracle) flow_builder.py:52-58; row itself scoped by assistant",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): flow_builder get_assistant_or_404 (start_execution loads the flow then the owned assistant) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/funnel_api.py::clone_funnel::/api/funnels/<funnel_id>/clone::Funnel::1": {
   "by": "review-b3-funnel-public",
@@ -2634,10 +2634,10 @@
   "severity": ""
  },
  "blueprints/features/inline_auth_api.py::preflight_check::/api/inline-auth/preflight/<assistant_id>::AIAssistant::1": {
-  "by": "review-b7-auth-core-billing",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) owned by another account",
    "method": "GET",
    "note": "compare with a random uuid (404 today); a foreign id gives 403 today",
@@ -2645,8 +2645,8 @@
    "safe": true,
    "url": "/api/inline-auth/preflight/<assistant_id>"
   },
-  "reason": "Existence oracle: get(assistant_id) answers 404 when missing but 403 \"Not authorized\" when owned by another (inline_auth_api.py:249-255); ids are UUID4 so needs a known id",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): inline-auth preflight (no admin bypass) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/inline_auth_api.py::save_api_key::/api/inline-auth/apikey/save::AIAssistant::1": {
   "by": "review-b7-auth-core-billing",
@@ -6165,10 +6165,10 @@
   "severity": "P1"
  },
  "blueprints/features/webhook_hub.py::create_integration::/api/assistant/<assistant_id>/integrations::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "POST",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6176,14 +6176,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/integrations"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::create_webhook::/api/assistant/<assistant_id>/webhooks::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "POST",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6191,8 +6191,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::create_webhook::/api/assistant/<assistant_id>/webhooks::Webhook::1": {
   "by": "review-b8-integrations-files",
@@ -6201,10 +6201,10 @@
   "severity": ""
  },
  "blueprints/features/webhook_hub.py::delete_integration::/api/assistant/<assistant_id>/integrations/<integration_id>::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "DELETE",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6212,14 +6212,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/integrations/<integration_id>"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::delete_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "DELETE",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6227,8 +6227,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks/<webhook_id>"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::delete_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>::Webhook::1": {
   "by": "review-b8-integrations-files",
@@ -6237,10 +6237,10 @@
   "severity": ""
  },
  "blueprints/features/webhook_hub.py::get_integration::/api/assistant/<assistant_id>/integrations/<integration_id>::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "GET",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6248,14 +6248,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/integrations/<integration_id>"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::get_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "GET",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6263,8 +6263,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks/<webhook_id>"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::get_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>::Webhook::1": {
   "by": "review-b8-integrations-files",
@@ -6273,10 +6273,10 @@
   "severity": ""
  },
  "blueprints/features/webhook_hub.py::get_webhook_logs::/api/assistant/<assistant_id>/webhooks/<webhook_id>/logs::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "GET",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6284,8 +6284,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks/<webhook_id>/logs"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::get_webhook_logs::/api/assistant/<assistant_id>/webhooks/<webhook_id>/logs::Webhook::1": {
   "by": "review-b8-integrations-files",
@@ -6300,10 +6300,10 @@
   "severity": ""
  },
  "blueprints/features/webhook_hub.py::list_integrations::/api/assistant/<assistant_id>/integrations::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "GET",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6311,14 +6311,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/integrations"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::list_webhooks::/api/assistant/<assistant_id>/webhooks::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "GET",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6326,8 +6326,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::list_webhooks::/api/assistant/<assistant_id>/webhooks::Webhook::1": {
   "by": "review-b8-integrations-files",
@@ -6342,10 +6342,10 @@
   "severity": ""
  },
  "blueprints/features/webhook_hub.py::test_integration::/api/assistant/<assistant_id>/integrations/<integration_id>/test::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "POST",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6353,14 +6353,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/integrations/<integration_id>/test"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::test_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>/test::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "POST",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6368,8 +6368,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks/<webhook_id>/test"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::test_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>/test::Webhook::1": {
   "by": "review-b8-integrations-files",
@@ -6378,10 +6378,10 @@
   "severity": ""
  },
  "blueprints/features/webhook_hub.py::update_integration::/api/assistant/<assistant_id>/integrations/<integration_id>::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "PUT",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6389,14 +6389,14 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/integrations/<integration_id>"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::update_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>::AIAssistant::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-assistants",
+  "class": "OK",
   "probe": {
-   "fixed": "404",
+   "fixed": "404 (same as a random id)",
    "item": "AIAssistant (uuid) of another account",
    "method": "PUT",
    "note": "current 403 (non-admin caller). GET /api/assistant/<id>/webhooks proves the shared helper; prefer it over write/test/delete",
@@ -6404,8 +6404,8 @@
    "safe": true,
    "url": "/api/assistant/<assistant_id>/webhooks/<webhook_id>"
   },
-  "reason": "webhook_hub.py:320-324 get_assistant_or_404: missing -> 404, another's assistant -> 403 (oracle M15-15). Assistant ids uuid4, widgets use public_token: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 5d41da0dd (Permissions P1-Assistants #1080): webhook_hub get_assistant_or_404 (admin reads only, M08-11 kept) goes through services/assistant_scope.owned_assistant_or_404, creator-only in the query; another account's id answers 404 like a missing id; tests/test_permissions_p1_assistants_404_2026_11_15.py",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::update_webhook::/api/assistant/<assistant_id>/webhooks/<webhook_id>::Webhook::1": {
   "by": "review-b8-integrations-files",
