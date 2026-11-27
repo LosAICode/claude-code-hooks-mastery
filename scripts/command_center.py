@@ -4758,6 +4758,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     pk.add_argument("path", help="the worktree")
     pk.add_argument("--archive", action="store_true", help="do it: patch file, scratch check, remove worktree, -D branch")
     pk.add_argument("--owner", metavar="QUOTE", help="with --archive: the owner's words for it in this session (CC42)")
+    sub.add_parser("next-cache", help="CC56: rewrite <tracker>/next.json (the status line's next: segment) and push "
+                                      "each new owner change once (cron every 10 min, deploy windows, the night)")
     sub.add_parser("slots", help="CCLOAD: slot holders and waiters, load, memory pressure, swap (slots.py status)")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
@@ -4936,6 +4938,8 @@ def _main(argv: list[str] | None = None) -> int:
     rc = _dispatch(View(cfg, now, all_sessions=bool(getattr(args, "all", False))), args)
     if refreshes(args):  # CC35: bounded like every tail step; a slow page never holds a write's exit
         tail_step("page", lambda: refresh_html(cfg, now if args.now else time.time()) or True, say_done=False)
+        if os.environ.get("CC_NEXT_CACHE") != "0":  # CC56 (the tests set 0: conftest)
+            tail_step("next", lambda: refresh_next(cfg, now if args.now else time.time()) or True, say_done=False)
     return rc
 
 
@@ -4972,7 +4976,26 @@ def refresh_html(cfg: dict[str, Any], now: float) -> Path | None:
         return None
 
 
+def refresh_next(cfg: dict[str, Any], now: float) -> Path | None:
+    """CC56: rewrite ``<tracker>/next.json`` and push each new owner change once (``prompt_next``). A failure says so
+    on stderr and never changes the command's exit code (the cache is a view, like the page)."""
+    import prompt_next as pn
+
+    try:
+        path, sent = pn.refresh(cfg, now)
+    except Exception as e:  # noqa: BLE001
+        print(f"next.json not rewritten: {e}", file=sys.stderr)
+        return None
+    for key, where in sent:
+        print(f"pushed {key} ({where})", file=sys.stderr)
+    return path
+
+
 def _dispatch(view: View, args: argparse.Namespace) -> int:
+    if args.cmd == "next-cache":
+        out = refresh_next(view.cfg, view.now)
+        print(out if out else "next.json not rewritten (see stderr)")
+        return 0 if out else 1
     if args.cmd == "set":
         return cmd_set(view, args)
     if args.cmd == "sort":

@@ -8,12 +8,17 @@
 
 """
 Status Line v6 - Context Window Usage
-Display: [Model] # [###---] | 42.5% used | ~115k left | session_id
-Visual progress indicator with percentage and session ID
+Display: [Model] # [###---] | 42.5% used | ~115k left | session_id | next: <prompt> · N proofs owed · deploy HH:MM OK
+Visual progress indicator with percentage and session ID; the next: segment (CC56) reads <tracker>/next.json only
+(written by command_center.py), never git and never command_center itself, so a render stays fast.
 """
 
 import json
+import os
 import sys
+import time
+from datetime import datetime
+from pathlib import Path
 
 try:
     from dotenv import load_dotenv
@@ -71,7 +76,42 @@ def format_tokens(tokens):
         return f"{tokens / 1000000:.2f}M"
 
 
-def generate_status_line(input_data):
+NEXT_STALE_S = 30 * 60
+NEXT_NAME_MAX = 40
+WINDOW_WORD = {"wait": "WAIT", "failed": "FAILED"}
+
+
+def next_segment(now=None):
+    """CC56: ``next: <prompt> · N proofs owed · deploy HH:MM OK|WAIT|FAILED [· night N red]`` from next.json;
+    ``next: stale`` when it is over 30 min old; "" when there is none or it cannot be read."""
+    now = time.time() if now is None else now
+    path = Path(os.environ.get("SESSION_TRACKER_DIR") or Path.home() / ".claude" / "session-tracker") / "next.json"
+    try:
+        data = json.loads(path.read_text())
+        try:
+            at = datetime.fromisoformat(str(data.get("updated"))).timestamp()
+        except ValueError:
+            at = path.stat().st_mtime
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if now - at > NEXT_STALE_S:
+        return f"{DIM}next: stale{RESET}"
+    name = Path(str(data.get("next"))).stem if data.get("next") else "nothing to claim"
+    if len(name) > NEXT_NAME_MAX:
+        name = name[: NEXT_NAME_MAX - 1] + "…"
+    parts = [f"next: {name}", f"{data.get('proofs_owed', 0)} proofs owed"]
+    deploy = data.get("deploy") or {}
+    last = deploy.get("last") or {}
+    word = WINDOW_WORD.get(str(last.get("result")), "OK")
+    parts.append(f"deploy {deploy['next']} {word}" if deploy.get("next") else "deploy windows off")
+    red = (data.get("night") or {}).get("new_failures")
+    if red:
+        parts.append(f"night {red} red")
+    color = YELLOW if word != "OK" or red else GREEN
+    return f"{color}{' · '.join(parts)}{RESET}"
+
+
+def generate_status_line(input_data, now=None):
     """Generate the context window usage status line."""
     # Get model name
     model_info = input_data.get("model", {})
@@ -110,6 +150,10 @@ def generate_status_line(input_data):
 
     # Session ID (rightmost)
     parts.append(f"{DIM}{session_id}{RESET}")
+
+    nxt = next_segment(now)  # CC56: the live "what's next" (0 tokens: Claude never reads the status line)
+    if nxt:
+        parts.append(nxt)
 
     return " | ".join(parts)
 

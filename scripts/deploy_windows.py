@@ -264,6 +264,14 @@ def write_record(rec: dict[str, Any], record_dir: Path | None = None, report_dir
         fh.write(head + line + "\n")
 
 
+def refresh_next() -> None:
+    """CC56: after a window's record, rewrite next.json (the status line's next:) and push a WAIT/FAILED once."""
+    try:
+        subprocess.run([sys.executable, str(CC), "next-cache"], capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # the cache is a view: the 10-minute cron writes it next
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -277,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     rec = Window(cfg, when, dry_run=args.dry_run).run()
     if not args.dry_run:
         write_record(rec)
+        refresh_next()
     return {"shipped": 0, "nothing": 0, "would ship": 0, "skipped": 0, "wait": 1}.get(rec["result"], 2)
 
 

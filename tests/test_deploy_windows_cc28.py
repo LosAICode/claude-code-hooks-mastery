@@ -133,7 +133,15 @@ def test_failed_run_is_reported_for_the_owner_and_not_rerun(code, launch_rc):
     assert rec["result"] == "failed" and rec["needs"] == "owner" and w.tries == 1
 
 
-def test_main_writes_the_record_and_exits_zero_on_skip(monkeypatch, tmp_path):
+@pytest.fixture(autouse=True)
+def no_next_cache(monkeypatch):
+    """CC56: no test runs the real ``command_center.py next-cache`` (it reads the live tracker); calls are counted."""
+    calls = []
+    monkeypatch.setattr(dw, "refresh_next", lambda: calls.append(1))
+    return calls
+
+
+def test_main_writes_the_record_and_exits_zero_on_skip(monkeypatch, tmp_path, no_next_cache):
     monkeypatch.setattr(dw, "load_config", lambda: {**CFG, "enabled": False})
     monkeypatch.setattr(dw, "RECORD_DIR", tmp_path / "rec")
     monkeypatch.setattr(dw, "REPORT_DIR", tmp_path / "rep")
@@ -142,13 +150,15 @@ def test_main_writes_the_record_and_exits_zero_on_skip(monkeypatch, tmp_path):
     assert dw.main(["run", "--time", "15:00"]) == 0
     assert "window 15:00: **skipped**" in next((tmp_path / "rep").glob("*.md")).read_text()
     assert json.loads(next((tmp_path / "rec").glob("*.json")).read_text())["result"] == "skipped"
+    assert no_next_cache == [1]  # CC56: the record is written, then next.json
 
 
-def test_main_dry_run_writes_nothing(monkeypatch, tmp_path):
+def test_main_dry_run_writes_nothing(monkeypatch, tmp_path, no_next_cache):
     monkeypatch.setattr(dw, "load_config", lambda: {**CFG, "enabled": False})
     monkeypatch.setattr(dw, "write_record", lambda rec: pytest.fail("a dry run wrote a record"))
     monkeypatch.setattr(dw, "lock_held", lambda path: True)  # skip before deploy-ready is read
     assert dw.main(["run", "--dry-run", "--time", "11:00"]) == 0
+    assert no_next_cache == []
 
 
 def test_write_record_appends_one_line_per_window(tmp_path):
