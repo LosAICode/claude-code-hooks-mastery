@@ -15,6 +15,9 @@ Can also start now, Held back and why (`held: crm first` is the project order), 
 `proofs --carry-candidates` lists proven prompts that wait only on an owner item; `set <ref> done --carry "<owner
 item>" --proof "<the proven part>"` closes one and opens its Owner to-do (a session reviews each; never automatic).
 
+`doctor` takes about two minutes on this box (its `audit` call): run it with a 300000 ms Bash timeout, and after
+the output name each FAIL with its `fix:` line (CC57).
+
 Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
 
 ## Only for: deploy-run, deploy-check --apply, hold, unhold, request(s), park
