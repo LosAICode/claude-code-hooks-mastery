@@ -38,6 +38,7 @@ PLACEHOLDER = re.compile(r"/path/to\b|<[^<>\s][^<>]*>")
 FILL_IN = re.compile(r"<[A-Za-z][^<>\n]*>")
 HOOK_FILE = re.compile(r"\$\{?CLAUDE_PROJECT_DIR\}?/([^\s\"']+)")
 ERROR_DAYS = 7
+AUDIT_TIMEOUT_S = 300  # CC57: `audit` takes ~115 s on the command center's box (1000+ prompts)
 NEXT_STALE_S = 30 * 60  # the status line says `next: stale` past this (status_line_v6.NEXT_STALE_S)
 
 
@@ -53,6 +54,8 @@ class Check:
 def _run(cmd: list[str], cwd: Path | str | None = None, timeout: int = 60) -> tuple[int, str, str]:
     try:
         r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:  # CC57: a slow check is not a broken one (124, as timeout(1) says)
+        return 124, "", f"did not finish in {timeout} s"
     except (OSError, subprocess.SubprocessError) as e:
         return 127, "", f"{type(e).__name__}: {e}"
     return r.returncode, r.stdout, r.stderr
@@ -369,9 +372,12 @@ def check_command_center(clone: Path, online: bool, run=_run) -> list[Check]:
                    Check(s, "stalled prompts", "WARN", f"{stalled} stalled, {stale} stale claim(s)",
                          f"{cc_txt} work   (each stalled row with what to do next); stale claims: {cc_txt} tidy"))
 
-    rc, o, e = run([*cc, "audit"], cwd=clone, timeout=120)
+    rc, o, e = run([*cc, "audit"], cwd=clone, timeout=AUDIT_TIMEOUT_S)
     found = [line for line in o.splitlines() if line.strip()]
-    if rc == 0:
+    if rc == 124:  # CC57: audit reads every prompt's git history (about 2 min on the command center's box)
+        out.append(Check(s, "audit", "WARN", f"did not finish in {AUDIT_TIMEOUT_S} s",
+                         f"{cc_txt} audit   (run it alone; it lists each finding)"))
+    elif rc == 0:
         out.append(Check(s, "audit", "PASS", "nothing to report"))
     elif rc == 1:
         out.append(Check(s, "audit", "WARN", f"{len(found)} finding(s); first: {found[0][:160] if found else ''}",
