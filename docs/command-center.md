@@ -8,7 +8,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 
 | Command | What it shows / does | Writes? |
 |---|---|---|
-| `/cc` (`/command-center` is the same) | The landing: header counts, the `Flow:` line, **Needs you** (verify, decisions, waiting sessions, blocked, owner to-dos, MEMORY.md), live sessions, Top 3, modules with work | no |
+| `/cc` (`/command-center` is the same) | The landing: header counts, the `Flow:` line, **Projects** (CC48: one line per project, project order first), **Needs you** (verify, decisions, waiting sessions, blocked, owner to-dos, MEMORY.md), live sessions, Top 3, modules with work | no |
 | `/cc flow [--all] [--module M]` | Each open prompt in one stage (building, landing, waits deploy, proving, owner to-do, ready to close), with counts, oldest ages and who acts next | no |
 | `/cc work` | Session work: Stalled, Next up, Proofs owed, Parked worktrees | no |
 | `/cc --full` / `--all` / `--module M` | Every old section / every prompt incl. skipped / one module | no |
@@ -17,14 +17,17 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc-prompts-pending [module] [--status S]` | Full path of every prompt in each `Pending/` folder; flags misfiled ones | no |
 | `/cc-prompts-completed [module]` | The same for `Completed/` | no |
 | `/cc next [--parallel]` | Startable prompts (dependencies met, nobody on them) | no |
+| `/cc status [module]` (`/cc-status`) | CC48: one project in full (Running now, Run next, Can also start now, Held back and why, Waiting on land/deploy/proof/owner) / one line per project | no |
 | `/cc proofs [--carry-candidates]` | Deployed prompts and their owed proof: proved, free, unknown, paid, owner / the proven ones with an owner item | no |
 | `/cc inbox [--mine]` | Every open owner ask, oldest first / this session's Tell: lines | no |
 | `/cc morning [--dry-run]` | The morning summary (the SessionStart text); `--write` also closes the night-proven fixes and the open issues of closed prompts | `--write` |
 | `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue (all deployed prompts) | yes |
+| `/cc land-sweep` | CC55: writes today's `Ops-LS<date>-Land-Sweep.md` + issue (every stalled landing: salvage, rebase, needs owner) | yes |
 | `/cc night-fixes` | Writes one NF fix prompt per new nightly failure | yes |
 | `/cc tidy`, `sort`, `audit`, `issues`, `board-check`, `map-check` | Housekeeping: stale claims, misfiled prompts, data problems, GitHub mismatches; `tidy` closes closed prompts' open issues | `tidy`/`sort` yes |
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
 | `/cc request(s)`, `deploy-plan`, `deploy-ready`, `deploy-check`, `deploy-run`, `hold`/`unhold` | The deploy queue and the one restart path (owner OK only) | `deploy-run` restarts |
+| `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
 | `/deploy` | The owner's restart: deploy-run with the owner's OK, detached | restarts |
 | `/sessions` | Every session the hooks have seen (state, task, worktree, last commit) | no |
@@ -71,13 +74,14 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 |---|---|
 | `module`, `id`, `order` | folder, short id, sort key in the module table (defaults: folder, from the name, the id) |
 | `status` | `pending` ⚪ · `running` ▶ · `on-branch` ◐ (built, not landed) · `on-main` 🔵 (landed, deploy held) · `deployed` 🟡 (live, proof open) · `done` 🟢 · `blocked` 🔴 (owner) · `skipped` (refuted / do not run) · `superseded` (`notes: by …`) |
-| `needs_owner`, `cost`, `depends_on` | what the owner must decide (`inbox`; "answered …" closes it), what the run costs (`inbox`, `proofs` rank it: free · unknown · paid), ids that must be done first |
+| `needs_owner`, `cost`, `depends_on` | what the owner must decide (`inbox`; "answered …" closes it), what the run costs (`inbox`, `proofs` rank it: free · unknown · paid), ids that must be done first: a bare `CRM6` is in the prompt's own module, `crm/CRM6` names another module's (CC48); a ref naming no prompt never clears (`waits on crm/CRM99 (no such prompt)`) |
 | `session_id`, `commits`, `deployed`, `updated`, `notes` | who claimed it, every commit it shipped (`[sha, …]`; `set --commit` appends; the older single `commit:` is still read and folded in on the next `set`), when it went live, last change, one line |
 | `progress` | how far a running prompt is: `"3/6"` or `"3/6 tests red"` (`set … running --progress 3/6`; a bare `3` takes the numbered items under `## Do` as its total). Shown in the view, `--module`, the module tables, the HTML and `--json` |
 | `tests` | the verdict behind a landing: `"<SUMMARY line> · <results file> · <sha tested>"` (`set --tests`), `"<text> · <sha>"` (a value that is not an existing file is text, whatever its length; its first 300 characters are kept, CC11), or `"none: <why>"` (`--no-tests`, a docs/config landing). `deploy-plan` lists what it would ship without one |
+| `tests_red` | CC52, the fail-first proof of an app-repo landing: `"<SUMMARY> · <red .json> · <merge base>"` (`set --red`: a `run_tests.py --out` run of the branch's test files on the merge base, one failing, BROKEN counts) or `"none: <why>"` (`--no-red`). `set … on-main` refuses a prompt with a commit in the prompts repo without one, unless it has `tests_red` already or lands `--no-tests`; hooks-repo prompts are exempt |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
-| `after`, `run_last` | optional: `[ID, …]` that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
+| `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
@@ -100,7 +104,7 @@ python3 scripts/command_center.py --json          # for scripts (ops checks); --
 python3 scripts/command_center.py --board         # rewrite the status block of every module README + the root board; prints what changed
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
 python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT | --add-note TEXT | --replace-notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
-                                  [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--progress N[/M] [text …]]
+                                  [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--red FILE | --no-red WHY] [--progress N[/M] [text …]]
                                   [--clear KEY]… [--comment] [--close] [--no-commit]
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
 python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
@@ -341,8 +345,9 @@ window ends, `deploy-run` runs the `proof_cmd` of each prompt it set deployed (`
 live tree, under `/run/lock/neurogen-proof-run.lock` (and the browser walkers' lock for a Chrome probe), never while a
 deploy guard fails (a NeuroGen AI build running, a freeze), never after a failed unit; 5 minutes each, then the probe's
 process group is killed. A probe account's cookie comes from `ux_mint.py` through `vault_exec.sh` on a pipe (no
-shell); the probe itself gets no vault. `SELECT max(id) FROM ai_usage_logs` is read (read-only) before and the new rows
-after. **Pass** = exit 0 and no new row on a probe account (rows of other users pass, by `user_id`):
+shell). A probe that imports `build_app` (it writes its own rows) runs under `vault_exec.sh` with
+`NEUROGEN_SKIP_EVENTLET_MONKEYPATCH=1` (CC54); an HTTP-only probe gets no vault. `SELECT max(id) FROM ai_usage_logs`
+is read (read-only) before and the new rows after. **Pass** = exit 0 and no new row on a probe account (rows of other users pass, by `user_id`):
 `set <ref> done --proof "<cmd> exit 0 · ai_usage_logs max <id> unchanged · <log>" --close` (a live holder is told
 instead). **Fail** (exit, timeout, a usage row on a probe account with its cost, a refused command): one short note
 (the frontmatter stays under 4096 B), the last 20 log lines to its session's inbox, still owed. The output goes only to
@@ -637,7 +642,7 @@ The rest of CC29, once CC27's nights and CC28's deploy windows existed. Logic in
     its worktree's uncommitted-edit count and the `claim <ref> --session <yours>` line. Report only, dry or not.
 
   Every KEEP prints its reason. The first real dry run (11-10) would have removed 24 landed, clean worktrees.
-- **`scripts/morning_run.py [--date D] [--again]`** runs `night-fixes`, `tidy`, `proof-sweep` and `morning --write`
+- **`scripts/morning_run.py [--date D] [--again]`** runs `night-fixes`, `tidy`, `proof-sweep`, `land-sweep` (CC55) and `morning --write`
   in order, each in its own process, so one failure does not stop the rest. It then sends one line to the owner through
   `ops_watch.send()` (e-mail + the admin bell, under `vault_exec.sh` with NeuroGen's venv): `Morning <date>: <n> proofs
   owed … · night <date> <verdict>[ · FAILED: <steps>]`.
@@ -817,6 +822,12 @@ commands whose obvious form failed.
 
   A refusal names these forms. For a directory it prints which file it read (`--tests: read … N min old`):
   `/var/lib/neurogen-test/results` is shared, so its newest run can be another session's.
+- **`--red FILE` / `--no-red WHY`** (CC52): the fail-first proof, owed when an app-repo prompt (a commit of it resolves in
+  the prompts repo) is set on-main. FILE is a `run_tests.py --out` `.json` (or the `.txt` beside it) of the branch's
+  test files run on a checkout of the merge base (`merge-base C^1 C^2` of its merge commit; `C^1` of a plain commit).
+  Refused: no `head_sha` (a `run_tests.py` from before CC52), a `head_sha` that is not the merge base (the refusal names
+  it), nothing failing, or failing files the `--tests` `.json` did not run. How to make one: the Prompts README.
+  Reviews follow the rules in `docs/agents.md` § Review rules (CC52).
 - **Pipes.** `… | head` ends quietly (exit 0) instead of a BrokenPipeError traceback.
 
 ## Claims and sets never undo work (CC34, 2026-11-13)
@@ -881,7 +892,8 @@ Now:
   refuses without `--owner-ok`. A prompt that moved since it was listed is skipped and named.
 - **MEMORY.md over its cap** (measured by the usage cache, `usage_cache.memory_over`) is the last Needs-you item:
   `MEMORY.md 20 KB > 10 KB: move the oldest "Current work" lines to memory_index_more.md`. It is report only. /cc
-  never edits a memory file; a session moves the lines.
+  never edits a memory file; `scripts/memory_trim.py --apply` moves the lines (nightly, or by hand: CC50,
+  `docs/memory.md`).
 
 ## One screen (CC39, 2026-11-14)
 
@@ -1063,6 +1075,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |
+| `project_order` | (CC48) `[{"first": "crm", "then": "engine", "only": ["EC2", …], "until": ["CRM12", …]}]`: `next`, `top`, `status` and the module's Next hold the `then` prompts named in `only` (the whole module when omitted) as `held: crm first (n of m open)` until every `until` prompt of `first` (all of them when omitted) is done or deployed; a prompt an open `until` prompt waits on is never held (`not held: crm needs it (CRM16)`). It also orders `status` and the landing's Projects |
 | `prod_revision` | `deploy-plan`: a read-only shell query printing prod's `alembic_version` head(s), e.g. `psql -h 127.0.0.1 -U postgres -d neurogenserver -tAc 'SELECT version_num FROM alembic_version'`; unset = "alembic_version unread" |
 
 ## Migration
@@ -1190,3 +1203,111 @@ stage each one is in, ranks proofs honestly and closes what is already proven (a
   holds them equal).
 
 Tests: `tests/test_command_center_cc46.py`.
+
+## Project status, project order, prompt order (CC48)
+
+Owner ask 2026-11-22: see each project's progress, what is running, what to run next, what holds a prompt back and
+what can run at the same time, with "CRM first, then the Engine" built in.
+
+- **Cross-module `depends_on`.** `depends_on` and `after` take `<module>/<ID>` (`crm/CRM6`); a bare `<ID>` stays in
+  the prompt's own module. One resolver (`prompt_center.dep_key` / `unmet_deps` / `waits_text`) serves `next`, `top`
+  and the module's Next (`prompt_center.progress`). Before CC48 each resolved only within the module, so a Funnels
+  `depends_on: [CRM6]` never cleared. A ref that names no prompt reads `waits on crm/CRM99 (no such prompt)` and
+  never clears. "Run after crm/CRM6" in a body counts too.
+- **Project order.** The config's `prompts.project_order` rules (see Config), read by `prompt_center.project_holds`
+  and `prompt_plan.holds_of`. A held prompt reads `held: crm first (n of m open)` in `next`, `top` (a wait, tier 4)
+  and `status`, and is never a module's Next. Only `pending`/`blocked` prompts are held, not one already started.
+  **Deadlock guard:** a prompt an open `until` prompt waits on, directly or through others, in any module, is never
+  held. Live rule (owner 11-22): `{first: crm, then: engine, only: [EC2, EC3, EC4, EC5], until: [CRM12, CRM12b,
+  CRM13, CRM14, CRM15, CRM16, CRM17, CRM18, CRM19, CRM20, CRM22, CRM22-S, CRM23]}`. CRM16 depends on
+  `engine/EC2` and `engine/EC3`, so those two run and EC4/EC5 wait.
+- **Prompt order.** Within a project, **Run next** is the startable prompt with the lowest `order:` (`next
+  --parallel`: deps done, not held, no file or unit overlap with a running, on-branch or listed prompt). Every
+  other startable prompt is under **Can also start now**. Each has its full `run <path>` line.
+- **`status [module] [--module M] [--json]`** (`/cc-status`, `/cc status`). One module shows:
+  - a header: done/total bar, stage counts from `flow`, the project-order rule on it (holds, or what it waits on);
+  - **Running now**: ref, session, age, `progress:`;
+  - **Run next**, then **Can also start now**;
+  - **Held back**: deps, project order, overlaps (the first 2, then `+n more overlaps`), and blocked prompts with
+    their notes;
+  - **Waiting on land / deploy / proof / owner**: the `flow` stages after building, with the open deploy request
+    (`req 8e3c open`), the proof rank or the owner item.
+
+  No module: one line per project with open work, the `project_order` modules first. Reads only.
+- **Plain `/cc`.** A **Projects** block under the header: the `project_order` projects, then those with a prompt
+  running, at most 6 (`PROJECTS_SHOWN`), one clipped line each, with how many more `status` lists. No rule and
+  nothing running: no block.
+
+Tests: `tests/test_command_center_cc48.py`.
+
+## Salvage pass over stale work (CC51, 2026-11-23)
+
+Idea copied from ECC's worktree lifecycle and stale-PR salvage ledger (nothing installed).
+`salvage [--module M] [--json]` only reads. It lists one row per stalled prompt (running with its session gone, or
+on-branch 3 d+ with none), plus one per parked tree in the disk report (CC33b names the tree's owning prompt) that no
+stalled prompt already shows. A tree that two prompts share counts its size once.
+
+Each tree, branch or recorded tip sha goes in one bucket (`scripts/prompt_salvage.py`):
+
+- **merged**: `landed()`: an ancestor, patch-equivalent, or a merge would add nothing.
+- **uncommitted**: edits that are not noise. This is checked first, so a merged tree with edits still holds work.
+- **conflicting**: `git merge-tree` predicts a conflict.
+- **ready**: clean, ahead, no conflict, and the last commit is under 7 days old.
+- **stale**: the same as ready, but with no commit for 7 days.
+- **unknown**: git could not answer. Never read as ready.
+- **none**: nothing on it.
+
+Each row gets one suggested outcome:
+
+- **needs owner**: any prompt with an open owner ask (`needs_owner`), whatever its bucket.
+- **salvage** (land it): ready.
+- **already present**: merged.
+- **superseded**: stale, and the prompt is on-main, deployed or closed.
+- **skip**: nothing on it, so release the claim.
+- **rebase** (CC55): conflicting, and the prompt is open. A session merges main in, resolves and lands.
+- **salvage** also (CC55): stale, and the prompt is open. A session merges main in, reruns the affected tests and lands.
+- **needs owner** also: uncommitted or unknown work, or a tree no open prompt owns.
+
+A prompt takes the worst outcome among its trees. Each row names its next step, for example `run <full path>`,
+`tidy`, `set … pending`, or an owner-batch `park … --archive --owner`. Nothing runs it.
+
+The merge preview (`prompt_cleanup.merge_preview`) writes its objects into a scratch object store and reads the
+repo's own store as an alternate. It never checks out, merges or writes. `landed()` uses it too, so `tidy` and
+`set … done` no longer leave loose merge objects behind.
+
+Tests: `tests/test_command_center_cc51.py`.
+
+## Finish before start (CC55, 2026-11-24)
+
+Owner, 11-23: "too many prompts landing and waiting deploy, some for over 7 days, it's unacceptable". The causes
+were in `/cc` itself:
+
+- **No-unit work leaves waits deploy.** `deploy-check --apply` also sets an on-main prompt that no unit runs (docs,
+  tests, scripts: state `no-unit`) deployed, with `deployed:` its landing time. Before, it stayed on-main forever
+  (NF20261113k/km, CC33b). `tidy` and `morning --write` apply it too (`apply_no_unit`: no-unit ones only; a `live`
+  one is its deploy's to set), so a window that WAITs no longer holds it.
+- **The night closes no-unit fixes** (`prompt_morning.night_closes`):
+  - "No unit runs it" comes from the unit map (`prompt_deploy.needs`), with `tests/`-only as the fallback when there
+    is no map. Such a fix closes `--no-deploy "no unit runs it"`.
+  - An on-main fix that needs units is listed as `waits deploy of <units>`. It used to be skipped silently.
+  - A file passes node by node (`file_passed`). That means PASS, or KNOWN-FAILURES with no new failure where the
+    prompt's `nodes:` in that file are none of its known failures. NF20261120a's file carried another test's known
+    failure.
+  - The newest finished night since the prompt's on-main (or current) stage whose main holds its commits decides. An
+    unfinished or missed night no longer holds a proven fix another day.
+- **Stalled landings go to a session.** `salvage` says `salvage` for a stale branch of an open prompt and `rebase`
+  for a conflicting one (above). Each next step names the branch and worktree. 26 of 32 rows were "needs owner"
+  before.
+- **`land-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes `Ops/Pending/Ops-LS<yyyymmdd>-Land-Sweep.md`
+  (`kind: land-sweep`, `sweep_date:`) and its issue. It lists every stalled prompt of the salvage pass: salvage
+  first, then rebase, then needs owner (with the question), oldest first. Each row carries its full `run` line. It
+  follows the proof sweep's rules (`write_sweep`): an older pending sweep is superseded and its issue closed, and a
+  claimed one is never rewritten (exit 1). Its session triages: no merge, no restart. Each landing is one fresh
+  session. The morning chain writes it after the proof sweep.
+- **Finish first.** In `status <module>`, a branch that no session has held for 3 days and whose salvage outcome is
+  `salvage` or `rebase` is **Run next** ("land it"), oldest first. An owner question, uncommitted work or an unknown
+  bucket keeps it out. The module's new work moves to Can also start. The git check runs only when such a branch exists.
+- **Late marks.** In `flow`, a landing older than 3 days and a waits-deploy older than 1 day carry `⚠`, and each
+  stage header counts them (`⚠ N late`). `status` Waiting rows carry the same mark (`prompt_plan.LATE_S`, `is_late`).
+
+Tests: `tests/test_command_center_cc55.py`.

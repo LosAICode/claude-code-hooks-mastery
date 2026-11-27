@@ -26,6 +26,12 @@ except Exception:  # the session tracker must never break this hook
     def track(event, payload):
         return None
 
+try:
+    from handoff_draft import write as write_handoff  # CC50: reports/handoffs/<sid8>.md
+except Exception:  # the handoff draft must never break this hook
+    def write_handoff(payload, event):
+        return None
+
 def log_session_end(input_data):
     """Log session end event to logs directory."""
     # Ensure logs directory exists
@@ -95,6 +101,7 @@ def main():
         # Read JSON input from stdin
         input_data = json.loads(sys.stdin.read())
         track("SessionEnd", input_data)
+        write_handoff(input_data, "SessionEnd")
 
         # Extract session_id for cleanup logging
         session_id = input_data.get('session_id', 'unknown')

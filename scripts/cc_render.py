@@ -569,6 +569,7 @@ def landing(s: dict[str, Any], now: float, w: int | None = None, morning: bool =
     w = width() if w is None else w
     on = colour_on() if on is None else on
     out = landing_header(s, now, w)
+    out += projects_block(s, w)  # CC48 Do 6
     disk = disk_line(s, now, warn_only=True)
     if disk:
         out.append(disk)
@@ -638,6 +639,105 @@ def landing(s: dict[str, Any], now: float, w: int | None = None, morning: bool =
                 out.append(run_line(s, r["rel"]))
     out += mods
     return [x if "\x1b" in x or x.startswith(RUN_PREFIX) else clip(x, w) for x in out]
+
+
+# --- CC48: status, each project's progress ----------------------------------------------------------------
+
+STATUS_STAGES = (("landing", "landing"), ("waits deploy", "waits deploy"), ("proving", "proving"),
+                 ("owner to-do", "owner"), ("ready to close", "to close"))
+
+
+def summary_line(r: dict[str, Any], mod_w: int = 10) -> str:
+    """``crm  [███░░░░░░░] 7/24 · 1 running · next CRM20 (+1) · 11 held · 2 landing · 5 waits deploy``."""
+    parts = [f"{r['module']:<{mod_w}}{bar(r['finished'], r['total'])} {r['finished']}/{r['total']}"]
+    parts += [f"{r['running']} running"] if r["running"] else []
+    parts += [f"next {r['run_next']}" + (f" (+{r['also']})" if r["also"] else "")] if r["run_next"] else ["nothing startable"]
+    parts += [f"{r['held']} held"] if r["held"] else []
+    parts += [f"{r['landing']} landing"] if r.get("landing") else []
+    parts += [f"{r['waits_deploy']} waits deploy"] if r.get("waits_deploy") else []
+    parts += [r["hold"]] if r.get("hold") else []
+    parts += ["holds " + ", ".join(r["holds_others"])] if r.get("holds_others") else []
+    return " · ".join(parts)
+
+
+def projects_block(s: dict[str, Any], w: int) -> list[str]:
+    """CC48 Do 6: the landing's Projects: one clipped line each (``/cc status <module>`` has the whole project)."""
+    pr = s.get("projects")
+    if not pr or not pr.get("rows"):
+        return []
+    mod_w = max(len(r["module"]) for r in pr["rows"]) + 2
+    more = f" · {pr['more']} more: /cc status" if pr.get("more") else ""
+    return [clip(f"Projects (/cc status <module> for one in full){more}", w)] + [
+        clip("  " + summary_line(r, mod_w), w) for r in pr["rows"]]
+
+
+def summary_lines(rows: list[dict[str, Any]], stamp: str, w: int) -> list[str]:
+    """CC48: ``status`` with no module: one line per project, in project order."""
+    mod_w = max([len(r["module"]) for r in rows[:6]] + [8]) + 2  # the project-order ones lead; a long tail name wraps
+    out = [f"Projects · {stamp} · {len(rows)} with open work (status <module> for one in full)"]
+    out += ["  " + summary_line(r, mod_w) for r in rows] or ["  none"]
+    return wrapped(out, w)
+
+
+def status_lines(d: dict[str, Any], repo: str, stamp: str, w: int) -> list[str]:
+    """CC48 Do 5: one project in full. The run lines are absolute and never clipped (CC45)."""
+    import prompt_plan as pp
+
+    s = {"repo": repo}
+    stages = " · ".join(f"{d['stages'].get(k, 0)} {word}" for k, word in STATUS_STAGES if d["stages"].get(k))
+    out = [f"{d['module']} · {stamp} · {bar(d['finished'], d['total'])} {d['finished']}/{d['total']} done"
+           + (f" · {d['stages'].get('building', 0)} to build" if d["stages"].get("building") else "")
+           + (f" · {stages}" if stages else "")]
+    for r in d["rules"]:
+        if r["then"] == d["module"]:
+            what = ", ".join(r["held"]) or "nothing open"
+            out.append(f"  {r['why']}: holds {what}" + (f" · not held ({r['first']} needs them): "
+                                                         + ", ".join(r["exempt"]) if r["exempt"] else ""))
+        else:
+            out.append(f"  {r['then']} waits on this: {r['open']} of {r['total']} open (" + ", ".join(r["open_ids"]) + ")"
+                       if r["open"] else f"  {r['then']} no longer waits on this")
+    out += ["", f"Running now ({len(d['running'])})"]
+    for r in d["running"]:
+        when = age(r["age_s"]) if r.get("age_s") is not None else "?"
+        prog = f" · {fit(r['progress'], 60)}" if r.get("progress") else ""
+        out.append(f"  {r['ref']:<22}{r['sid8'] or '?':<10}{when:>5}  {fit(r['title'] or '', 60)}{prog}")
+    if not d["running"]:
+        out.append("  none")
+    out += ["", "Run next"]
+    for r in d["run_next"]:
+        if r.get("land"):  # CC55 Do 5: finish before start
+            when = age(r["age_s"]) if r.get("age_s") is not None else "?"
+            out.append(f"  {r['ref']:<22}land it ({when} on a branch, no session): {fit(r['title'] or '', 70)}")
+        else:
+            out.append(f"  {r['ref']:<22}{fit(r['title'] or '', 90)}")
+        out.append(run_line(s, r["rel"]))
+    if not d["run_next"]:
+        out.append("  nothing can start now (Held back says why)")
+    if d["also"]:
+        out += ["", f"Can also start now ({len(d['also'])}, in parallel)"]
+        for r in d["also"]:
+            out.append(f"  {r['ref']:<22}{fit(r['title'] or '', 90)}")
+            out.append(run_line(s, r["rel"]))
+    out += ["", f"Held back ({len(d['held'])})"]
+    for r in d["held"]:
+        out.append(f"  {r['ref']:<22}{r['why']}")
+    if not d["held"]:
+        out.append("  none")
+    out += ["", f"Waiting on land / deploy / proof / owner ({len(d['waiting'])})"]
+    for r in d["waiting"]:
+        when = age(r["age_s"]) if r.get("age_s") is not None else "?"
+        rank = r.get("rank") if r.get("rank") != "owner" else ""  # the stage says owner already
+        tail = " · ".join(x for x in (r.get("request"), rank, r.get("owner_item") and fit(r["owner_item"], 120)) if x)
+        late = "⚠" if pp.is_late(r["stage"], r.get("age_s")) else ""  # CC55 Do 6
+        out.append(f"  {r['ref']:<22}{r['stage']:<15}{when:>5}{late}" + (f"  {tail}" if tail else ""))
+    if not d["waiting"]:
+        out.append("  none")
+    return wrapped(out, w)
+
+
+def wrapped(lines: list[str], w: int) -> list[str]:
+    """CC48: every line wrapped at ``w`` (a held reason is the point of the view: never clipped); run lines whole."""
+    return [part for x in lines for part in ([x] if x.startswith(RUN_PREFIX) else wrap(x, w))]
 
 
 # --- work: what sessions do ---------------------------------------------------------------------------------------

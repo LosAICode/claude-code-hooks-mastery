@@ -30,8 +30,9 @@ MORNING_DIR = HOOKS / 'reports' / 'morning'
 
 
 def morning_steps(date: str) -> list[list[str]]:
-    """What the morning runs, in order: fix prompts from the night, tidy, the proof sweep, the report (it reads all)."""
-    return [['night-fixes', '--date', date], ['tidy'], ['proof-sweep', '--date', date],
+    """What the morning runs, in order: fix prompts from the night, tidy, the proof sweep, the land sweep (CC55), the
+    report (it reads all)."""
+    return [['night-fixes', '--date', date], ['tidy'], ['proof-sweep', '--date', date], ['land-sweep', '--date', date],
             ['morning', '--date', date, '--write']]
 
 

@@ -35,6 +35,13 @@ def no_real_transcripts(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_handoffs(tmp_path_factory, monkeypatch):
+    """CC50: SessionEnd/PreCompact write a handoff draft; a test that runs those hooks writes it to a tmp dir, never
+    to the repo's reports/handoffs/ (the suite left abcd1234.md there)."""
+    monkeypatch.setenv("HANDOFF_DIR", str(tmp_path_factory.mktemp("handoffs")))
+
+
+@pytest.fixture(autouse=True)
 def no_landing_cache(monkeypatch):
     """CC32: no test reads or writes the real landing cache; test_command_center_cc32 points it at a tmp file."""
     import prompt_deploy as pd
@@ -131,3 +138,14 @@ def cfg(root):
     return {"prompts": {"repo": str(root), "root": "docs/Prompts", "legacy_globs": ["docs/Old-*"],
                         "module_aliases": {"Sock": "security", "F3": "engine", "Security-Audit": "security", "Org-Roles": "org-roles",
                                            "Uddd2": "misc"}}}
+
+
+@pytest.fixture(autouse=True)
+def private_slot_locks(tmp_path_factory, monkeypatch):
+    """CCLOAD: no test takes (or waits on) the box's real slot locks in /run/lock."""
+    d = tmp_path_factory.mktemp("slot-locks")
+    monkeypatch.setenv("NEUROGEN_SLOT_LOCK_DIR", str(d))
+    (d / "meminfo").write_text("MemAvailable: 4194304 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
+    monkeypatch.setenv("NEUROGEN_SLOT_MEMINFO", str(d / "meminfo"))  # the morning swap line reads no real box
+    monkeypatch.setenv("NEUROGEN_SLOT_PSI", str(d / "no-psi"))
+    monkeypatch.delenv("NEUROGEN_SLOT_HELD", raising=False)

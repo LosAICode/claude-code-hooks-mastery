@@ -147,7 +147,7 @@ def test_two_commits_one_needing_no_unit_still_wait_for_the_other(plan, capsys):
 
 def test_set_commit_appends_and_folds_the_legacy_key_in(plan, capsys):
     path = plan / "docs/Prompts/agents/Agents-C02-X.md"
-    assert run("set", "agents/C02", "on-main", "--commit", "a11082006", "--no-commit") == 0
+    assert run("set", "agents/C02", "on-main", "--commit", "a11082006", "--no-red", "fixture", "--no-commit") == 0
     meta = pc.parse_frontmatter(path.read_text())[0]
     first = pc.commits_of({"commit": git(plan, "log", "-1", "--format=%h", "--abbrev=9", "--", "modules/migrations")})[0]
     assert meta["commits"] == [first, "a11082006"] and "commit" not in meta

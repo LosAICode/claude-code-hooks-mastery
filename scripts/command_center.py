@@ -31,6 +31,7 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py next [module] [--parallel] [--json]  # pending prompts that can start now, and why not the rest
     python3 scripts/command_center.py top [N] [module] [--json]         # the most important open prompts, with why
     python3 scripts/command_center.py proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]  # today's generated proof sweep (CC29)
+    python3 scripts/command_center.py land-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]  # today's generated land sweep (CC55)
     python3 scripts/command_center.py night-fixes [--date D|--night D] [--dry-run] [--no-issue] [--no-commit]  # fix prompts from the night (CC29b)
     python3 scripts/command_center.py tidy [--dry-run] [--no-commit]  # sort, landed worktrees, night sbx copies, stale requests (CC29b)
     python3 scripts/command_center.py morning [--date D] [--write | --summary]  # the morning report / session-start text (CC29)
@@ -145,7 +146,7 @@ class View:
                          if d.is_dir() else [])
         self._memo: dict[str, Any] = {}
         self.runs = pc.join(self.prompts, self.sessions, cfg, now, alive=self.alive)
-        self.modules = pc.progress(self.prompts, self.runs)
+        self.modules = pc.progress(self.prompts, self.runs, (self.spec or {}).get("project_order"))  # CC48
 
     # CC43 Do 3: each store is read once per view, on first use
     def _once(self, key: str, load: Callable[[], Any]) -> Any:
@@ -648,6 +649,7 @@ def view_sections(view: View) -> dict[str, Any]:
                    "morning": morning_header(view), "morning_report": morning_report(view)},
         "needs_you": items,
         "flow": _flow(view),  # CC46: each open prompt in one stage
+        "projects": landing_projects(view),  # CC48 Do 6
         "repo": str(view.spec["repo"]),  # CC45: the landing's run lines are absolute
         "open_requests": reqs,
         "sessions": rows,
@@ -827,15 +829,19 @@ def short_unit(name: str, umap: dict[str, Any]) -> str:
 
 
 
-def _next(view: View) -> dict[str, list[dict[str, Any]]]:
-    """``next_prompts`` (first per module), with the unit map when one loads."""
+def _next(view: View, parallel: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """``next_prompts`` (first per module; ``parallel``: every startable one), with the unit map when one loads; once
+    per view and mode (CC48: the landing's projects and its startable count both read it)."""
     import prompt_plan as pp
 
-    try:
-        umap = view.unit_map()
-    except (OSError, ValueError):
-        umap = None
-    return pp.next_prompts(view, umap, False)
+    def load() -> dict[str, list[dict[str, Any]]]:
+        try:
+            umap = view.unit_map()
+        except (OSError, ValueError):
+            umap = None
+        return pp.next_prompts(view, umap, parallel)
+
+    return view._once(f"next-{parallel}", load)
 
 
 def work_queue(view: View, startable: int | None = None) -> dict[str, int]:
@@ -936,13 +942,13 @@ def prompt_work(view: View, p: pc.Prompt, recorded: str | None = None) -> list[d
             if not (pcl.is_prompts_tree(wt, p.module, pid, fm_branch, fm_wt)
                     or (recorded and wt["path"].rstrip("/") == recorded.rstrip("/"))):
                 continue
-            out.append({"path": wt["path"], "name": wt.get("branch") or os.path.basename(wt["path"]),
+            out.append({"path": wt["path"], "name": wt.get("branch") or os.path.basename(wt["path"]), "repo": repo,
                         **pcl.tree_work(repo, wt, main)})
         for b in refs:
             if b in on_tree or b == main or not pcl.is_prompts_tree({"path": "", "branch": b}, p.module, pid, fm_branch):
                 continue
             count = pcl.git(repo, "rev-list", "--count", f"{main}..{b}")
-            out.append({"path": None, "name": b, "edits": 0,
+            out.append({"path": None, "name": b, "edits": 0, "repo": repo,
                         "ahead": int(count.stdout) if count.returncode == 0 and count.stdout.strip().isdigit() else None})
     return out
 
@@ -1454,6 +1460,9 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     tests = tests_value(p, args)
     if tests is False:
         return 2
+    tests_red = red_value(view, p, args)  # CC52: the fail-first proof of an app-repo landing
+    if tests_red is False:
+        return 2
     progress = progress_value(p, args.progress)
     if args.tests is None and args.no_tests is None and args.status == "on-main" and not p.meta.get("tests"):
         print(f"warning: no --tests: {p.module} {p.id or p.name} lands on main with no test verdict "
@@ -1477,6 +1486,7 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
             written = pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
                                     notes=notes, needs_owner=args.needs_owner or None, tests=tests, progress=progress,
                                     proof=args.proof, expect=expect, place_it=bool(view.spec.get("status_folders")),
+                                    tests_red=tests_red,
                                     **proof_fields)
             new_rel, moved = written.get("_placed") or (p.rel, [])
         except (ValueError, OSError) as e:
@@ -1803,6 +1813,104 @@ def tests_value(p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
               file=sys.stderr)
         return False
     return f"{summary} · {path.resolve()} · {sha[:9]}"
+
+
+def _app_commits(view: View, p: pc.Prompt, args: argparse.Namespace) -> list[str]:
+    """CC52: the prompt's commits (its ``commits`` plus ``--commit``) that resolve in the prompts (app) repo, full shas."""
+    import prompt_cleanup as pcl
+
+    repo = str(view.spec["repo"])
+    out = []
+    for ref in dict.fromkeys(pc.commits_of(p.meta) + list(args.commit or [])):
+        full = pcl.git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").stdout.strip()
+        if full:
+            out.append(full)
+    return out
+
+
+def _merge_base(repo: str, sha: str) -> str | None:
+    """CC52: where a commit's branch left main: ``merge-base C^1 C^2`` for a merge, else ``C^1``."""
+    import prompt_cleanup as pcl
+
+    parents = pcl.git(repo, "rev-list", "--parents", "-n", "1", sha).stdout.split()[1:]
+    if len(parents) >= 2:
+        return pcl.git(repo, "merge-base", parents[0], parents[1]).stdout.strip() or None
+    return parents[0] if parents else None
+
+
+RED_EXPECTED = ("--red takes a scripts/run_tests.py --out .json of the branch's test files run on a checkout of the merge "
+                "base (`git worktree add --detach <dir> <merge base>`, `git -C <dir> checkout <branch> -- <test files>`, "
+                "`run_tests.py --root <dir> --out red.json …`), with at least one file failing; or --no-red \"<why>\" "
+                "(a refactor, config or docs landing)")
+
+
+def red_value(view: View, p: pc.Prompt, args: argparse.Namespace) -> str | None | bool:
+    """CC52: the ``tests_red:`` line to store: "<SUMMARY> · <red file> · <merge base>" or "none: <why>"; None = leave
+    it (or not owed); False = refused (printed). Owed by an app-repo prompt set on-main with no ``tests_red``
+    yet; a prompt whose commits are only in another repo (hooks) and a --no-tests landing are exempt."""
+    if args.no_red is not None:
+        return f"none: {args.no_red}"
+    owed = args.status == "on-main" and args.no_tests is None and not p.meta.get("tests_red")
+    if args.red is None and not owed:
+        return None
+    shas = _app_commits(view, p, args)
+    if not shas:
+        if args.red is not None:
+            print(f"--red: {p.module} {p.id or p.name} has no commit in {view.spec['repo']} (exempt: drop --red)",
+                  file=sys.stderr)
+            return False
+        return None
+    name = f"{p.module} {p.id or p.name}"
+    if args.red is None:
+        print(f"refused: {name} lands app-repo code on main with no fail-first proof. {RED_EXPECTED}", file=sys.stderr)
+        return False
+    path = Path(args.red).expanduser()
+    if path.suffix == ".txt" and path.with_suffix(".json").is_file():
+        path = path.with_suffix(".json")  # run_tests.py writes <ts>.txt and <ts>.json side by side
+    try:
+        data = json.loads(path.read_text(errors="replace"))
+        tally = {str(k): int(v) for k, v in data["tally"].items()}
+        rows = [r for r in data.get("results") or [] if isinstance(r, dict)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        print(f"--red refused: {path} is not a run_tests.py --out .json. {RED_EXPECTED}", file=sys.stderr)
+        return False
+    head = str(data.get("head_sha") or "")
+    if len(head) < 7:
+        print(f"--red refused: {path} has no head_sha (a run_tests.py from before CC52?). {RED_EXPECTED}", file=sys.stderr)
+        return False
+    repo = str(view.spec["repo"])
+    bases = [b for b in (_merge_base(repo, s) for s in shas) if b]
+    if not any(b.startswith(head) or head.startswith(b) for b in bases):
+        print(f"--red refused: {path} ran on {head[:9]}, not the merge base of {name} "
+              f"({', '.join(b[:9] for b in bases) or 'none found'})", file=sys.stderr)
+        return False
+    failed = {str(r.get("file")) for r in rows if r.get("verdict") in ("NEW-FAILURES", "BROKEN")}
+    if not (tally.get("NEW-FAILURES", 0) + tally.get("BROKEN", 0)) or (rows and not failed):
+        print(f"--red refused: nothing failed in {path}: a test that passes on the merge base proves nothing", file=sys.stderr)
+        return False
+    green = _tested_files(args)
+    if green and failed and not failed & green:
+        print(f"--red refused: no file that failed in {path} ({', '.join(sorted(failed))}) is one the branch ran "
+              f"({', '.join(sorted(green))})", file=sys.stderr)
+        return False
+    summary = ("SUMMARY " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items()))
+               + f" | files={len(rows)} | RED")
+    return f"{summary} · {path.resolve()} · {head[:9]}"
+
+
+def _tested_files(args: argparse.Namespace) -> set[str]:
+    """CC52: the files of the --tests .json (the green side), to check the red run is of the same files; empty when
+    --tests is not such a file."""
+    if not args.tests:
+        return set()
+    path = Path(args.tests).expanduser()
+    if path.suffix == ".txt":
+        path = path.with_suffix(".json")
+    try:
+        data = json.loads(path.read_text(errors="replace")) if path.is_file() else {}
+        return {str(r["file"]) for r in data.get("results") or [] if isinstance(r, dict) and r.get("file")}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return set()
 
 
 TESTS_EXPECTED = ("--tests takes: a scripts/run_tests.py results .txt (its last `SUMMARY … | OK` line) or its --out "
@@ -2755,7 +2863,7 @@ def render_deploy(results: list[dict[str, Any]], umap: dict[str, Any], now: floa
                     return f"started {_hm(min(times))}" if all(times) else "not running"
 
                 tail.append("waits: " + ", ".join(f"{u} ({started(u)})" for u in pd.compact(e["waits"], umap)))
-            if state == "live" and e["status"] == "on-main":
+            if state in ("live", "no-unit") and e["status"] == "on-main":
                 tail.append("→ deployed with --apply")
             if e.get("reason"):
                 tail.append(f"skipped {e['reason']}")
@@ -2794,17 +2902,48 @@ def cmd_deploy_check(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def apply_no_unit(view: View, dry_run: bool, no_commit: bool) -> list[str]:
+    """CC55 Do 1: ``tidy`` and ``morning --write`` set each on-main prompt no unit runs (docs, tests, scripts)
+    deployed at its landing, so it waits on no deploy: deploy-check ``--apply`` ran only after a restart, and a
+    window that WAITs applies nothing. Only no-unit ones: a ``live`` one is its deploy's to set. The rels it set."""
+    import prompt_deploy as pd
+
+    try:
+        umap = view.unit_map()
+    except (OSError, ValueError) as e:
+        print(f"no-unit apply: unit map unreadable ({e})", file=sys.stderr)
+        return []
+    if umap is None:
+        return []
+    ready = [e for e in pd.check(view.prompts, umap, pd.history_for(view.spec))
+             if e["state"] == "no-unit" and e["status"] == "on-main"]
+    for e in ready if dry_run else []:
+        print(f"WOULD SET {e['module']} {e['id'] or e['name']} deployed: no unit runs it (landed {_hm(e['landed'])})")
+    if dry_run or not ready:
+        return []
+    rels = apply_live(view, ready, no_commit)
+    if rels:
+        print("\n".join(tell_lines(view, rels)))
+        mark_proof_owed(View(view.cfg, view.now), rels, no_commit)
+    return rels
+
+
 def apply_live(view: View, results: list[dict[str, Any]], no_commit: bool) -> list[str]:
-    """``--apply``: every on-main prompt live in each unit it needs → deployed (one commit). The rels it set."""
-    ready = [e for e in results if e["state"] == "live" and e["status"] == "on-main"]
+    """``--apply``: every on-main prompt live in each unit it needs → deployed (one commit). The rels it set. CC55:
+    a ``no-unit`` one (docs, tests, scripts: nothing to restart) too, deployed at its landing; before, it stayed
+    on-main ("waits deploy") forever, as NF20261113k/km and CC33b did for 1-9 days."""
+    ready = [e for e in results if e["state"] in ("live", "no-unit") and e["status"] == "on-main"]
     if not ready:
-        print("\n--apply: nothing to set (only an on-main prompt live in every unit it needs moves to deployed)")
+        print("\n--apply: nothing to set (only an on-main prompt live in every unit it needs, or needing none, "
+              "moves to deployed)")
         return []
     by_rel = {p.rel: p for p in view.prompts}
     rels: list[str] = []
     applied = []
     for e in ready:
         p = by_rel[e["rel"]]
+        if e["state"] == "no-unit":
+            e["live_since"] = e["landed"]
         ask = owner_ask(p)  # CC18 Do 4: a deploy-OK ask is answered by this deploy: clear it in the same commit
         clear = ["needs_owner"] if ask and ask_kind(ask) == "deploy-ok" else []
         try:  # only if still on-main: never over a status another session set since the scan
@@ -3249,7 +3388,8 @@ def ship_lines(plan: dict[str, Any], umap: dict[str, Any], prod: list[str] | Non
         label = f"{e['module']} {e['id'] or e['name'].removesuffix('.md')}"
         shas = sha_cell(e["commits"]) or "-"
         tail = (f"waits: {', '.join(pd.compact(e['waits'], umap))}" if e["waits"] else
-                "live: deploy-check --apply sets it deployed" if e["state"] == "live" else e["state"])
+                "live: deploy-check --apply sets it deployed" if e["state"] == "live" else
+                "no-unit: deploy-check --apply sets it deployed" if e["state"] == "no-unit" else e["state"])
         lines.append(f"  {fit(label, 27):<28}{e['status']:<10}{shas} · {tail}" + (f" · {e['reason']}" if e.get("reason") else ""))
     lines += ["", "Migrations (apply BY HAND first, under the guards" + (f": {plan['migrate']}" if plan["migrate"] else "") + ")"]
     if plan["migrations"] and not prod:
@@ -3611,6 +3751,8 @@ def cmd_proofs(view: View, args: argparse.Namespace) -> int:
 
 def cmd_flow(view: View, args: argparse.Namespace) -> int:
     """CC46 Do 1: each open prompt in exactly one stage; per stage its count, its oldest age and who acts next."""
+    import prompt_plan as pp
+
     fl = _flow(view, args.module)
     if args.json:
         print(json.dumps({"now": _iso(view.now), **fl}, indent=1, default=str))
@@ -3618,6 +3760,8 @@ def cmd_flow(view: View, args: argparse.Namespace) -> int:
     print(f"Flow · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {fl['total']} open prompts")
     for st in fl["stages"]:
         old = f" · oldest {age(st['oldest_s'])}" if st.get("oldest_s") is not None else ""
+        late = sum(1 for r in st["items"] if pp.is_late(st["stage"], r.get("age_s")))
+        old += f" · ⚠ {late} late" if late else ""
         print(f"{st['stage']} {st['count']}{old} · next: {st['next']}")
         items = st["items"] if args.all else st["items"][:5]
         for r in items:
@@ -3625,7 +3769,8 @@ def cmd_flow(view: View, args: argparse.Namespace) -> int:
             extra = f" · {r['rank']}" if r.get("rank") else ""
             extra += f" · from {r['parent']}" if r.get("parent") else ""
             when = age(r["age_s"]) if r.get("age_s") is not None else "?"
-            print(f"  {fit(ref, 28):<29}{r['status']:<10}{when:>5}  {fit(r['title'] or r['name'], 60)}{extra}")
+            mark = "⚠" if pp.is_late(st["stage"], r.get("age_s")) else " "  # CC55 Do 6
+            print(f"  {fit(ref, 28):<29}{r['status']:<10}{when:>5}{mark} {fit(r['title'] or r['name'], 60)}{extra}")
         if len(st["items"]) > len(items):
             print(f"  +{len(st['items']) - len(items)} more: flow --all")
     return 0
@@ -3738,6 +3883,152 @@ def cmd_next(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+# --- CC48: status, the progress of each project ------------------------------------------------------------
+
+OVERLAPS_SHOWN = 2  # CC48 Do 5: a held row names its first 2 overlaps, then "+n more" (`next` names every one)
+_OVERLAP = ("overlaps ", "shares units with ")
+
+
+def collapse_why(why: str, shown: int = OVERLAPS_SHOWN) -> str:
+    """A ``next`` held reason with its overlap parts cut to the first ``shown``, then ``+n more overlaps``."""
+    parts = [x for x in str(why or "").split("; ") if x]
+    laps = [x for x in parts if x.startswith(_OVERLAP)]
+    rest = [x for x in parts if not x.startswith(_OVERLAP)]
+    more = [f"+{len(laps) - shown} more overlap{'s' if len(laps) - shown != 1 else ''}"] if len(laps) > shown else []
+    return "; ".join(rest + laps[:shown] + more)
+
+
+def project_order_of(view: View) -> list[str]:
+    """The modules the ``project_order`` rules name, first ones first (CC48: the summary's order)."""
+    rules = (view.spec or {}).get("project_order")
+    names = [str(r.get(k) or "").lower() for r in rules if isinstance(r, dict) for k in ("first", "then")] \
+        if isinstance(rules, list) else []
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def _req_word(r: dict[str, Any]) -> str:
+    return f"req {str(r.get('id') or '')[-4:]} {r.get('state') or ''}".strip()
+
+
+def project_status(view: View, module: str) -> dict[str, Any]:
+    """CC48 Do 5: one project (module): progress, stage counts, holds, Running now, Run next + Can also start now,
+    Held back (deps, project order, overlaps collapsed; blocked prompts with their notes) and what waits on a
+    deploy, a proof or the owner (with the deploy request where there is one)."""
+    import prompt_plan as pp
+    import prompt_requests as pq
+
+    m = next(x for x in view.modules if x["module"] == module)
+    fl = pp.flow(view, module)
+    nx = _next(view, parallel=True)
+    holds = pp.holds_of(view)
+    rules = [r for r in holds["rules"] if module in (r["first"], r["then"])]
+    by_rel = {p.rel: p for p in view.prompts}
+    running = []
+    for p in sorted((p for p in view.prompts if p.module == module and view.work_status_of(p) == "running"),
+                    key=lambda p: (pc._order_key(p.order), p.name)):
+        run = next((r for r in view.runs_of(p) if r.get("live")), None)
+        since = pp._since(p)
+        running.append({"ref": ref_of(p), "rel": p.rel, "title": p.title, "sid8": (run or {}).get("sid8")
+                        or str(p.meta.get("session_id") or "")[:8], "age_s": (view.now - since) if since else None,
+                        "progress": str(p.meta.get("progress") or "")})
+    start = [{**r, "ref": f"{r['module']}/{r['id'] or r['name']}", "title": by_rel[r["rel"]].title}
+             for r in nx["start"] if r["module"] == module]
+    held = [{"ref": f"{r['module']}/{r['id'] or r['name']}", "rel": r["rel"], "title": by_rel[r["rel"]].title,
+             "why": collapse_why(r["why"]), "order": by_rel[r["rel"]].order} for r in nx["held"] if r["module"] == module]
+    for p in view.prompts:  # a blocked prompt is held too, by its notes (one waiting on the owner: Waiting)
+        if (p.module == module and view.work_status_of(p) == "blocked" and p.has_frontmatter and not p.legacy
+                and pp.flow_stage(p) == "building"):
+            note = str(p.meta.get("notes") or "no reason given").strip()
+            held.append({"ref": ref_of(p), "rel": p.rel, "title": p.title, "order": p.order,
+                         "why": "blocked: " + fit(note, 140), "blocked": True})
+    held.sort(key=lambda r: (pc._order_key(r["order"]), r["ref"]))
+    reqs = {}
+    for r in view.requests:  # oldest first: the newest open request per prompt wins
+        if r.get("state") not in pq.REQUEST_CLOSED:
+            reqs[str(r.get("prompt") or "").lower()] = r
+    waiting = []
+    for st in fl["stages"]:
+        if st["stage"] == "building":
+            continue
+        for it in st["items"]:
+            ref = f"{it['module']}/{it['id'] or it['name']}"
+            req = reqs.get(ref.lower())
+            waiting.append({"stage": st["stage"], "ref": ref, "rel": it["rel"], "title": it["title"],
+                            "age_s": it["age_s"], "rank": it.get("rank") or "", "owner_item": it.get("owner_item") or "",
+                            "request": _req_word(req) if req else ""})
+    stages = {st["stage"]: st["count"] for st in fl["stages"]}
+    # CC55 Do 5: finish before start. A branch no session holds for 3 days whose salvage outcome is a session's job
+    # (salvage or rebase: no owner question, no uncommitted or unknown work) is Run next, oldest first, ahead of any new
+    # prompt: the module's new work moves to Can also start. The git judgement runs only when such a branch exists.
+    stale = [(p, age_s) for mod, p, _tip, age_s in stale_branches(view) if mod == module and not owner_ask(p)]
+    outcome = {r.get("ref"): r["outcome"] for r in salvage_rows(view, module)} if stale else {}
+    lands = [{"ref": ref_of(p), "rel": p.rel, "title": p.title, "land": True, "age_s": age_s}
+             for p, age_s in stale if outcome.get(ref_of(p)) in ("salvage", "rebase")]
+    run_next, also = (lands[:1], lands[1:] + start) if lands else (start[:1], start[1:])
+    return {"module": module, "finished": m["finished"], "total": m["total"], "stages": stages,
+            "rules": rules, "running": running, "run_next": run_next, "also": also, "held": held,
+            "waiting": waiting}
+
+
+def project_summaries(view: View, modules: list[str] | None = None) -> list[dict[str, Any]]:
+    """CC48 Do 5/6: one summary per project with open work, the ``project_order`` modules first (in that order),
+    then by name: progress, running, the prompt to run next, how many are held."""
+    order = project_order_of(view)
+    names = modules or [m["module"] for m in view.modules
+                        if m["finished"] < m["total"] or m["running"] or m.get("active")]
+    names = sorted(names, key=lambda n: (order.index(n) if n in order else len(order), n))
+    out = []
+    for n in names:
+        st = project_status(view, n)
+        out.append({"module": n, "finished": st["finished"], "total": st["total"], "running": len(st["running"]),
+                    "run_next": st["run_next"][0]["ref"] if st["run_next"] else "", "also": len(st["also"]),
+                    "held": len(st["held"]), "landing": st["stages"].get("landing", 0),
+                    "waits_deploy": st["stages"].get("waits deploy", 0),
+                    "hold": next((r["why"] for r in st["rules"] if r["then"] == n and r["held"]), ""),
+                    "holds_others": [f"{r['then']} ({len(r['held'])} held)" for r in st["rules"]
+                                     if r["first"] == n and r["held"]]})
+    return out
+
+
+PROJECTS_SHOWN = 6  # CC48 Do 6: the landing's Projects block; `status` lists every one
+
+
+def landing_projects(view: View) -> dict[str, Any] | None:
+    """CC48 Do 6: the bare /cc's one line per project: the ``project_order`` ones first, then those with a prompt
+    running; at most ``PROJECTS_SHOWN``, with how many other projects have open work. None when there are none."""
+    try:
+        open_names = [m["module"] for m in view.modules if m["finished"] < m["total"] or m["running"] or m.get("active")]
+        lead = [n for n in project_order_of(view) if n in open_names]
+        lead += [m["module"] for m in view.modules if m["running"] and m["module"] not in lead]
+        if not lead:
+            return None
+        return {"rows": project_summaries(view, lead[:PROJECTS_SHOWN]),
+                "more": len(open_names) - min(len(lead), PROJECTS_SHOWN)}
+    except Exception:  # noqa: BLE001 - one block never breaks the view (as morning_header)
+        return None
+
+
+def cmd_status(view: View, args: argparse.Namespace) -> int:
+    """CC48 Do 5: ``status [module]``: one project in full, or one line per project (in project order). Reads only."""
+    module = (args.module or args.module_pos or "").lower() or None
+    if module and module not in {m["module"] for m in view.modules}:
+        print(f"no prompts in module {module!r}; modules: " + ", ".join(m["module"] for m in view.modules), file=sys.stderr)
+        return 2
+    if module:
+        got: dict[str, Any] = project_status(view, module)
+    else:
+        got = {"projects": project_summaries(view)}
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), **got}, indent=1, default=str))
+        return 0
+    stamp = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d %H:%M")
+    w = cc_render.width()
+    lines = (cc_render.status_lines(got, str(view.spec["repo"]), stamp, w) if module
+             else cc_render.summary_lines(got["projects"], stamp, w))
+    print("\n".join(lines))
+    return 0
+
+
 def cmd_top(view: View, args: argparse.Namespace) -> int:
     """The most important open prompts across all modules, each with why it ranked there (CC16). Reads only."""
     module = (args.module or args.module_pos or "").lower() or None
@@ -3815,33 +4106,29 @@ def _create_issue(view: View, title: str, body: str) -> str:
     return m.group(1) if m else ""
 
 
-def cmd_proof_sweep(view: View, args: argparse.Namespace) -> int:
-    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` (every deployed prompt, oldest first) + its issue;
-    an older sweep still pending is superseded by it. A sweep a session has claimed is never rewritten."""
-    import prompt_morning as pm
-
-    date = args.date or pm.day_of(view.now)
-    same = next((p for p in view.prompts if pm.is_sweep(p) and pm.sweep_date(p) == date), None)
+def write_sweep(view: View, args: argparse.Namespace, *, date: str, mine: Any, opened: list[pc.Prompt], rel_new: str,
+                sid: str, build: Any, count: str, issue_title: str, issue_body: str, commit_msg: str) -> int:
+    """CC29 Do 4, shared by CC55's land sweep: write today's generated sweep prompt (``build(issue)`` gives its text)
+    + its issue; an older one still pending is superseded by it (its issue closed). A sweep a session has claimed is
+    never rewritten (exit 1). ``mine(p)``: p is a sweep of this kind for ``date``; ``opened``: open ones of the kind."""
+    same = next((p for p in view.prompts if mine(p)), None)
     if same and same.status != "pending":
         print(f"{same.rel} is {same.status}: a session has it, so it is not regenerated", file=sys.stderr)
         return 1
-    rel = same.rel if same else pm.sweep_rel(view, date)
+    rel = same.rel if same else rel_new
     issue = str(same.meta.get("issue") or "") if same else ""
-    rows = pm.sweep_rows(view)
     if args.dry_run:
-        print(pm.build_sweep(view, date, issue or None))
+        print(build(issue or None))
         return 0
-    sid = pm.sweep_id(date)
     if not issue and not args.no_issue:
-        issue = _create_issue(view, f"[Ops] {sid}: morning proof sweep {date}",
-                              f"Generated prompt `{rel}` (CC29): {len(rows)} deployed prompts to prove live, oldest first.")
+        issue = _create_issue(view, issue_title, issue_body.format(rel=rel))
     path = Path(str(view.spec["repo"])) / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(pm.build_sweep(view, date, issue or None))
-    print(f"{'rewrote' if same else 'wrote'} {rel}: {len(rows)} deployed prompts" + (f", issue #{issue}" if issue else ", no issue"))
+    path.write_text(build(issue or None))
+    print(f"{'rewrote' if same else 'wrote'} {rel}: {count}" + (f", issue #{issue}" if issue else ", no issue"))
     rels = [rel]
-    for old in pm.open_sweeps(view):
-        if old.rel == rel or old.status != "pending" or pm.sweep_date(old) >= date:
+    for old in opened:
+        if old.rel == rel or old.status != "pending" or str(old.meta.get("sweep_date") or "") >= date:
             continue
         try:
             pc.set_status(view.spec, old.rel, "superseded", notes=f"superseded by {rel}", expect={"status": ("pending",)})
@@ -3859,9 +4146,45 @@ def cmd_proof_sweep(view: View, args: argparse.Namespace) -> int:
                 print(f"#{olds[0]} NOT closed ({type(e).__name__}); close it yourself", file=sys.stderr)
     if not args.no_commit:  # a new file: a pathspec commit needs it in the index (this file only, never add -A)
         subprocess.run(["git", "-C", str(view.spec["repo"]), "add", "--", rel], capture_output=True, timeout=20)
-    commit_change(view, ["ops"], rels, f"docs(prompts): ops {sid} proof sweep for {date} ({len(rows)} prompts)",
-                  args.no_commit)
+    commit_change(view, ["ops"], rels, commit_msg, args.no_commit)
     return 0
+
+
+def cmd_proof_sweep(view: View, args: argparse.Namespace) -> int:
+    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` (every deployed prompt, oldest first) + its issue;
+    an older sweep still pending is superseded by it. A sweep a session has claimed is never rewritten."""
+    import prompt_morning as pm
+
+    date = args.date or pm.day_of(view.now)
+    sid = pm.sweep_id(date)
+    n = len(pm.sweep_rows(view))
+    return write_sweep(
+        view, args, date=date, mine=lambda p: pm.is_sweep(p) and pm.sweep_date(p) == date,
+        opened=pm.open_sweeps(view), rel_new=pm.sweep_rel(view, date), sid=sid,
+        build=lambda issue: pm.build_sweep(view, date, issue), count=f"{n} deployed prompts",
+        issue_title=f"[Ops] {sid}: morning proof sweep {date}",
+        issue_body="Generated prompt `{rel}` (CC29): " + f"{n} deployed prompts to prove live, oldest first.",
+        commit_msg=f"docs(prompts): ops {sid} proof sweep for {date} ({n} prompts)")
+
+
+def cmd_land_sweep(view: View, args: argparse.Namespace) -> int:
+    """CC55 Do 4: write today's ``Ops-LS<yyyymmdd>-Land-Sweep.md`` (every stalled landing: salvage, rebase, needs
+    owner) + its issue, by ``write_sweep``'s rules (the proof sweep's)."""
+    import prompt_landsweep as pls
+    import prompt_morning as pm
+
+    date = args.date or pm.day_of(view.now)
+    sid = pls.land_id(date)
+    rows = pls.land_rows(salvage_rows(view))
+    by_ref = {ref_of(p): p for p in view.prompts}
+    asks = {ref: ask for ref, ask in ((r["ref"], owner_ask(by_ref[r["ref"]])) for r in rows if r["ref"] in by_ref) if ask}
+    return write_sweep(
+        view, args, date=date, mine=lambda p: pls.is_land(p) and pls.land_date(p) == date,
+        opened=pls.open_lands(view), rel_new=pls.land_rel(view, date), sid=sid,
+        build=lambda issue: pls.build_land(view, rows, date, issue, asks), count=f"{len(rows)} stalled landings",
+        issue_title=f"[Ops] {sid}: land sweep {date}",
+        issue_body="Generated prompt `{rel}` (CC55): " + f"{len(rows)} stalled landings, salvage first.",
+        commit_msg=f"docs(prompts): ops {sid} land sweep for {date} ({len(rows)} landings)")
 
 
 def cmd_morning(view: View, args: argparse.Namespace) -> int:
@@ -3875,6 +4198,8 @@ def cmd_morning(view: View, args: argparse.Namespace) -> int:
         print(pm.session_summary(view, top, date))
         return 0
     night_date, night = pm.night_for(date)
+    if args.write and apply_no_unit(view, False, False):  # CC55 Do 1: before the night closes what it proves
+        view = View(view.cfg, view.now)
     old = [it for it in needs_you(view) if it.get("escalated")]  # CC37 Do 2
     closes = pm.night_closes(view, night_date, night, holder=lambda p: pc.live_holder(p.meta, view.live, own_sid()))
     if args.dry_run:  # CC46: what the night would close, and what it keeps, with why; writes nothing
@@ -3971,6 +4296,10 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
 
     sort_args = argparse.Namespace(dry_run=args.dry_run, no_commit=args.no_commit)
     cmd_sort(view, sort_args)
+    if not args.dry_run:  # the sort may have moved files: read them where they are now
+        view = View(view.cfg, view.now)
+    if apply_no_unit(view, args.dry_run, args.no_commit):  # CC55 Do 1
+        view = View(view.cfg, view.now)
     repos = [str(view.spec["repo"])] + [str(r["path"]) for r in view.spec.get("repos") or [] if r.get("path")]
     live = view.live
     live_paths = {str(s.get(k)).rstrip("/") for s in view.sessions if str(s.get("session_id")) in live
@@ -4008,6 +4337,103 @@ def cmd_tidy(view: View, args: argparse.Namespace) -> int:
 
 
 NIGHT_LOCK = "/run/lock/neurogen-nightly.lock"
+
+
+def salvage_rows(view: View, module: str | None = None) -> list[dict[str, Any]]:
+    """CC51 Do 2: one row per stalled prompt (running with its session gone, or on-branch 3 d+ with none) and one per
+    parked tree of the disk report (CC33b names its owning prompt) not already under a stalled prompt, each with its
+    bucket, age, size and suggested outcome (``prompt_salvage``). Reads only."""
+    import prompt_salvage as ps
+
+    main = str(view.spec.get("main_branch") or "main")
+    root = str(view.spec["repo"])
+    rep = disk_report(view) or {}
+    sizes = {str(r.get("path") or "").rstrip("/"): r.get("size") for r in rep.get("kept") or []
+             if r.get("kind") == "worktree"}
+    trees = {wt["path"].rstrip("/"): (repo, wt) for repo, wts, _refs in _repo_trees(view) for wt in wts
+             if not wt.get("main")}
+    repos = [repo for repo, _wts, _refs in _repo_trees(view)]
+
+    def judge(repo: str, wt: dict[str, Any], status: str, ask: str) -> dict[str, Any]:
+        path = (wt.get("path") or "").rstrip("/") or None
+        t = {"path": path, "branch": wt.get("branch"), "repo": repo, "size": sizes.get(path or "")}
+        t.update(ps.tree_bucket(repo, wt, main, view.now))
+        t["outcome"] = ps.suggest(t["bucket"], status, ask)
+        return t
+
+    def wanted(p: pc.Prompt | None) -> bool:
+        return not module or bool(p and p.module.lower() == module.lower())
+
+    stalled = [(p, "running") for m in view.modules for p in m["stalled"]]
+    stalled += [(p, "on-branch") for _mod, p, _tip, _age in stale_branches(view)]
+    rows, seen = [], set()
+    for p, kind in stalled:
+        if not wanted(p):
+            continue
+        status, ask = str(p.meta.get("status") or p.status), owner_ask(p)
+        rec = next((str(r["worktree"]) for r in view.runs_of(p) if r.get("worktree")), None)
+        held = [w for w in prompt_work(view, p, rec) if w["ahead"] is None or w["edits"] is None or w["ahead"] or w["edits"]]
+        found = []
+        for w in held:
+            if w["path"]:
+                repo, wt = trees.get(w["path"].rstrip("/"), (w["repo"], {"path": w["path"], "head": ""}))
+                found.append(judge(repo, wt, status, ask))
+            else:
+                found.append(judge(w["repo"], {"path": None, "head": w["name"], "branch": w["name"]}, status, ask))
+        tip = (pc.commits_of(p.meta) or [None])[-1]
+        if not found and tip:  # no tree or branch left (or it worked in the live tree): judge its recorded tip
+            repo = next((r for r in repos if _has_commit(r, tip)), None)
+            found = [judge(repo, {"path": None, "head": tip, "branch": None}, status, ask)] if repo else [
+                {"path": None, "branch": None, "bucket": "unknown", "outcome": "needs owner", "size": None}]
+        lead = min(found, key=lambda t: ps.OUTCOMES.index(t["outcome"])) if found else None
+        since = _since(p)
+        known = [t["size"] for t in found if t.get("size") and t["path"] not in seen]  # a shared tree counts once
+        seen.update(t["path"] for t in found if t["path"])
+        row = {"kind": kind, "ref": ref_of(p), "module": p.module, "prompt": os.path.join(root, p.rel),
+               "status": status, "trees": found, "bucket": lead["bucket"] if lead else "none",
+               "outcome": lead["outcome"] if lead else ps.suggest("none", status, ask),
+               "age_days": None if since is None else int((view.now - since) // 86400),
+               "size": sum(known) if known else None}
+        row["next"] = ps.next_step(row)
+        rows.append(row)
+    by_rel = {p.rel: p for p in view.prompts}
+    groups, _total = parked_disk(rep)
+    for rel, kept in groups:
+        p = by_rel.get(str(rel)) if rel else None
+        if not wanted(p):
+            continue
+        for k in kept:
+            path = str(k.get("path") or "").rstrip("/")
+            if path in seen or path not in trees or not os.path.isdir(path):
+                continue  # under its stalled prompt already, or gone since the report
+            repo, wt = trees[path]
+            status = str(p.meta.get("status") or p.status) if p else ""
+            t = judge(repo, wt, status, owner_ask(p) if p else "")
+            seen.add(path)
+            row = {"kind": "tree", "ref": ref_of(p) if p else None, "module": p.module if p else None,
+                   "prompt": os.path.join(root, p.rel) if p else None, "status": status, **t}
+            row["next"] = ps.next_step(row)
+            rows.append(row)
+    rows.sort(key=lambda r: (ps.OUTCOMES.index(r["outcome"]), -(r.get("age_days") or 0)))
+    return rows
+
+
+def _has_commit(repo: str, sha: str) -> bool:
+    import prompt_cleanup as pcl
+
+    return pcl.git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+
+
+def cmd_salvage(view: View, args: argparse.Namespace) -> int:
+    """CC51 Do 2: the salvage list, report only (``prompt_salvage`` words it). Never checks out, merges or writes."""
+    import prompt_salvage as ps
+
+    rows = salvage_rows(view, args.module)
+    if args.json:
+        print(json.dumps({"rows": rows, "totals": ps.totals(rows)}, indent=1, default=str))
+    else:
+        print(ps.render(rows))
+    return 0
 
 
 # --- owner holds and deploy requests (CC10) ------------------------------------------------------------------
@@ -4291,6 +4717,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                               "DIR/results.json, a directory holding them (results.json, else the newest), or a verdict")
     verdict.add_argument("--no-tests", dest="no_tests", metavar="WHY", help="a landing with nothing to test (docs, config)")
     s.add_argument("--tested", metavar="SHA", help="with --tests: the commit tested (default: --commit, else its last commit)")
+    red = s.add_mutually_exclusive_group()
+    red.add_argument("--red", metavar="FILE", help="CC52: a run_tests.py --out .json of the branch's test files on the "
+                     "merge base, one failing (BROKEN counts); owed by an app-repo prompt set on-main")
+    red.add_argument("--no-red", dest="no_red", metavar="WHY", help="CC52: no fail-first proof (a refactor, config, docs)")
     s.add_argument("--progress", nargs="+", metavar="N[/M] [text]",
                    help="how far a running prompt is, e.g. --progress 3/6 text (the words after it are its text); "
                         "M defaults to its ## Do items")
@@ -4328,6 +4758,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     pk.add_argument("path", help="the worktree")
     pk.add_argument("--archive", action="store_true", help="do it: patch file, scratch check, remove worktree, -D branch")
     pk.add_argument("--owner", metavar="QUOTE", help="with --archive: the owner's words for it in this session (CC42)")
+    sub.add_parser("slots", help="CCLOAD: slot holders and waiters, load, memory pressure, swap (slots.py status)")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
@@ -4391,6 +4822,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     nx.add_argument("--module", help="one module's prompts")
     nx.add_argument("--parallel", action="store_true", help="every startable prompt, not just the first per module")
     nx.add_argument("--json", action="store_true")
+    st = sub.add_parser("status", help="CC48: each project's progress: running now, run next, can also start, held "
+                                       "back and why, waiting on deploy/proof/owner (reads only)",
+                        usage="%(prog)s [module] [--module M] [--json]")
+    st.add_argument("module_pos", nargs="?", metavar="module", help="one project in full (as --module)")
+    st.add_argument("--module", help="one project in full")
+    st.add_argument("--json", action="store_true")
     tp = sub.add_parser("top", help="the most important open prompts across all modules, with why (reads only)",
                         usage="%(prog)s [N] [module] [--module M] [--json]  (e.g. top 8 security)")
     tp.add_argument("words", nargs="*", metavar="N|module", help="how many (default 10) and/or one module, either order")
@@ -4401,6 +4838,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     ps.add_argument("--dry-run", action="store_true", help="print the prompt, write nothing")
     ps.add_argument("--no-issue", action="store_true", help="create no GitHub issue")
     ps.add_argument("--no-commit", action="store_true")
+    ls = sub.add_parser("land-sweep", help="write today's generated land-sweep prompt (every stalled landing: salvage, "
+                                           "rebase, needs owner) + its issue (CC55)")
+    ls.add_argument("--date", help="YYYY-MM-DD (default today)")
+    ls.add_argument("--dry-run", action="store_true", help="print the prompt, write nothing")
+    ls.add_argument("--no-issue", action="store_true", help="create no GitHub issue")
+    ls.add_argument("--no-commit", action="store_true")
     nf = sub.add_parser("night-fixes", help="one fix prompt + issue per NEW failure of the finished night (CC29b)")
     nf.add_argument("--date", help="the morning, YYYY-MM-DD (default today: reads the night before)")
     nf.add_argument("--night", help="the night's own date (its JSON's name) instead of --date")
@@ -4411,6 +4854,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                                      "close stale deploy requests (CC29b)")
     td.add_argument("--dry-run", action="store_true", help="print what it would do, change nothing")
     td.add_argument("--no-commit", action="store_true")
+    sv = sub.add_parser("salvage", help="CC51: each stalled prompt and parked tree with its bucket (merged, ready, "
+                                        "conflicting, uncommitted, stale), age, size and suggested outcome (reads only)")
+    sv.add_argument("--module", help="only this module's prompts")
+    sv.add_argument("--json", action="store_true")
     mo = sub.add_parser("morning", help="the morning report (prints; --write saves reports/morning/<date>.md)")
     mo.add_argument("--date", help="YYYY-MM-DD (default today)")
     mo.add_argument("--write", action="store_true")
@@ -4493,8 +4940,8 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 # CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
-REFRESHING = ("set", "claim", "run", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "night-fixes",
-              "tidy")
+REFRESHING = ("set", "claim", "run", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "land-sweep",
+              "night-fixes", "tidy")
 
 
 def refreshes(args: argparse.Namespace) -> bool:
@@ -4534,6 +4981,10 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_prompts(view, args)
     if args.cmd == "park":
         return cmd_park(view, args)
+    if args.cmd == "slots":
+        import slots
+        print(slots.status_text())
+        return 0
     if args.cmd == "sbx-path":
         return cmd_sbx_path(view, args)
     if args.cmd in ("claim", "run"):
@@ -4556,12 +5007,18 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_next(view, args)
     if args.cmd == "top":
         return cmd_top(view, args)
+    if args.cmd == "status":
+        return cmd_status(view, args)
     if args.cmd == "proof-sweep":
         return cmd_proof_sweep(view, args)
+    if args.cmd == "land-sweep":
+        return cmd_land_sweep(view, args)
     if args.cmd == "morning":
         return cmd_morning(view, args)
     if args.cmd == "night-fixes":
         return cmd_night_fixes(view, args)
+    if args.cmd == "salvage":
+        return cmd_salvage(view, args)
     if args.cmd == "tidy":
         return cmd_tidy(view, args)
     if args.cmd == "issues":

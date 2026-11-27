@@ -44,6 +44,10 @@
     "module_aliases": {
       "Sec": "security"
     },
+    "project_order": [
+      {"_comment": "CC48: hold engine EC2-EC4 until these crm prompts are done or deployed (only/until omitted = the whole module)",
+       "first": "crm", "then": "engine", "only": ["EC2", "EC3", "EC4"], "until": ["CRM12", "CRM13"]}
+    ],
     "message": "`{prompt}` is still `running`. Set its final status: `python3 {script} set {ref} done|deployed|on-main|on-branch|blocked --commit <sha> --notes '<one line>'` (it commits the prompt, its module README and the board with a pathspec).",
     "worktree_root": "/var/lib/project-worktrees",
     "archive_dir": "/var/lib/project-ops/archive",

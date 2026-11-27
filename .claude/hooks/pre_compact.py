@@ -19,6 +19,13 @@ try:
 except ImportError:
     pass  # dotenv is optional
 
+try:
+    sys.path.insert(0, str(Path(__file__).parent / "utils"))
+    from handoff_draft import write as write_handoff  # CC50: reports/handoffs/<sid8>.md
+except Exception:  # the handoff draft must never break this hook
+    def write_handoff(payload, event):
+        return None
+
 
 def log_pre_compact(input_data):
     """Log pre-compact event to logs directory."""
@@ -91,6 +98,7 @@ def main():
         
         # Log the pre-compact event
         log_pre_compact(input_data)
+        write_handoff(input_data, "PreCompact")
         
         # Create backup if requested
         backup_path = None

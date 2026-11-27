@@ -179,6 +179,17 @@ def inbox_text(session_id, kinds=None):
         return ""
 
 
+CONTEXT_CAP = 8000  # CC49: SessionStart adds at most this many characters (ECC limitSessionStartContext)
+TRUNCATED_NOTE = "\n… truncated: see /cc"
+
+
+def cap_context(text, limit=CONTEXT_CAP):
+    """CC49: ``text`` cut to at most ``limit`` characters, the note included, when it is longer."""
+    if len(text) <= limit:
+        return text
+    return text[:limit - len(TRUNCATED_NOTE)] + TRUNCATED_NOTE
+
+
 def main():
     try:
         # Parse command line arguments
@@ -212,7 +223,7 @@ def main():
                 output = {
                     "hookSpecificOutput": {
                         "hookEventName": "SessionStart",
-                        "additionalContext": context
+                        "additionalContext": cap_context(context)
                     }
                 }
                 print(json.dumps(output))

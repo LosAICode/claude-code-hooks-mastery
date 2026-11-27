@@ -14,6 +14,20 @@ Sub-agents are specialized Claude Code workers defined as markdown files in `.cl
 | LLM/AI Research | `llm-ai-agents-and-eng-research.md` | — | AI research specialist for latest LLM/agent news |
 | Work Completion Summary | `work-completion-summary.md` | — | TTS audio summaries of completed work |
 
+## Review rules (CC52)
+
+The rules for any code review here: the `code-reviewer` agent (`.claude/agents/code-reviewer.md`) and the built-in
+`/code-review` (ideas from ECC's `orch-review` workflow; nothing installed).
+
+- **One finding per piece of code.** Each finding quotes the code it is about; findings that quote the same code are
+  merged into one, which lists every check that found it.
+- **A second read of every serious finding.** Every HIGH or CRITICAL finding (the agent's `errors`) is read again
+  to try to refute it. An unsure verdict counts as refuted: it is reported as refuted, not as a finding to fix.
+- **Fail closed.** If any part of the review could not run (a file unread, a check that failed, a reviewer that
+  died), the verdict is "incomplete", never PASS, and the review says what did not run.
+
+`/verify` stays a self-review in one context: it spawns no reviewers (CC52 Never).
+
 ## Team Agents
 
 Located in `.claude/agents/team/`:
