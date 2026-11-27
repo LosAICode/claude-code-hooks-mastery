@@ -27,6 +27,12 @@ def no_auto_comment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_next_cache(monkeypatch):
+    """CC56: commands rewrite next.json and push owner changes; no test does unless it asks (CC_NEXT_CACHE=1)."""
+    monkeypatch.setenv("CC_NEXT_CACHE", "0")
+
+
+@pytest.fixture(autouse=True)
 def no_real_transcripts(tmp_path_factory, monkeypatch):
     """CC42: owner quotes are checked against the calling session's transcript. A test run from inside a Claude
     session would otherwise read that session's real transcript (its pid is an ancestor); no test does unless it

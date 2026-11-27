@@ -43,7 +43,8 @@ mkdir -p "$(dirname "$LOG")"
 # CC29b: the morning (fix prompts, tidy, proof sweep, report, one line to the owner) runs as soon as the night ends;
 # cron at 07:20 is the fallback (`morning_run.py` runs once a day and waits out a night that still runs).
 # CC50: between them, MEMORY.md's "Current work" is trimmed to its cap (memory_trim.py --apply; never from /cc).
-setsid nohup bash -c 'python3 "$1/scripts/nightly.py" test --date "$2"; python3 "$1/scripts/memory_trim.py" --apply; python3 "$1/scripts/morning_run.py"' \
+# CC56: last, next.json is rewritten so a red night is pushed to the owner once (command_center.py next-cache).
+setsid nohup bash -c 'python3 "$1/scripts/nightly.py" test --date "$2"; python3 "$1/scripts/memory_trim.py" --apply; python3 "$1/scripts/morning_run.py"; python3 "$1/scripts/command_center.py" next-cache' \
     night "$HOOKS" "$DATE" >> "$LOG" 2>&1 < /dev/null &
 PID=$!
 sleep 3

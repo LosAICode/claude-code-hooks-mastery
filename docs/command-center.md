@@ -1076,6 +1076,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |
 | `project_order` | (CC48) `[{"first": "crm", "then": "engine", "only": ["EC2", …], "until": ["CRM12", …]}]`: `next`, `top`, `status` and the module's Next hold the `then` prompts named in `only` (the whole module when omitted) as `held: crm first (n of m open)` until every `until` prompt of `first` (all of them when omitted) is done or deployed; a prompt an open `until` prompt waits on is never held (`not held: crm needs it (CRM16)`). It also orders `status` and the landing's Projects |
+| `notify_cmd` | (CC56) the command that gets each owner push, as an argv list (`["curl", "-s", "-d", "@-", "https://ntfy.example/topic"]`), the message on stdin; exit 0 = sent. Unset or failing: the owner inbox (`<tracker>/inbox/owner-inbox.jsonl`) |
 | `prod_revision` | `deploy-plan`: a read-only shell query printing prod's `alembic_version` head(s), e.g. `psql -h 127.0.0.1 -U postgres -d neurogenserver -tAc 'SELECT version_num FROM alembic_version'`; unset = "alembic_version unread" |
 
 ## Migration
@@ -1311,3 +1312,28 @@ were in `/cc` itself:
   stage header counts them (`⚠ N late`). `status` Waiting rows carry the same mark (`prompt_plan.LATE_S`, `is_late`).
 
 Tests: `tests/test_command_center_cc55.py`.
+
+## A live "what's next": the status line and one push per change (CC56, 2026-11-27)
+
+The owner sees what's next without typing `/cc-status` (each call costs a turn of context) and without opening the
+page (a file on the server).
+
+- **The cache.** `prompt_next.refresh` writes `<tracker>/next.json` atomically (tmp + `os.replace`): `next` (the
+  full path of the morning's first Top pick), `next_ref`, `runnable` (`next --parallel`'s Can start now) and `runnable_paths` (ref → full path, the push's `run <path>`), `proofs_owed`
+  (the morning's count), `deploy` (`next` window `HH:MM`, None when windows are off; `last` window record: window,
+  start, result, needs, why), `requests_waiting` (open restart requests), `night` (last finished night: date,
+  new_failures, known, files), `updated`, `sent` (push keys, last 200).
+- **Writers.** Every command that refreshes the page (`set`, `claim`/`run`, `request`, `deploy-run`, `night-fixes`,
+  `tidy`, …; never a `--dry-run`) as a bounded tail step; `command_center.py next-cache` from cron every 10 min, after
+  each deploy window's record (`deploy_windows.refresh_next`) and last in the night chain (`night_launch.sh`).
+  `CC_NEXT_CACHE=0` turns the tail step off (the tests' conftest sets it).
+- **The status line.** `.claude/status_lines/status_line_v6.py` `next_segment` reads `next.json` only (no git, no
+  command center import) and appends `next: <prompt> · N proofs owed · deploy HH:MM OK|WAIT|FAILED [· night N red]`;
+  the deploy word is how the last window ended. Over 30 min old: `next: stale`. No file: no segment.
+- **Push.** Each owner fact is a key: `runnable:<ref>`, `window:<start>:<result>` (a window that WAITs, fails or needs
+  the owner), `request:<id>`, `night:<date>:new-failures`. A key not in the previous cache's `sent` is sent once, via
+  `notify_cmd` or the owner inbox (`prompt_inbox`, id `owner-inbox`), and kept in `sent`. The first cache ever written
+  only records what is true (no flood). Messages carry refs, paths, counts and commands only: never a secret or a
+  customer name.
+
+Tests: `tests/test_command_center_cc56.py`.
