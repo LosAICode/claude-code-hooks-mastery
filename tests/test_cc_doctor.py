@@ -308,6 +308,25 @@ def test_stalled_prompts_uses_the_counts_block():
     assert got["stalled prompts"].status == "WARN" and got["stalled prompts"].text == "2 stalled, 1 stale claim(s)"
 
 
+def test_a_slow_audit_warns_and_gets_the_long_timeout():
+    seen = {}
+
+    def run(cmd, cwd=None, timeout=60):
+        if "audit" in cmd:
+            seen["timeout"] = timeout
+            return 124, "", f"did not finish in {timeout} s"
+        return 0, json.dumps({"work_queue": {}}) if "--json" in cmd else "", ""
+
+    got = {c.name: c for c in cd.check_command_center(Path("/x"), False, run=run)}
+    assert seen["timeout"] == cd.AUDIT_TIMEOUT_S >= 300
+    assert got["audit"].status == "WARN" and "did not finish" in got["audit"].text and got["audit"].fix
+
+
+def test_run_reports_a_timeout_as_124():
+    rc, _o, err = cd._run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.5)
+    assert rc == 124 and "did not finish" in err
+
+
 def test_the_pytest_probe_never_runs_in_the_project_tree(tmp_path):
     calls = []
 

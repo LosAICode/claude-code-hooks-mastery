@@ -1350,7 +1350,7 @@ Owner 11-27: "any features should be built internally first and then to Control 
   WARN, FAIL or OFF (not set up), every WARN and FAIL followed by its `fix:` line; exit 0 with no FAIL, 1 with any;
   `--json` for scripts, `--online` adds the GitHub `issues` check. It runs before the config is read, so a broken
   config is diagnosed, not refused. Read-only (the Command Center checks run `prompts`, `--json` and `audit`, which
-  write nothing). It takes about two minutes here: `audit` is most of it. Sections: Tools, Install, Settings, Hooks,
+  write nothing). It takes about two minutes here: `audit` is most of it (its limit is 300 s; past that it is a WARN, not a FAIL). Sections: Tools, Install, Settings, Hooks,
   Version, Command Center (misfiled, stalled, audit, issues, next.json), Optional (unit map, nightly, deploy windows,
   test runner), Memory.
 - **Not a Control Tower install.** A clone without `VERSION` (this one) turns the install-only checks OFF: version,
