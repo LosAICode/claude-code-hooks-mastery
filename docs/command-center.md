@@ -28,6 +28,9 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
 | `/cc request(s)`, `deploy-plan`, `deploy-ready`, `deploy-check`, `deploy-run`, `hold`/`unhold` | The deploy queue and the one restart path (owner OK only) | `deploy-run` restarts |
 | `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
+| `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory), each problem with its `fix:`; exit 1 on any FAIL | no |
+| `/cc where` | CC57: the config file in use, the project repo, its prompts folder, README and CLAUDE.md | no |
+| `/new-prompt <task>` / `/new-project <idea>` | CC57 (Fable): session-sized prompt files by the README rules, one issue each, the `run /full/path` lines / a plan, its modules and prompts | yes (prompts) |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
 | `/deploy` | The owner's restart: deploy-run with the owner's OK, detached | restarts |
 | `/sessions` | Every session the hooks have seen (state, task, worktree, last commit) | no |
@@ -1337,3 +1340,38 @@ page (a file on the server).
   customer name.
 
 Tests: `tests/test_command_center_cc56.py`.
+
+## Doctor, `where`, `/new-prompt`, `/new-project` (CC57, 2026-11-27)
+
+Owner 11-27: "any features should be built internally first and then to Control Tower". These came from Control Tower
+(TW1-TW3, v0.4.0 `8d65e3d`); from now on a feature lands here first and a TW prompt mirrors it.
+
+- **`command_center.py doctor`** (`scripts/cc_doctor.py`): what is wrong with this install, one line per check, PASS,
+  WARN, FAIL or OFF (not set up), every WARN and FAIL followed by its `fix:` line; exit 0 with no FAIL, 1 with any;
+  `--json` for scripts, `--online` adds the GitHub `issues` check. It runs before the config is read, so a broken
+  config is diagnosed, not refused. Read-only (the Command Center checks run `prompts`, `--json` and `audit`, which
+  write nothing). It takes about two minutes here: `audit` is most of it. Sections: Tools, Install, Settings, Hooks,
+  Version, Command Center (misfiled, stalled, audit, issues, next.json), Optional (unit map, nightly, deploy windows,
+  test runner), Memory.
+- **Not a Control Tower install.** A clone without `VERSION` (this one) turns the install-only checks OFF: version,
+  unmerged `.ct-new` updates, and the project CLAUDE.md `<...>` holes (NeuroGen's CLAUDE.md has `<module>/<ID>` as
+  documentation). The project folder grant is read from the local, project and user settings; missing, it is a
+  WARN here (sessions edit the project in auto mode), a FAIL on a Control Tower install.
+- **Key files** are found in the clone or under HOME: `/verify` and `fable-plans-opus-codes` are user-level on this
+  box (`~/.claude/commands/verify.md`, `~/.claude/skills/`); `install_update.py` counts only on a Control Tower install.
+- **Cron lines.** next.json is checked only when this clone's `command_center.py next-cache` is in the crontab (the
+  CC56 line); the nightly is on when `nightly.test_cmd` is set or this clone's `scripts/night_launch.sh` is in it.
+  So a worktree's doctor shows both OFF; the live tree's shows them.
+- **Stalled prompts** come from `--json`'s `work_queue.counts` (`stalled` beside it is the list of rows).
+- **Test runner.** The probe asks the project's `venv/bin/python` (else `python3`) to `import pytest` from `/`:
+  never `pytest` with the project as cwd, which would load its conftest (in the live tree that boots production: NeuroGen CLAUDE.md §1).
+- **`command_center.py where`**: `config:`, `repo:`, `prompts:`, `readme:`, `project_guide:`, one per line. The
+  planning commands start with it, so a second project (`SESSION_TRACKER_CONFIG=<its config>`) gets its own paths.
+- **`/new-prompt <task>`** and **`/new-project <idea>`** (`.claude/commands/`, `model: fable`): plan only. They read
+  the README rules, ask at most three (eight) questions, write prompts with the README frontmatter, a
+  `` Paste: `run /full/path` `` line, Goal / Context / Do / Done when (one `live:` bullet) / Tests / Proof, open one
+  GitHub issue per prompt (duplicate check first), run `--board`, commit with a pathspec, check `audit --module`, and
+  reply with the full `run` lines. How to ask for a good prompt: `docs/writing-prompts.md`.
+
+Tests: `tests/test_cc_doctor.py` (a temp copy of this repo with its own HOME, config and project; never the live
+config).

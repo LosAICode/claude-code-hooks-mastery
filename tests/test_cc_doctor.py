@@ -1,0 +1,412 @@
+"""CC57 (#1410): ``command_center.py doctor`` and ``where``, ported from Control Tower (TW1-TW3, v0.4.0 ``8d65e3d``).
+
+One line per check, PASS/WARN/FAIL/OFF, every WARN or FAIL with the fix; exit 0 with no FAIL, 1 with any; read-only.
+Control Tower's tests build their fixture with ``install.sh``; the command center has no installer, so the fixture
+is a temp copy of this repo with a hand-made HOME, tracker config and project (never the live config). The CC57
+adaptations (no ``VERSION`` = not a Control Tower install, key files under HOME, ``work_queue.counts``, cron lines,
+the pytest probe outside the project tree) have their own tests below.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import cc_doctor as cd  # noqa: E402
+
+SKIP = shutil.ignore_patterns(".git", "reports", "__pycache__", "tests", "logs", "parked", "settings.local.json",
+                              "*.log", "*.jsonl")
+
+
+def _git(cwd, *args):
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
+
+
+@pytest.fixture
+def setup(tmp_path):
+    ct = tmp_path / "ct"
+
+    def ignore(d, names):  # this clone's own CLAUDE.md imports the live project: the fixture writes its own
+        return set(SKIP(d, names)) | ({"CLAUDE.md"} if Path(d) == ROOT else set())
+
+    shutil.copytree(ROOT, ct, ignore=ignore)
+    proj = tmp_path / "proj"
+    (proj / "Documentation" / "Prompts" / "Ops" / "Pending").mkdir(parents=True)
+    _git(tmp_path, "init", "-q", "-b", "main", str(proj))
+    (proj / "CLAUDE.md").write_text("# Project\n\nRun `make test`.\n")
+    (proj / "Documentation" / "Prompts" / "README.md").write_text("# Prompts\n")
+    (proj / "deploy.json").write_text(json.dumps({"rules": [{"paths": ["web/**"], "units": ["web"]}]}))
+    (ct / "CLAUDE.md").write_text(f"# Sessions here work on the project\n@{proj}/CLAUDE.md\n")
+    (ct / ".claude" / "settings.local.json").write_text(json.dumps({"permissions": {"additionalDirectories": [str(proj)]}}))
+    home = tmp_path / "home"
+    tracker = home / ".claude" / "session-tracker"
+    tracker.mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps({"autoCompactWindow": 400000, "cleanupPeriodDays": 99}))
+    (tracker / "config.json").write_text(json.dumps({
+        "session_log": {"dest": str(proj / "Session-Log.md")},
+        "prompts": {"repo": str(proj), "root": "Documentation/Prompts", "unit_map": "deploy.json"}}))
+    # the user-level key files of the command center's box (CC57): /verify and the planning skill
+    for rel in (".claude/commands/verify.md", ".claude/skills/fable-plans-opus-codes/SKILL.md"):
+        (ct / rel).unlink(missing_ok=True)
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("# user level\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSION_TRACKER", "CLAUDE"))}
+    env.update(HOME=str(home), CC_NEXT_CACHE="0", CC_AUTO_COMMENT="0", CC_LANDING_CACHE="off")
+    return {"ct": ct, "proj": proj, "home": home, "env": env, "tracker": tracker}
+
+
+def doctor(s, *flags):
+    got = subprocess.run([sys.executable, str(s["ct"] / "scripts" / "command_center.py"), "doctor", *flags],
+                         capture_output=True, text=True, env=s["env"], cwd=str(s["ct"]), timeout=300)
+    return got.returncode, got.stdout + got.stderr
+
+
+def checks(s):
+    rc, out = doctor(s, "--json")
+    return rc, json.loads(out)["checks"]
+
+
+def by_name(rows, name):
+    hit = [r for r in rows if r["name"] == name]
+    assert hit, f"no check named {name!r}: " + ", ".join(r["name"] for r in rows)
+    return hit[0]
+
+
+def assert_fails(s, name, fix_bit):
+    rc, out = doctor(s)
+    assert rc == 1, out
+    lines = out.splitlines()
+    i = next((n for n, line in enumerate(lines) if line.startswith("FAIL") and name in line), None)
+    assert i is not None, out
+    assert i + 1 < len(lines) and "fix:" in lines[i + 1] and fix_bit in lines[i + 1], out
+
+
+# Control Tower's (TW1) ---------------------------------------------------------------------------------------------
+
+def test_fresh_copy_has_no_fail_and_hooks_warn(setup):
+    rc, out = doctor(setup)
+    assert rc == 0, out
+    assert out.startswith(f"Command Center doctor: {setup['ct']}"), out
+    assert not [line for line in out.splitlines() if line.startswith("FAIL")], out
+    hooks = [line for line in out.splitlines() if "session record" in line]
+    assert hooks and hooks[0].startswith("WARN"), out
+    assert f"start `claude` from {setup['ct']}" in out
+
+
+def test_every_warn_and_fail_carries_a_fix(setup):
+    _rc, rows = checks(setup)
+    for r in rows:
+        if r["status"] in ("WARN", "FAIL"):
+            assert r["fix"], r
+
+
+def test_a_session_record_makes_hooks_pass(setup):
+    (setup["tracker"] / "abc123.json").write_text(json.dumps({
+        "session_id": "abc123", "state": "ended", "cwd": str(setup["ct"]), "started": "2026-11-27T10:00:00Z",
+        "last_seen": "2026-11-27T10:00:05Z"}))
+    rc, rows = checks(setup)
+    hooks = by_name(rows, "hooks: session record")
+    assert hooks["status"] == "PASS" and "newest 2026-11-27T10:00:05Z" in hooks["text"]
+    assert rc == 0
+
+
+def test_json_form(setup):
+    rc, out = doctor(setup, "--json")
+    data = json.loads(out)
+    assert rc == 0 and data["ok"] is True
+    for r in data["checks"]:
+        assert set(r) >= {"section", "name", "status", "text", "fix"}
+        assert r["status"] in ("PASS", "WARN", "FAIL", "OFF")
+
+
+def test_missing_project_claude_md_fails(setup):
+    (setup["proj"] / "CLAUDE.md").unlink()
+    assert_fails(setup, "CLAUDE.md import", "checkout -- CLAUDE.md")
+
+
+def test_no_import_line_names_the_line_to_add_and_no_installer(setup):
+    (setup["ct"] / "CLAUDE.md").write_text("# nothing imported\n")
+    assert_fails(setup, "CLAUDE.md import", f"`@{setup['proj']}/CLAUDE.md`")
+    _rc, out = doctor(setup)
+    assert not [line for line in out.splitlines() if "fix:" in line and "install.sh" in line], out
+
+
+def test_config_placeholder_fails(setup):
+    path = setup["tracker"] / "config.json"
+    cfg = json.loads(path.read_text())
+    cfg["session_log"]["dest"] = "/path/to/your/project/docs/Session-Log.md"
+    path.write_text(json.dumps(cfg))
+    assert_fails(setup, "config placeholders", "session_log.dest")
+
+
+def test_hook_pointing_at_a_missing_file_fails(setup):
+    path = setup["ct"] / ".claude" / "settings.json"
+    path.write_text(path.read_text().replace(".claude/hooks/stop.py", ".claude/hooks/gone.py"))
+    assert_fails(setup, "hook files", "gone.py")
+
+
+def test_broken_unit_map_fails(setup):
+    (setup["proj"] / "deploy.json").write_text("{ not json")
+    assert_fails(setup, "unit map", "deploy.json")
+
+
+def test_doctor_writes_nothing(setup):
+    def snapshot():
+        out = {}
+        for base in (setup["ct"], setup["proj"], setup["home"]):
+            for p in base.rglob("*"):
+                # gh keeps its own state (device-id) under HOME when `gh auth status` runs: not doctor's write
+                if p.is_file() and not {"__pycache__", ".git", "gh"} & set(p.parts):
+                    out[str(p)] = p.stat().st_mtime_ns
+        return out
+
+    before = snapshot()
+    doctor(setup)
+    assert snapshot() == before
+
+
+def test_a_missing_key_file_fails(setup):
+    (setup["ct"] / ".claude" / "commands" / "new-prompt.md").unlink()
+    assert_fails(setup, "key files", "new-prompt.md")
+
+
+# TW2: version and .ct-new on a Control Tower install (a clone with VERSION) ---------------------------------------
+
+@pytest.fixture
+def clones(tmp_path):
+    """An origin at VERSION 0.4.0 (one commit after 0.3.0) and a clone of it."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    for k, v in (("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")):
+        _git(origin, "config", k, v)
+    for v in ("0.3.0", "0.4.0"):
+        (origin / "VERSION").write_text(v + "\n")
+        _git(origin, "add", "VERSION")
+        _git(origin, "commit", "-q", "-m", v)
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    return origin, clone
+
+
+def test_version_up_to_date_passes(clones):
+    (c,) = cd.check_version(clones[1], online=False)
+    assert c.status == "PASS" and "0.4.0" in c.text
+
+
+def test_version_behind_origin_warns_with_the_update_fix(clones):
+    _git(clones[1], "reset", "-q", "--hard", "HEAD~1")
+    (c,) = cd.check_version(clones[1], online=False)
+    assert c.status == "WARN" and "0.3.0" in c.text and "0.4.0" in c.text
+    assert "git pull && ./install.sh --diff" in c.fix
+
+
+def test_version_online_fetches_first(clones):
+    origin, clone = clones
+    (origin / "VERSION").write_text("0.5.0\n")
+    _git(origin, "commit", "-q", "-am", "0.5.0")
+    assert cd.check_version(clone, online=False)[0].status == "PASS"  # origin/main not fetched yet
+    (c,) = cd.check_version(clone, online=True)
+    assert c.status == "WARN" and "0.5.0" in c.text
+
+
+def test_a_ct_new_file_in_the_project_warns_on_a_control_tower_install(tmp_path):
+    clone, proj = tmp_path / "ct", tmp_path / "proj"
+    (clone / "templates" / "project").mkdir(parents=True)
+    (clone / "templates" / "project" / "deploy.json").write_text("{}")
+    (clone / "VERSION").write_text("0.4.0\n")
+    proj.mkdir()
+    (proj / "deploy.json.ct-new").write_text("{}")
+    (c,) = cd.check_ct_new(clone, str(proj))
+    assert c.status == "WARN" and "deploy.json.ct-new" in c.text and "deploy.json" in c.fix
+
+
+# CC57: the command center is not a Control Tower install ----------------------------------------------------------
+
+def test_no_version_turns_the_install_only_checks_off(setup):
+    rc, rows = checks(setup)
+    for name in ("version", "unmerged updates", "project CLAUDE.md filled in"):
+        r = by_name(rows, name)
+        assert r["status"] == "OFF" and "no VERSION" in r["text"], r
+    assert rc == 0
+
+
+def test_project_claude_md_holes_do_not_warn_here(setup):
+    (setup["proj"] / "CLAUDE.md").write_text("# Project\n\nSet `<module>/<ID>` and <first 4 chars of the id>.\n")
+    _rc, rows = checks(setup)
+    assert by_name(rows, "project CLAUDE.md filled in")["status"] == "OFF"
+
+
+def test_key_files_found_under_home_pass(setup):
+    _rc, rows = checks(setup)
+    r = by_name(rows, "key files")
+    assert r["status"] == "PASS" and "2 of them under" in r["text"], r
+
+
+def test_a_user_level_key_file_missing_everywhere_fails(setup):
+    (setup["home"] / ".claude" / "commands" / "verify.md").unlink()
+    assert_fails(setup, "key files", "verify.md")
+
+
+def test_install_update_is_a_key_file_only_on_a_control_tower_install(tmp_path):
+    clone = tmp_path / "ct"
+    for rel in cd.KEY_FILES:
+        (clone / rel).parent.mkdir(parents=True, exist_ok=True)
+        (clone / rel).write_text("x")
+    assert cd.check_key_files(clone)[0].status == "PASS"
+    (clone / "VERSION").write_text("0.4.0\n")
+    (c,) = cd.check_key_files(clone)
+    assert c.status == "FAIL" and "install_update.py" in c.text
+
+
+def test_the_grant_is_read_from_user_settings_too(setup):
+    (setup["ct"] / ".claude" / "settings.local.json").write_text("{}")
+    user = setup["home"] / ".claude" / "settings.json"
+    data = json.loads(user.read_text())
+    data["permissions"] = {"additionalDirectories": [str(setup["proj"])]}
+    user.write_text(json.dumps(data))
+    _rc, rows = checks(setup)
+    r = by_name(rows, "project folder grant")
+    assert r["status"] == "PASS" and str(user) in r["text"], r
+
+
+def test_no_grant_warns_here_and_fails_on_a_control_tower_install(setup):
+    (setup["ct"] / ".claude" / "settings.local.json").write_text("{}")
+    rows = cd.check_settings(setup["ct"], setup["home"], str(setup["proj"]))
+    r = next(c for c in rows if c.name == "project folder grant")
+    assert r.status == "WARN" and "additionalDirectories" in r.fix
+    (setup["ct"] / "VERSION").write_text("0.4.0\n")
+    rows = cd.check_settings(setup["ct"], setup["home"], str(setup["proj"]))
+    assert next(c for c in rows if c.name == "project folder grant").status == "FAIL"
+
+
+@pytest.mark.parametrize("queue, want", [
+    ({"counts": {"stalled": 3, "stale_claims": 2}, "stalled": [{"a": 1}]}, (3, 2)),  # the command center's shape
+    ({"stalled": 4, "stale_claims": 1}, (4, 1)),  # flat ints
+    ({"stalled": [{"a": 1}, {"b": 2}]}, (2, 0)),  # a bare list
+    ({}, (0, 0)),
+])
+def test_queue_counts_reads_the_work_queue_shapes(queue, want):
+    assert cd.queue_counts(queue) == want
+
+
+def test_stalled_prompts_uses_the_counts_block():
+    queue = {"counts": {"stalled": 2, "stale_claims": 1}, "stalled": [{"x": 1}, {"y": 2}]}
+
+    def run(cmd, cwd=None, timeout=60):
+        if "--json" in cmd:
+            return 0, json.dumps({"work_queue": queue}), ""
+        return 0, "", ""
+
+    got = {c.name: c for c in cd.check_command_center(Path("/x"), False, run=run)}
+    assert got["stalled prompts"].status == "WARN" and got["stalled prompts"].text == "2 stalled, 1 stale claim(s)"
+
+
+def test_the_pytest_probe_never_runs_in_the_project_tree(tmp_path):
+    calls = []
+
+    def run(cmd, cwd=None, timeout=60):
+        calls.append((cmd, cwd))
+        return 0, "pytest 9.0.0\n", ""
+
+    repo = tmp_path / "proj"
+    (repo / "venv" / "bin").mkdir(parents=True)
+    (repo / "venv" / "bin" / "python").write_text("")
+    got = {c.name: c for c in cd.check_optional({"repo": str(repo)}, {}, tmp_path / "c.json", run=run,
+                                                clone=tmp_path / "ct")}
+    assert got["test runner"].status == "PASS"
+    probe = [(cmd, cwd) for cmd, cwd in calls if "pytest" in " ".join(cmd)]
+    assert probe and all(cwd == "/" for _cmd, cwd in probe), probe
+    assert probe[0][0][0] == str(repo / "venv" / "bin" / "python")
+    assert not any("-m" in cmd and "pytest" in cmd for cmd, _cwd in probe)
+
+
+def _cron(lines):
+    return lambda cmd, cwd=None, timeout=30: (0, "".join(f"{x}\n" for x in lines), "")
+
+
+def test_nightly_passes_on_this_clones_night_launch_cron_line(tmp_path):
+    clone = tmp_path / "ct"
+    line = f"0 21 * * * {clone}/scripts/night_launch.sh --cron >/dev/null 2>&1"
+    got = {c.name: c for c in cd.check_optional({"repo": str(tmp_path)}, {}, tmp_path / "c.json",
+                                                run=_cron([line]), clone=clone)}
+    assert got["nightly"].status == "PASS" and "0 21 * * *" in got["nightly"].text
+
+
+def test_nightly_is_off_for_another_clones_or_a_commented_line(tmp_path):
+    clone = tmp_path / "ct"
+    lines = ["0 21 * * * /elsewhere/scripts/night_launch.sh --cron", f"# 0 21 * * * {clone}/scripts/night_launch.sh"]
+    got = {c.name: c for c in cd.check_optional({"repo": str(tmp_path)}, {}, tmp_path / "c.json",
+                                                run=_cron(lines), clone=clone)}
+    assert got["nightly"].status == "OFF"
+
+
+# CC56: the live next view ----------------------------------------------------------------------------------------
+
+def test_next_json_is_off_without_the_cron_line_and_names_the_cc56_line(tmp_path):
+    other = "*/10 * * * * python3 /elsewhere/scripts/command_center.py next-cache"  # another clone's line
+    clone = tmp_path / "ct"
+    got = cd.check_next(clone, tmp_path / "tracker", 1e9, run=_cron([other]))
+    assert [(c.name, c.status) for c in got] == [("next.json", "OFF")]
+    assert f"{clone}/scripts/command_center.py next-cache" in got[0].fix and "crontab -e" in got[0].fix
+
+
+def test_next_json_off_fix_on_a_control_tower_install(tmp_path):
+    clone = tmp_path / "ct"
+    clone.mkdir()
+    (clone / "VERSION").write_text("0.4.0\n")
+    got = cd.check_next(clone, tmp_path / "tracker", 1e9, run=_cron([]))
+    assert "install_schedule.py --apply" in got[0].fix
+
+
+@pytest.mark.parametrize("age_min, status", [(None, "WARN"), (5, "PASS"), (31, "WARN")])
+def test_next_json_freshness_with_the_cron_installed(tmp_path, age_min, status):
+    clone, tracker, now = tmp_path / "ct", tmp_path / "tracker", 2e9
+    tracker.mkdir()
+    if age_min is not None:
+        (tracker / "next.json").write_text("{}")
+        os.utime(tracker / "next.json", (now - age_min * 60, now - age_min * 60))
+    line = f"*/10 * * * * nice -n 10 /usr/bin/python3 {clone}/scripts/command_center.py next-cache >/dev/null 2>&1"
+    got = cd.check_next(clone, tracker, now, run=_cron([line]))
+    assert got[0].status == status
+    assert status == "PASS" or "next-cache" in got[0].fix
+
+
+def test_doctor_shows_the_next_json_line(setup):
+    _rc, rows = checks(setup)
+    assert by_name(rows, "next.json")["status"] in ("OFF", "PASS", "WARN")
+
+
+# CC57: where, and the two planning commands ----------------------------------------------------------------------
+
+def test_where_prints_the_config_and_its_paths(setup):
+    got = subprocess.run([sys.executable, str(setup["ct"] / "scripts" / "command_center.py"), "where"],
+                         capture_output=True, text=True, env=setup["env"], cwd=str(setup["ct"]), timeout=120)
+    assert got.returncode == 0, got.stderr
+    lines = dict(line.split(": ", 1) for line in got.stdout.splitlines())
+    prompts = setup["proj"] / "Documentation" / "Prompts"
+    assert lines == {"config": str(setup["tracker"] / "config.json"), "repo": str(setup["proj"]),
+                     "prompts": str(prompts), "readme": str(prompts / "README.md"),
+                     "project_guide": str(setup["proj"] / "CLAUDE.md")}
+
+
+@pytest.mark.parametrize("name", ["new-prompt.md", "new-project.md"])
+def test_the_planning_commands_follow_the_prompt_rules(name):
+    text = (ROOT / ".claude" / "commands" / name).read_text()
+    head = text.split("---", 2)[1]
+    assert "model: fable" in head and "description:" in head
+    for bit in ("`cc where`", "Paste:", "run /full/path", "issue:", "gh issue list", "gh issue create",
+                "cc --board", "-- <files>", "audit --module", "depends_on", "needs_owner"):
+        assert bit in text, (name, bit)
+    assert "${CLAUDE_PROJECT_DIR}" not in text  # the command center's absolute path, from any session
+
+
+def test_cc_command_lists_doctor_and_where():
+    head = (ROOT / ".claude" / "commands" / "cc.md").read_text().split("---", 2)[1]
+    assert "doctor" in head and "where" in head

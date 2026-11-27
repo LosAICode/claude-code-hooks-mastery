@@ -2192,6 +2192,19 @@ def take_over(view: View, p: pc.Prompt, sid: str, live: set[str], no_commit: boo
     return 0
 
 
+def cmd_where(view: View, args: argparse.Namespace) -> int:
+    """CC57 (Control Tower v0.2.0): the config file this session reads (SESSION_TRACKER_CONFIG, else
+    SESSION_TRACKER_DIR's, else ~/.claude's) and the paths it names: where /new-prompt and /new-project write."""
+    import session_tracker
+
+    repo = Path(os.path.expanduser(str(view.spec["repo"])))
+    root = repo / str(view.spec["root"])
+    for key, value in (("config", session_tracker.config_path()), ("repo", repo), ("prompts", root),
+                       ("readme", root / "README.md"), ("project_guide", repo / "CLAUDE.md")):
+        print(f"{key}: {value}")
+    return 0
+
+
 def cmd_sbx_path(view: View, args: argparse.Namespace) -> int:
     """CC14 Do 3: the next free ``/var/tmp/sbx-<module>-<ID>-<n>`` for a frozen sandbox copy of the session's prompt
     (or of ``ref``). Named after the prompt, ``set … done`` removes what is left; run_sandboxed_tests.sh removes it when
@@ -4760,6 +4773,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     pk.add_argument("--owner", metavar="QUOTE", help="with --archive: the owner's words for it in this session (CC42)")
     sub.add_parser("next-cache", help="CC56: rewrite <tracker>/next.json (the status line's next: segment) and push "
                                       "each new owner change once (cron every 10 min, deploy windows, the night)")
+    sub.add_parser("where", help="CC57: the config file in use, the project repo and its prompts folder")
+    dr_ = sub.add_parser("doctor", help="CC57: check the install (tools, config, settings, hooks, Command Center); "
+                                        "PASS/WARN/FAIL, each problem with its fix")
+    dr_.add_argument("--json", action="store_true")
+    dr_.add_argument("--online", action="store_true", help="also check GitHub (`issues`)")
     sub.add_parser("slots", help="CCLOAD: slot holders and waiters, load, memory pressure, swap (slots.py status)")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
@@ -4927,6 +4945,10 @@ def main(argv: list[str] | None = None) -> int:
 def _main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     now = datetime.fromisoformat(args.now).timestamp() if args.now else time.time()
+    if args.cmd == "doctor":  # CC57: before the config is read, so a broken config is diagnosed, not refused
+        import cc_doctor
+
+        return cc_doctor.main(args.json, args.online)
     cfg = load_config()
     if not pc.prompts_cfg(cfg):
         print("No prompts config: add a 'prompts' block to the tracker config (see docs/command-center.md).", file=sys.stderr)
@@ -5048,6 +5070,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_issues(view, args)
     if args.cmd == "audit":
         return cmd_audit(view, args)
+    if args.cmd == "where":
+        return cmd_where(view, args)
     if args.cmd == "map-check":
         return cmd_map_check(view, args)
     if args.cmd == "board-check":
