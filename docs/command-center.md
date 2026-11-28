@@ -1490,6 +1490,16 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   sessionId gets "No session matching" (found 11-27 on the first live sync: CC60's stops had the same bug, so every
   stop before a resume, park or finish left the old process running). `prompt_conduct.short_id`; `--resume` takes the
   full id. The tests' fake `claude stop` now refuses a full id the same way.
+- **The first live run (FP20, 11-28) and its two fixes.** (1) Don't-ask refuses even an allowed command whose
+  file sits outside the session's working directories. Every session runs from the hooks repo, so `grep`/`sed` on
+  the prompt or the worktree, `cd <worktree> && … venv/bin/python …`, and a Write to `/var/tmp` were all refused.
+  `.claude/conductor-settings.json` `permissions.additionalDirectories` now adds `/opt/neurogenserver`,
+  `/var/lib/neurogen-worktrees` and `/var/tmp`, and allows `EnterWorktree`/`ExitWorktree` and a worktree's venv
+  python. A dontAsk probe passed all five. `$VAR`, `$(…)` and `for` loops stay refused: no allow rule helps, and the
+  prompts README tells conductor sessions to write literal values. (2) A resumed copy has a new id and holds no
+  claim until a tick later, so its `cc ask` was refused. Every launch and resume now sets
+  `CC_CONDUCTOR_PROMPT=<ref>` (`prompt_conduct.session_env`), and `ask` uses it when a `CC_CONDUCTOR=1` session
+  holds no claim.
 - The sync runs even when conduct is OFF (cards still show). `--dry-run` prints `Sync · <push|poll|wait|skip|idle>:
   why` and starts nothing. Config `prompts.conduct.sync`: `enabled, page_url, model, dir, poll_fast_s, poll_slow_s,
   fast_window_s, timeout_s, text_cap, sent_hours` (an answered card shows as sent this long while unapplied).

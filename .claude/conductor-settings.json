@@ -1,5 +1,5 @@
 {
-  "_comment": "CC60: the settings every conductor-launched session gets (`claude --bg --settings <this>`), on top of the user's and the project's (hooks stay on). Build turns run in dontAsk, so anything outside `allow` is refused and the session turns it into `cc ask question`. `deny` holds the owner-quote commands (a page answer is never an owner quote) and every restart; deny beats allow in every mode. A restart hidden inside `python3 -c` or a heredoc is not matched here: the restart hooks still guard that. The allow list was seeded from the sessions' commands in the week to 2026-11-27.",
+  "_comment": "CC60: the settings every conductor-launched session gets (`claude --bg --settings <this>`), on top of the user's and the project's (hooks stay on). Build turns run in dontAsk, so anything outside `allow` is refused and the session turns it into `cc ask question`. `deny` holds the owner-quote commands (a page answer is never an owner quote) and every restart; deny beats allow in every mode. A restart hidden inside `python3 -c` or a heredoc is not matched here: the restart hooks still guard that. The allow list was seeded from the sessions' commands in the week to 2026-11-27. CC61 (live 11-28): dontAsk refuses even an allowed command whose file sits outside the working directories (the session runs from the hooks repo), so `additionalDirectories` adds the NeuroGen tree, its worktrees and /var/tmp; EnterWorktree/ExitWorktree and a worktree's own venv python are allowed. ~/.claude stays unwritable (use the worktree or /var/tmp).",
   "env": {
     "CC_CONDUCTOR": "1"
   },
@@ -23,8 +23,11 @@
       "SendMessage",
       "TaskStop",
       "ListAgents",
+      "EnterWorktree",
+      "ExitWorktree",
       "WebFetch",
       "WebSearch",
+      "Bash(/var/lib/neurogen-worktrees/*/venv/bin/python *)",
       "Bash(cd:*)",
       "Bash(pwd)",
       "Bash(ls:*)",
@@ -104,6 +107,11 @@
       "Bash(*systemctl kill*)",
       "Bash(*restart_web.sh*)",
       "Bash(*deploy_windows.py run*)"
+    ],
+    "additionalDirectories": [
+      "/opt/neurogenserver",
+      "/var/lib/neurogen-worktrees",
+      "/var/tmp"
     ]
   }
 }

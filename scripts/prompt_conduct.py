@@ -122,6 +122,12 @@ def _epoch(iso: Any) -> float:
         return 0.0
 
 
+def session_env(ref: str) -> dict[str, str]:
+    """The env of every session the conductor starts or resumes. ``CC_CONDUCTOR_PROMPT`` lets ``cc ask`` work before
+    the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28)."""
+    return {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": ref}
+
+
 def short_id(sid: Any) -> str:
     """The id ``claude stop`` accepts: the short one (``claude agents --json`` ``id``, the sessionId's first block).
     A full sessionId is refused with "No session matching" (probed 2026-11-27); ``--resume`` takes the full one."""
@@ -279,7 +285,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             continue
         name = session_name(ref)
         acts.append({"do": "launch", "ref": ref, "path": cand["path"], "name": name,
-                     "argv": _argv_launch(c, name, cand["path"]), "env": {"CC_CONDUCTOR": "1"}})
+                     "argv": _argv_launch(c, name, cand["path"]), "env": session_env(ref)})
         sessions[ref] = {"ref": ref, "name": name, "sid": None, "stage": "plan", "state": "working",
                          "launched_at": now, "stage_at": now, "retired": [], "path": cand["path"]}
         working += 1
@@ -318,7 +324,7 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
                 continue
             if a.get("stop"):
                 run([a["argv"][0], "stop", short_id(a["stop"])], {})
-            rc, text = run(a["argv"], {"CC_CONDUCTOR": "1"})
+            rc, text = run(a["argv"], session_env(ref))
             if rc != 0:
                 errors.append(f"resume {ref} failed (exit {rc}): {text.strip()[:200]}")
                 pa.add(ref, a.get("stop"), "question", text=f"resume failed (exit {rc}): {text.strip()[:300]}",

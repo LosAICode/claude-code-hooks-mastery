@@ -107,6 +107,21 @@ def test_ask_with_no_claim_is_refused(box, capsys, monkeypatch):
     assert "holds no prompt" in capsys.readouterr().err and pa.load() == []
 
 
+def test_a_conductor_session_without_a_claim_asks_for_the_prompt_it_was_given(box, capsys, monkeypatch):
+    """CC61 live 11-28: a resumed copy has a new id and no claim yet; the conductor names its prompt in the env."""
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "cccc3333-0000-0000-0000-000000000003")
+    monkeypatch.setenv("CC_CONDUCTOR", "1")
+    monkeypatch.setenv("CC_CONDUCTOR_PROMPT", "agents/A1")
+    assert run("ask", "question", "--text", "dontAsk refused the test runner") == 0
+    (row,) = pa.load()
+    assert (row["prompt"], row["session_id"]) == ("agents/A1", "cccc3333-0000-0000-0000-000000000003")
+    monkeypatch.setenv("CC_CONDUCTOR_PROMPT", "agents/NOPE")
+    assert run("ask", "question", "--text", "x") == 2 and len(pa.load()) == 1
+    monkeypatch.delenv("CC_CONDUCTOR")
+    monkeypatch.setenv("CC_CONDUCTOR_PROMPT", "agents/A1")
+    assert run("ask", "question", "--text", "x") == 2 and len(pa.load()) == 1  # only under the conductor
+
+
 def test_ask_cost_needs_a_cost_and_a_file_must_exist(box, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_SESSION_ID", LIVE_SID)
     assert run("ask", "cost", "--text", "a paid proof") == 2
