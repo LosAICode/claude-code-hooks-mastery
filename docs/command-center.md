@@ -1547,9 +1547,10 @@ terminals, then turn-end waits.
   - **"Running on pts/N: answer it in that terminal."** The process still runs: its pid comes from
     `~/.claude/sessions/<pid>.json`, matched by `procStart`, and its tty from one `ps -o pid=,tty=` call. A session
     that is live by `last_seen` but has no session file shows "terminal not known".
-  - **"The terminal is gone"** (or "hung up" for a lost one) plus the resume line `cd <its cwd> && claude --resume
-    <sid>`, with a Copy button. This appears only when no process runs, because a second process on a live session
-    would fork it. Run the line on the server: transcripts are kept per project folder, hence the `cd`.
+  - **"The terminal is gone"** (or "hung up" for a lost one) plus `/resume <sid>` with a Copy button, and the folder
+    the session started in. The owner pastes it into the Claude Code session they are already in (owner 11-28), one
+    opened in that folder: transcripts are kept per project folder. This appears only when no process runs, because a
+    second process on a live session would fork it.
 - **The card** shows the session's name (or sid8), its prompt (found by file name, so a prompt moved to
   `Completed/` still resolves) or its first message, the wait reason and its age. "Last message" is the session's last
   assistant text. It is read from the transcript's last 256 KB only (`prompt_sync.last_text`), passed through
@@ -1561,9 +1562,9 @@ terminals, then turn-end waits.
 - **The tick.** `cc conduct` prints "Hand sessions waiting on you (N: …)" with one line per session: wait kind
   (`permission`, `lost`, `input`), sid8, prompt, age, and where to answer. It does so in dry runs and real ticks
   (the cron log), with sync on or off, and `--json` has a `hand` list. The page "Need you" count includes hand cards.
-- **What to do with one.** If it is running, open that terminal (`w` lists the ttys). If it is gone, copy the line
-  into a new SSH shell. Planned: CC65's `cc adopt <sid>` will hand a gone session to the conductor instead, and
-  sessions started in tmux will survive a laptop restart.
+- **What to do with one.** If it is running, open that terminal (`w` lists the ttys). If it is gone, paste
+  `/resume <sid>` into a Claude Code session opened in the folder the card names. Planned: CC65's `cc adopt <sid>`
+  will hand a gone session to the conductor instead, and sessions started in tmux will survive a laptop restart.
 
 Tests: `tests/test_prompt_sync.py` (pure tests of `hand_cards`, including lost terminals, `last_text`, `due` and
 `fit`; CLI tests: the dry run lists running, lost and gone sessions, and a tick puts hand cards after the ask cards).

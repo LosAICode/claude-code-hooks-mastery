@@ -248,8 +248,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
       art.append(el("div", "where", c.tty ? `Running on ${c.tty}: answer it in that terminal.` : "Running, terminal not known: answer it where it runs."));
       return art;
     }
-    art.append(el("div", "where", c.wait === "lost" ? "Its terminal hung up and the session stopped. Resume it on the server:"
-      : "The terminal is gone. Resume it on the server:"));
+    art.append(el("div", "where", (c.wait === "lost" ? "Its terminal hung up and the session stopped."
+      : "The terminal is gone.") + " Resume it from Claude Code:"));
     const row = el("div", "resume");
     const code = el("code", null, c.resume || "");
     const copy = el("button", null, "Copy"); copy.type = "button";
@@ -263,6 +263,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
       }
     });
     row.append(code, copy); art.append(row);
+    if (c.cwd) art.append(el("div", "notice", "Started in " + c.cwd + ": resume it from a Claude Code session opened there."));
     return art;
   }
 

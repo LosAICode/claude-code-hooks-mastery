@@ -3572,7 +3572,8 @@ def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
             mins = 0.0
         age = f"{mins:.0f} min" if mins < 90 else f"{mins / 60:.1f} h"
         where = (f"running on {h['tty']}: answer it in that terminal" if h["tty"] else "running (terminal unknown)") \
-            if h["running"] else f"{'terminal hung up' if h['wait'] == 'lost' else 'terminal gone'}: {h['resume']}"
+            if h["running"] else f"{'terminal hung up' if h['wait'] == 'lost' else 'terminal gone'}: {h['resume']}" \
+            + (f" (started in {h['cwd']})" if h.get("cwd") else "")
         lines.append(f"  {h['wait']:<10} {h['sid'][:8]} {h['ref'] or '-':<14} {age:>8}  {where} · {h['name']}")
     return "\n".join(lines)
 
