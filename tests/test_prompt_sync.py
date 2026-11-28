@@ -140,6 +140,16 @@ def test_due_polls_every_5_min_for_2_h_then_every_30(tmp_path):
     assert ps.due(st(polled_at=T - 300, last_answer_at=T - 60), "h", old, T, c)[0] == "poll"
 
 
+def test_due_reads_the_pages_start_every_30_min_while_on(tmp_path):
+    """CC64: no card waits, but the page offers Start: poll at the slow rate so a press is read; not when paused."""
+    c = cfg(tmp_path)
+    b = {"cards": [], "start": [{"ref": "ops/CC1"}], "conduct": {"on": True}}
+    assert ps.due(st(polled_at=T - 1799), "h", b, T, c)[0] == "skip"
+    assert ps.due(st(polled_at=T - 1800), "h", b, T, c)[0] == "poll"
+    assert ps.due(st(polled_at=T - 1800), "h", {**b, "conduct": {"on": False}}, T, c)[0] == "idle"
+    assert ps.due(st(polled_at=T - 1800), "h", {**b, "start": []}, T, c)[0] == "idle"
+
+
 def test_due_waits_on_a_running_sync_and_times_it_out(tmp_path):
     c = cfg(tmp_path)
     assert ps.due(st(running={"n": 2, "at": T - 60}), "new", board(), T, c)[0] == "wait"
@@ -161,6 +171,7 @@ def test_the_sync_session_runs_hooks_off_in_dontask_with_only_the_page_tools(tmp
     assert "Bash" not in " ".join(a)
     text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.out_path(c, 3))
     assert "Never publish" in text and "state/board" in text and "answers" in text and "control/pause" in text
+    assert "collection starts" in text and '"starts"' in text  # CC64
 
 
 # --- ingest ---------------------------------------------------------------------------------------------------------
@@ -196,6 +207,40 @@ def test_ingest_waits_for_the_file_and_sets_a_torn_one_aside(tmp_path):
     ps.out_path(c, 6).write_text("{not json")
     (msg,) = ps.ingest(c, s, T, None, set(), None)
     assert "unreadable" in msg and s["running"] is None and ps.out_path(c, 6).with_suffix(".bad").exists()
+
+
+def test_ingest_applies_each_page_start_once(tmp_path):
+    """CC64: one ``starts/<id>`` doc per Start press; each newer than ``start_applied_at`` is applied once."""
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 7, "at": T - 60})
+    started = []
+
+    def start(ref):
+        if ref == "ops/CC404":
+            raise LookupError("no prompt matches 'ops/CC404'")
+        started.append(ref)
+        return f"queued {ref}"
+
+    starts = {"ops_CC2": {"ref": "ops/CC2", "at": "2026-10-30T15:58:00-04:00"},
+              "ops_CC1": {"ref": "ops/CC1", "at": "2026-10-30T15:57:00-04:00"},
+              "bad": {"ref": "ops/CC404", "at": "2026-10-30T15:57:30-04:00"}, "junk": {"at": "2026-10-30T15:59:00-04:00"}}
+    ps.out_path(c, 7).write_text(json.dumps({"answers": {}, "pause": None, "starts": starts}))
+    msgs = ps.ingest(c, s, T, None, set(), None, start)
+    assert started == ["ops/CC1", "ops/CC2"]  # oldest press first
+    assert s["start_applied_at"] == "2026-10-30T15:58:00-04:00"
+    assert any("start from the page" in m and "queued ops/CC1" in m for m in msgs)
+    assert any("ops/CC404" in m and "no prompt matches" in m for m in msgs)
+    # a later poll reads the same docs again: nothing is applied twice; a new press is
+    starts["ops_CC3"] = {"ref": "ops/CC3", "at": "2026-10-30T16:01:00-04:00"}
+    s["running"] = {"n": 8, "at": T}
+    ps.out_path(c, 8).write_text(json.dumps({"answers": {}, "starts": starts}))
+    ps.ingest(c, s, T, None, set(), None, start)
+    assert started == ["ops/CC1", "ops/CC2", "ops/CC3"] and s["start_applied_at"] == "2026-10-30T16:01:00-04:00"
+
+
+def test_load_state_has_no_start_applied_yet(tmp_path):
+    assert ps.load_state(cfg(tmp_path))["start_applied_at"] is None
 
 
 def test_sweep_stops_finished_syncs_but_not_the_running_or_a_busy_one():
@@ -485,3 +530,27 @@ def test_a_tick_puts_hand_cards_after_the_ask_cards(sbox, tmp_path, capsys, monk
     cards = payload(tmp_path, 1)["board"]["cards"]
     assert [c["kind"] for c in cards] == ["question", "hand"]
     assert cards[1]["sid"] == sid and cards[1]["running"] is True and cards[1]["resume"] is None  # live by last_seen
+
+
+def test_a_start_on_the_page_queues_the_prompt_and_the_same_tick_starts_it(sbox, tmp_path, capsys):
+    """CC64: the board carries the startable candidates and the queue; a Start ingested first is in this tick's queue."""
+    write_prompt(sbox, "ops/Ops-CC98-Y.md", {"id": "CC98", "status": "pending", "cost": "0 credits"})
+    assert run("conduct", "add", "ops/CC99") == 0
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"]["cap"] = 1
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    assert run("conduct") == 0  # launches CC99 (the queue), pushes sync 1
+    b = payload(tmp_path, 1)["board"]
+    assert b["queue"] == ["ops/CC99"]
+    rows = {r["ref"]: r for r in b["start"]}
+    assert rows["ops/CC98"]["cost"] == "0 credits" and rows["ops/CC98"]["queued"] is False and "title" in rows["ops/CC98"]
+    (tmp_path / "sync" / "out-1.json").write_text(json.dumps(
+        {"answers": {}, "starts": {"ops_CC98": {"ref": "ops/CC98", "at": NOW}}}))
+    capsys.readouterr()
+    assert run("conduct") == 0
+    out = capsys.readouterr().out
+    assert "start from the page" in out and "queued ops/CC98" in out
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["only"] == ["ops/CC99", "ops/CC98"]
+    assert sync_state(tmp_path)["start_applied_at"] == NOW
+    assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC98" in x]  # cap 1: CC99 still works
+    assert payload(tmp_path, 2)["board"]["start_applied_at"] == NOW

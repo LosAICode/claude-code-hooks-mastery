@@ -3379,9 +3379,9 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
-def set_conduct_enabled(on: bool) -> Path:
-    """CC60 ``conduct on|off``: write ``prompts.conduct.enabled`` in the tracker config, the only key it changes
-    (locked, tmp + replace)."""
+def _set_conduct_key(key: str, value: Callable[[Any], Any]) -> tuple[Path, Any]:
+    """Write ``prompts.conduct.<key>`` = ``value(current)`` in the tracker config, the only key it changes (locked,
+    tmp + replace); (path, the new value). ``value`` may raise ValueError to write nothing."""
     import secrets
 
     import session_tracker
@@ -3390,11 +3390,71 @@ def set_conduct_enabled(on: bool) -> Path:
     with open(path.with_name(path.name + ".lock"), "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         cfg = json.loads(path.read_text())
-        cfg.setdefault("prompts", {}).setdefault("conduct", {})["enabled"] = on
+        conduct = cfg.setdefault("prompts", {}).setdefault("conduct", {})
+        conduct[key] = got = value(conduct.get(key))
         tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(2)}.tmp")
         tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
         os.replace(tmp, path)
-    return path
+    return path, got
+
+
+def set_conduct_enabled(on: bool) -> Path:
+    """CC60 ``conduct on|off``: write ``prompts.conduct.enabled``, the only key it changes."""
+    return _set_conduct_key("enabled", lambda _: on)[0]
+
+
+def set_conduct_only(edit: Callable[[list[str]], list[str]]) -> list[str]:
+    """CC64: the conductor's queue ``prompts.conduct.only`` = ``edit(current)`` under the config lock; the new list."""
+    return _set_conduct_key("only", lambda cur: edit(list(cur) if isinstance(cur, list) else []))[1]
+
+
+def queue_add(view: View, ref: str) -> str:
+    """CC64 ``conduct add`` (and a Start from the page): put a prompt in the queue, by any ``find_prompt`` form,
+    stored as module/ID. LookupError (unknown) or ValueError (closed: it would never start); the line to print."""
+    import prompt_conduct as pcd
+
+    p = find_prompt(view, ref)
+    if p.status in pcd.FINISHED:
+        raise ValueError(f"{ref_of(p)} is {p.status}: it would never start, not queued")
+    r, was = ref_of(p), []
+
+    def edit(cur: list[str]) -> list[str]:
+        was.append(r in cur)
+        return cur if r in cur else [*cur, r]
+
+    only = set_conduct_only(edit)
+    return f"{'already queued' if was[0] else 'queued'} {r} · {queue_line(view, only)}"
+
+
+def queue_remove(view: View, ref: str, open_: bool) -> str:
+    """CC64 ``conduct remove``: take a ref out; emptying the queue (= anything in ``cc next``) needs ``--open``."""
+    try:
+        r = ref_of(find_prompt(view, ref))
+    except LookupError:
+        r = ref.strip()
+
+    def edit(cur: list[str]) -> list[str]:
+        if r not in cur:
+            raise ValueError(f"{r} is not queued ({queue_line(view, cur)})")
+        rest = [x for x in cur if x != r]
+        if not rest and not open_:
+            raise ValueError(f"{r} is the last queued prompt: an empty queue starts anything in cc next; "
+                             f"pass --open to allow that")
+        return rest
+
+    only = set_conduct_only(edit)
+    return f"removed {r} · {queue_line(view, only)}"
+
+
+def queue_line(view: View, only: list[str] | None) -> str:
+    """The queue in words: each ref (a finished one marked), or open."""
+    import prompt_conduct as pcd
+
+    if not only:
+        return "queue: open: anything in cc next"
+    status = {ref_of(p): p.status for p in view.prompts}
+    return "queue: " + ", ".join(f"{r} ({status[r]}: never starts)" if status.get(r) in pcd.FINISHED else r
+                                 for r in only)
 
 
 def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -3455,9 +3515,22 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
     import prompt_conduct as pcd
 
-    if args.switch:
+    if args.switch in ("on", "off"):
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
+        return 0
+    if args.switch in ("add", "remove"):  # CC64: the queue
+        if not args.ref:
+            print(f"conduct {args.switch} needs a prompt (module/ID, file name or path)", file=sys.stderr)
+            return 1
+        try:
+            print(queue_add(view, args.ref) if args.switch == "add" else queue_remove(view, args.ref, args.open))
+        except (LookupError, ValueError) as e:
+            print(f"conduct {args.switch}: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if args.queue:
+        print(queue_line(view, pcd.config(view.spec).get("only")))
         return 0
     import prompt_asks as pa
     import prompt_sync as ps
@@ -3481,8 +3554,14 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 set_conduct_enabled(False)
                 c["enabled"] = False
 
+            def start(ref: str) -> str:  # CC64: a Start from the page joins the queue, for this tick too
+                line = queue_add(view, ref)
+                c["only"] = pcd.config(pc.prompts_cfg(load_config())).get("only") or []
+                return line
+
             sync["msgs"] = ps.ingest(scfg, sst, view.now, lambda i, t, k: pa.answer(i, t, k, now=view.now),
-                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off)
+                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
+                                     start)
             if sync["msgs"]:
                 inp["asks"] = pa.load()
             inp["cfg"] = c
@@ -3618,6 +3697,12 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "done_today": done[:15], "done_total": len(done),
         "stops": [calm(x) for x in out["stops"]],
         "pause_applied_at": sst.get("pause_applied_at"),
+        "queue": list(c.get("only") or []) or None,  # CC64: None = open (anything in cc next)
+        "start": [item(x["ref"], cost=ps.redact(meta_str(by_ref[x["ref"]], "cost"))[:120],
+                       needs_owner=ps.redact(x.get("needs_owner") or "")[:160],
+                       queued=x["ref"] in (c.get("only") or []))
+                  for x in inp["candidates"] if x["ref"] in by_ref][:8],
+        "start_applied_at": sst.get("start_applied_at"),
         "cards": cards + list(hand or []),
     }
     return ps.fit(board), uploads
@@ -3684,7 +3769,7 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
     head = (f"Conduct · {'ON' if on else 'OFF'}" + (" · dry run: nothing is run" if dry else "")
             + f" · cap {c['cap']} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
             + f" · parked {counts.get('parked', 0)} · pace {pace} (stop at {c['pace_stop_pct']}%)"
-            + f" · memory {'OK' if not inp['guard'] else inp['guard']}")
+            + f" · memory {'OK' if not inp['guard'] else inp['guard']} · {queue_line(view, c.get('only'))}")
     lines = [head]
     if dry and not on:
         lines.append("  conduct is OFF: a real tick would do nothing (this shows what it would do if on)")
@@ -5173,7 +5258,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks.add_argument("--json", action="store_true")
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
-    cnd.add_argument("switch", nargs="?", choices=["on", "off"], help="turn the conductor on or off (tracker config)")
+    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove"],
+                     help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64)")
+    cnd.add_argument("ref", nargs="?", help="add|remove: the prompt (module/ID, file name or path)")
+    cnd.add_argument("--open", action="store_true", help="remove: allow emptying the queue (= anything in cc next)")
+    cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
     cnd.add_argument("--dry-run", action="store_true", help="print every action, run none")
     cnd.add_argument("--json", action="store_true")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")

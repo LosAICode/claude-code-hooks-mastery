@@ -11,12 +11,15 @@ The tick (``command_center.py conduct``) runs it in three steps:
 1. ``ingest``: a finished sync left ``out-<n>.json``, which holds the page's ``answers/*``, ``control/pause`` and
    the uploaded assets. Each answer to an ask that is still open becomes ``prompt_asks.answer`` (so the conductor
    resumes the session in the same tick). A pause newer than the last one applied turns the conductor off. The file
-   is renamed ``.done``, so each one is taken in exactly once.
+   is renamed ``.done``, so each one is taken in exactly once. CC64: each ``starts/<id>`` doc (``{ref, at}``, one per
+   Start pressed on the page) newer than ``start_applied_at`` puts its prompt in the conductor's queue.
 2. (the conductor decides and acts)
 3. ``payload`` + ``due``: the board (strip + cards) is rebuilt. The sync pushes when the board changed. While a card
    waits it polls every ``poll_fast_s`` (300) for ``fast_window_s`` (2 h) after the newest card or answer, then
-   every ``poll_slow_s`` (1800). It does nothing when idle, and never starts while the last sync still runs (past
-   ``timeout_s`` that one is stopped and the next tick starts again).
+   every ``poll_slow_s`` (1800). CC64: with no card waiting it still polls every ``poll_slow_s`` while the conductor
+   is on and the page offers Start candidates, so a Start press is read within 30 min. It does nothing when idle,
+   and never starts while the last sync still runs (past ``timeout_s`` that one is stopped and the next tick starts
+   again).
 
 CC63: the board also carries one read-only card per hand session waiting on the owner (``hand_cards``): a session
 started by hand in a terminal asks there, not with ``cc ask``, and a lost terminal hid it. Each card says where to
@@ -248,7 +251,7 @@ def load_state(cfg: dict[str, Any]) -> dict[str, Any]:
         got = {}
     got = got if isinstance(got, dict) else {}
     return {"n": 0, "hash": None, "pushed_at": 0.0, "polled_at": 0.0, "running": None, "pause_applied_at": None,
-            "assets": {}, "last_answer_at": 0.0, **got}
+            "start_applied_at": None, "assets": {}, "last_answer_at": 0.0, **got}
 
 
 def save_state(cfg: dict[str, Any], st: dict[str, Any]) -> None:
@@ -270,7 +273,7 @@ def payload_path(cfg: dict[str, Any], n: int) -> Path:
 
 
 def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable[[str, str, str], Any],
-           open_ids: set[str], pause_off: Callable[[], Any]) -> list[str]:
+           open_ids: set[str], pause_off: Callable[[], Any], start: Callable[[str], str] | None = None) -> list[str]:
     """Take in the running sync's out file, if it is there; what happened, in words (``st`` is updated)."""
     run = st.get("running")
     if not run:
@@ -300,6 +303,16 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
         pause_off()
         st["pause_applied_at"] = str(pause.get("at"))
         msgs.append(f"pause from the page ({pause.get('at')}): conduct OFF")
+    starts = got.get("starts") if isinstance(got.get("starts"), dict) else {}
+    done = str(st.get("start_applied_at") or "")
+    new = sorted((str(b["at"]), b["ref"]) for b in starts.values() if isinstance(b, dict)
+                 and isinstance(b.get("ref"), str) and b.get("at") and str(b["at"]) > done)
+    for at, ref in new if start else []:
+        try:
+            msgs.append(f"start from the page ({at}): {start(ref)}")
+        except (LookupError, ValueError) as e:
+            msgs.append(f"start from the page ({at}): {redact(ref)[:80]} not queued: {e}")
+        st["start_applied_at"] = at
     for p, a in (got.get("assets") or {}).items():
         if isinstance(a, dict) and str(a.get("url") or "").startswith("/_blob/"):
             st["assets"][p] = {"id": a.get("id"), "url": a["url"]}
@@ -322,6 +335,12 @@ def due(st: dict[str, Any], h: str, board: dict[str, Any], now: float, cfg: dict
         return "push", "the board changed"
     waiting = [c for c in board["cards"] if not c.get("sent") and c.get("kind") != "hand"]  # CC63: nothing to poll for
     if not waiting:
+        since = now - float(st.get("polled_at") or 0)
+        if board.get("start") and (board.get("conduct") or {}).get("on"):  # CC64: a Start press is read this often
+            if since >= cfg["poll_slow_s"]:
+                return "poll", f"no card waits; Start on the page is read every {cfg['poll_slow_s'] // 60} min"
+            left = (cfg["poll_slow_s"] - since) / 60
+            return "skip", f"no card waits; next read of the page's Start in {left:.0f} min"
         return "idle", "no card waits for an answer and the board is unchanged"
     recent = max([_epoch(c.get("at")) for c in waiting] + [float(st.get("last_answer_at") or 0)])
     every = cfg["poll_fast_s"] if now - recent < cfg["fast_window_s"] else cfg["poll_slow_s"]
@@ -337,9 +356,11 @@ def instructions(url: str, payload: Path, out: Path) -> str:
             f"2) For each path in \"uploads\": upload it to that artifact as an asset (Artifact tool: publish with url, "
             f"asset: true, file_path). Note each returned id and url.\n"
             f"3) ArtifactData set the document state/board to the \"board\" object exactly as it is in the file.\n"
-            f"4) ArtifactData list the collection answers, and get the document control/pause.\n"
-            f"5) Write {out} as JSON: {{\"answers\": {{<doc id>: <doc body>, ...}}, \"pause\": <control/pause body or "
-            f"null>, \"assets\": {{<uploaded path>: {{\"id\": <id>, \"url\": <url>}}, ...}}}}.\n"
+            f"4) ArtifactData list the collection answers and the collection starts, and get the document "
+            f"control/pause.\n"
+            f"5) Write {out} as JSON: {{\"answers\": {{<doc id>: <doc body>, ...}}, \"starts\": {{<doc id>: <doc body>, "
+            f"...}}, \"pause\": <control/pause body or null>, "
+            f"\"assets\": {{<uploaded path>: {{\"id\": <id>, \"url\": <url>}}, ...}}}}.\n"
             f"Then end your turn. If a step fails, still write {out} with what you have and an \"error\" key.")
 
 
