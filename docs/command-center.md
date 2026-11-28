@@ -1500,6 +1500,13 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   claim until a tick later, so its `cc ask` was refused. Every launch and resume now sets
   `CC_CONDUCTOR_PROMPT=<ref>` (`prompt_conduct.session_env`), and `ask` uses it when a `CC_CONDUCTOR=1` session
   holds no claim.
+- **A landing without a review ask gets one (11-28, FP16).** FP16 landed on main and asked for no review (its proof
+  runs after the restart), so the next window would have shipped it unsigned. When a tracked session's prompt
+  reaches `on-main` with no review ask since its launch, the conductor files one itself. The card's file is the
+  session's last report (`<tracker>/reviews/<module>-<ID>-<sid8>.md`, `prompt_conduct.final_report`), and
+  `deploy-ready` WAITs on it as on any review.
+- Open (follow-up): no conductor-launched session has a tracker file, so `run`/`claim` inside one is refused ("no
+  live tracker file"), and /cc shows the prompt as unheld.
 - The sync runs even when conduct is OFF (cards still show). `--dry-run` prints `Sync · <push|poll|wait|skip|idle>:
   why` and starts nothing. Config `prompts.conduct.sync`: `enabled, page_url, model, dir, poll_fast_s, poll_slow_s,
   fast_window_s, timeout_s, text_cap, sent_hours` (an answered card shows as sent this long while unapplied).
