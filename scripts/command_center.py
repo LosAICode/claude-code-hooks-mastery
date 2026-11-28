@@ -3372,6 +3372,155 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def set_conduct_enabled(on: bool) -> Path:
+    """CC60 ``conduct on|off``: write ``prompts.conduct.enabled`` in the tracker config, the only key it changes
+    (locked, tmp + replace)."""
+    import secrets
+
+    import session_tracker
+
+    path = Path(session_tracker.config_path())
+    with open(path.with_name(path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        cfg = json.loads(path.read_text())
+        cfg.setdefault("prompts", {}).setdefault("conduct", {})["enabled"] = on
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(2)}.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+    return path
+
+
+def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read."""
+    import glob
+
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import prompt_plan as pp
+    import slots
+    import usage_cache as uc
+
+    try:
+        r = subprocess.run([c["claude_bin"], "agents", "--json", "--all"], capture_output=True, text=True,
+                           timeout=60, cwd=c["cwd"])
+        agents = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return None, f"`claude agents --json` failed: {type(e).__name__}"
+    if not isinstance(agents, list):
+        return None, f"`claude agents --json` failed (exit {r.returncode}): {r.stderr.strip()[:200]}"
+    try:
+        umap = view.unit_map()
+    except (OSError, ValueError):
+        umap = None
+    by_rel = {p.rel: p for p in view.prompts}
+    repo = Path(os.path.expanduser(str(view.spec["repo"])))
+
+    def needs(p: pc.Prompt) -> str:
+        ask = owner_ask(p)
+        return "" if ANSWERED.match(ask) else ask  # "answered: <words>" asks nothing (the inbox's rule)
+
+    cands = [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": needs(by_rel[row["rel"]])}
+             for row in pp.next_prompts(view, umap, True)["start"] if row["rel"] in by_rel]
+    ucfg = (view.spec or {}).get("usage")
+    pace = uc.summary(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg, view.now)["pct"] \
+        if isinstance(ucfg, dict) else None
+    state = pcd.load_state()
+    plans = Path(os.path.expanduser(c["plans_dir"]))
+    plan_files = {}
+    for e in state["sessions"].values():
+        for a in agents:
+            sid = a.get("sessionId")
+            if sid and a.get("name") == e.get("name"):
+                hits = sorted(glob.glob(str(plans / f"*{glob.escape(sid)}*.md")), key=os.path.getmtime)
+                if hits:
+                    plan_files[sid] = hits[-1]
+    return {"now": view.now, "cfg": c, "agents": agents, "asks": pa.load(),
+            "status": {ref_of(p): p.status for p in view.prompts},
+            "holder": {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")},
+            "live": set(view.live), "candidates": cands, "guard": slots.guard_reason(), "pace": pace,
+            "plan_files": plan_files}, None
+
+
+def cmd_conduct(view: View, args: argparse.Namespace) -> int:
+    """CC60: one conductor tick (``prompt_conduct``), ``--dry-run`` (every action printed, none run; the switch is
+    ignored and named), or ``on|off`` (the kill switch). Cron runs it every 2 min under flock once CC61 installs it."""
+    import shutil
+
+    import prompt_conduct as pcd
+
+    if args.switch:
+        path = set_conduct_enabled(args.switch == "on")
+        print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
+        return 0
+    c = pcd.config(view.spec)
+    c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    with pcd.tick_lock() as mine:
+        if not mine:
+            print("conduct: another tick is running: nothing done")
+            return 0
+        inp, why = conduct_inputs(view, c)
+        if inp is None:
+            print(f"conduct: {why}: nothing done", file=sys.stderr)
+            return 1
+        on = bool(c.get("enabled"))
+        if args.dry_run:
+            inp["cfg"] = {**c, "enabled": True}  # what a tick would do if on
+        out = pcd.decide(pcd.load_state(), inp)
+        errors: list[str] = []
+        if not args.dry_run and on:
+            def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+                try:
+                    r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                                       env={**os.environ, **env})
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    return 1, type(e).__name__
+                return r.returncode, (r.stdout + r.stderr)
+
+            def claim(ref: str, sid: str) -> int:
+                return cmd_claim(View(view.cfg, view.now), parse_args(["claim", ref, "--session", sid]))
+
+            errors = pcd.apply(out, run, view.now, claim)
+            pcd.save_state(out["state"])
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
+                          **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors},
+                         indent=1, default=str))
+        return 1 if errors else 0
+    print(conduct_report(view, c, inp, out, on, bool(args.dry_run)))
+    for e in errors:
+        print(f"conduct: {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict[str, Any], on: bool,
+                   dry: bool) -> str:
+    import prompt_conduct as pcd
+
+    counts: dict[str, int] = {}
+    for r in out["rows"]:
+        counts[r["state"]] = counts.get(r["state"], 0) + 1
+    pace = f"{inp['pace']:.0f}%" if inp["pace"] is not None else "unknown"
+    head = (f"Conduct · {'ON' if on else 'OFF'}" + (" · dry run: nothing is run" if dry else "")
+            + f" · cap {c['cap']} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
+            + f" · parked {counts.get('parked', 0)} · pace {pace} (stop at {c['pace_stop_pct']}%)"
+            + f" · memory {'OK' if not inp['guard'] else inp['guard']}")
+    lines = [head]
+    if dry and not on:
+        lines.append("  conduct is OFF: a real tick would do nothing (this shows what it would do if on)")
+    lines += ["", f"Sessions ({len(out['rows'])})"]
+    lines += [f"  {r['ref']:<14} {str(r.get('sid') or '-')[:8]:<9} {r['stage']:<6} {r['state']:<14} "
+              f"agent {r.get('agent') or '-'} · {(view.now - r['since']) / 60:.0f} min in stage"
+              for r in out["rows"]] or ["  none"]
+    lines += ["", f"Next (`cc next --parallel` order, {len(out['next'])})"]
+    lines += [f"  {'start' if r['verdict'] == 'start' else 'skip '}  {r['ref']:<14} "
+              + (f"run {r['path']}" if r["verdict"] == "start" else r["why"]) for r in out["next"]] or ["  none"]
+    if out["stops"]:
+        lines += ["", "No new starts: " + "; ".join(out["stops"])]
+    lines += ["", f"Actions ({len(out['actions'])}" + (", dry run: none run)" if dry else ")")]
+    lines += [f"  {pcd.command_line(a)}" for a in out["actions"]] or ["  none"]
+    return "\n".join(lines)
+
+
 def cmd_inbox(view: View, args: argparse.Namespace) -> int:
     """Every open owner ask, by kind (CC18 Do 3), oldest first in each; a deploy OK on a deployed prompt was answered
     by that deploy and is listed last with the line that clears it. ``--mine`` (CC40): this session's own messages."""
@@ -4841,6 +4990,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks = sub.add_parser("asks", help="CC59: the asks background sessions recorded, oldest first")
     aks.add_argument("--open", action="store_true", help="only the unanswered ones")
     aks.add_argument("--json", action="store_true")
+    cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
+                                         "resume answered asks, flag stalls); on|off = the kill switch")
+    cnd.add_argument("switch", nargs="?", choices=["on", "off"], help="turn the conductor on or off (tracker config)")
+    cnd.add_argument("--dry-run", action="store_true", help="print every action, run none")
+    cnd.add_argument("--json", action="store_true")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
@@ -5104,6 +5258,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_ask(view, args)
     if args.cmd == "asks":
         return cmd_asks(view, args)
+    if args.cmd == "conduct":
+        return cmd_conduct(view, args)
     if args.cmd == "deploy-plan":
         return cmd_deploy_plan(view, args)
     if args.cmd == "deploy-ready":
