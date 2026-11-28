@@ -106,7 +106,12 @@ details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px s
 .starts .meta { display: flex; gap: 6px; flex-wrap: wrap; }
 .starts .go { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 0 0 auto; }
 .starts .state { font-weight: 700; color: var(--go); white-space: nowrap; }
-#queue-text { color: var(--muted); font-size: 0.9rem; margin: 0; }
+#queue-text { color: var(--muted); font-size: 0.9rem; margin: 0; flex: 1 1 14rem; min-width: 0; }
+/* CC66: the queue line with Start nothing / Open, and a Remove per queued prompt */
+.queue { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+#queue-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+#l-queue:empty { display: none; }
+#l-queue { margin-bottom: 8px; }
 footer { color: var(--muted); font-size: 0.8rem; }
 @media (max-width: 420px) { .gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: no-preference) { article.card { transition: opacity .2s; } }
@@ -135,15 +140,16 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <main>
   <div class="wrap">
+    <section class="group" id="start-sec">
+      <h2>Start next</h2>
+      <div class="queue"><p id="queue-text">Waiting for the first sync.</p><span id="queue-acts"></span></div>
+      <ul class="starts" id="l-queue"></ul>
+      <ul class="starts" id="l-start"></ul>
+    </section>
     <div id="groups">
       <div class="empty" id="empty">Waiting for the first sync from the command center. Cards show up here when a background
         session needs you: a plan to approve, a question, a cost to OK, or finished work to sign off.</div>
     </div>
-    <section class="group" id="start-sec">
-      <h2>Start next</h2>
-      <p id="queue-text">Waiting for the first sync.</p>
-      <ul class="starts" id="l-start"></ul>
-    </section>
     <section class="group">
       <h2>Pipeline</h2>
       <div class="lists">
@@ -164,7 +170,11 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const $ = (id) => document.getElementById(id);
   let db = null, owner = false, board = null, answers = {}, pause = null, starts = {};
   const startId = (ref) => String(ref).replace(/[^A-Za-z0-9_-]/g, "_");
-  const startSent = (ref) => { const s = starts[startId(ref)]; return s && String(s.at || "") > String((board && board.start_applied_at) || "") ? s : null; };
+  // CC66: the newest press per ref (op start | cancel | remove; starts/_queue: close | open) the tick has not applied
+  const pending = (id) => { const s = starts[id]; return s && String(s.at || "") > String((board && board.start_applied_at) || "") ? { ...s, op: s.op || "start" } : null; };
+  const startSent = (ref) => pending(startId(ref));
+  const OP_WORDS = { start: "Start sent", cancel: "Cancel sent", remove: "Remove sent", close: "Start nothing sent", open: "Open sent" };
+  let openConfirm = false;
   const startErr = {};
   const pausePending = () => !!(pause && pause.paused && String(pause.at || "") > String((board && board.pause_applied_at) || ""));
   const drafts = {}, open = {}, busy = {}, errs = {};
@@ -361,33 +371,55 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
   // CC64: queue a prompt for the conductor. The press is a starts/<id> doc; the next sync carries it to the tick,
   // which adds it to the queue (cc conduct add) and starts it when the cap and the week's pace allow.
-  async function startPrompt(r) {
+  // CC66: Cancel and Remove rewrite the same doc with op (the newest press wins); starts/_queue closes or opens it.
+  async function startPrompt(r, op = "start") {
     if (!db || !owner) return;
     startErr[r.ref] = "";
-    try { await db.doc("starts/" + startId(r.ref)).set({ ref: r.ref, at: new Date().toISOString() }); }
-    catch (e) { startErr[r.ref] = e && e.code === "permission_denied" ? "Only the page owner can start prompts." : "Not sent: " + (e && e.code || "error") + ". Try again."; }
+    try { await db.doc("starts/" + startId(r.ref)).set({ ref: r.ref, at: new Date().toISOString(), op }); }
+    catch (e) { startErr[r.ref] = e && e.code === "permission_denied" ? "Only the page owner can change the queue." : "Not sent: " + (e && e.code || "error") + ". Try again."; }
     renderStart();
   }
+  const button = (cls, text, label, fn) => { const b = el("button", cls, text); b.type = "button"; b.setAttribute("aria-label", label); b.addEventListener("click", fn); return b; };
 
   function renderStart() {
-    const b = board || {}, q = b.queue;
+    const b = board || {}, q = b.queue, qp = pending("_queue");
     $("queue-text").textContent = !board ? "Waiting for the first sync."
-      : q && q.length ? "Queued for the conductor: " + q.join(", ") + ". Only these start, in cc next order, one at a time up to the cap."
-      : "Queue open: the conductor starts anything in cc next. Start one below to start only the ones you pick.";
-    list("l-start", b.start, (r) => {
-      const li = el("li"), what = el("div", "what"), meta = el("div", "meta");
-      what.append(el("span", "mono", r.ref), el("b", null, r.title || ""));
-      if (r.cost) meta.append(el("span", "badge cost", r.cost));
-      if (r.needs_owner) meta.append(el("span", "badge", "needs you: " + r.needs_owner));
-      if (meta.childNodes.length) what.append(meta);
-      if (startErr[r.ref]) what.append(el("span", "err", startErr[r.ref]));
-      li.append(what);
-      const sent = startSent(r.ref);
-      if (r.queued) li.append(el("span", "state", "Queued"));
-      else if (sent) li.append(el("span", "state", "Start sent " + hhmm(sent.at)));
-      else if (owner) { const btn = el("button", "go", "Start"); btn.type = "button"; btn.setAttribute("aria-label", "Start " + r.ref); btn.addEventListener("click", () => startPrompt(r)); li.append(btn); }
-      return li;
-    });
+      : b.queue_closed ? "Closed: nothing starts. Start one below to queue it."
+      : q && q.length ? "Queued: " + q.join(", ") + ". Only these start, in cc next order, one at a time up to the cap."
+      : "Open: anything in cc next starts. Start one below to start only the ones you pick.";
+    const acts = $("queue-acts"); acts.replaceChildren();
+    if (board && owner) {
+      if (qp) acts.append(el("span", "state", (OP_WORDS[qp.op] || "Sent") + " " + hhmm(qp.at)));
+      else {
+        if (!b.queue_closed) acts.append(button(null, "Start nothing", "Close the queue: start nothing", () => { openConfirm = false; startPrompt({ ref: "_queue" }, "close"); }));
+        if (q !== null && q !== undefined) acts.append(openConfirm
+          ? button("go", "Confirm: start anything in cc next", "Confirm opening the queue", () => { openConfirm = false; startPrompt({ ref: "_queue" }, "open"); })
+          : button(null, "Open the queue", "Open the queue", () => { openConfirm = true; renderStart(); }));
+      }
+    }
+    if (startErr._queue) acts.append(el("span", "err", startErr._queue));
+    const inRows = new Set((b.start || []).map((r) => r.ref));
+    $("l-queue").replaceChildren(...(q || []).filter((r) => !inRows.has(r)).map((r) => row({ ref: r, queued: true })));  // queued, not startable now
+    list("l-start", b.start, row);
+  }
+
+  function row(r) {
+    const li = el("li"), what = el("div", "what"), meta = el("div", "meta");
+    what.append(el("span", "mono", r.ref), el("b", null, r.title || ""));
+    if (r.cost) meta.append(el("span", "badge cost", r.cost));
+    if (r.needs_owner) meta.append(el("span", "badge", "won't start until you answer: " + r.needs_owner));
+    if (meta.childNodes.length) what.append(meta);
+    if (startErr[r.ref]) what.append(el("span", "err", startErr[r.ref]));
+    li.append(what);
+    const sent = startSent(r.ref);
+    if (sent) {
+      li.append(el("span", "state", (OP_WORDS[sent.op] || "Sent") + " " + hhmm(sent.at)));
+      if (owner && sent.op === "start") li.append(button(null, "Cancel", "Cancel the Start of " + r.ref, () => startPrompt(r, "cancel")));
+    } else if (r.queued) {
+      li.append(el("span", "state", "Queued"));
+      if (owner) li.append(button(null, "Remove", "Remove " + r.ref + " from the queue", () => startPrompt(r, "remove")));
+    } else if (owner) li.append(button("go", "Start", "Start " + r.ref, () => startPrompt(r)));
+    return li;
   }
 
   function render() { renderStrip(); renderStart(); renderCards(); }

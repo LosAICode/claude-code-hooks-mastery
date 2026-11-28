@@ -12,7 +12,11 @@ The tick (``command_center.py conduct``) runs it in three steps:
    the uploaded assets. Each answer to an ask that is still open becomes ``prompt_asks.answer`` (so the conductor
    resumes the session in the same tick). A pause newer than the last one applied turns the conductor off. The file
    is renamed ``.done``, so each one is taken in exactly once. CC64: each ``starts/<id>`` doc (``{ref, at}``, one per
-   Start pressed on the page) newer than ``start_applied_at`` puts its prompt in the conductor's queue.
+   Start pressed on the page) newer than ``start_applied_at`` puts its prompt in the conductor's queue. CC66: a doc
+   carries ``op``: ``start`` (the default), ``cancel`` or ``remove`` (take the ref out; the last one out CLOSES the
+   queue, ``only = ["none"]``, never opens it), and ``starts/_queue`` ``{ref: "_queue", at, op: close|open}``. A
+   press rewrites its ref's doc, and ingest folds each ref to its newest ``at``, so Start then Cancel before a sync
+   is never queued. One ordered stream: every op shares the ``start_applied_at`` mark, applied oldest first.
 2. (the conductor decides and acts)
 3. ``payload`` + ``due``: the board (strip + cards) is rebuilt. The sync pushes when the board changed. While a card
    waits it polls every ``poll_fast_s`` (300) for ``fast_window_s`` (2 h) after the newest card or answer, then
@@ -274,8 +278,13 @@ def payload_path(cfg: dict[str, Any], n: int) -> Path:
     return Path(cfg["dir"]) / f"payload-{n}.json"
 
 
+QUEUE_OPS = ("start", "cancel", "remove", "close", "open")  # CC66: what a starts/<id> doc may ask
+QUEUE_DOC = "_queue"  # CC66: the starts/_queue doc closes or opens the whole queue
+
+
 def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable[[str, str, str], Any],
-           open_ids: set[str], pause_off: Callable[[], Any], start: Callable[[str], str] | None = None) -> list[str]:
+           open_ids: set[str], pause_off: Callable[[], Any],
+           queue_op: Callable[[str, str], str] | None = None) -> list[str]:
     """Take in the running sync's out file, if it is there; what happened, in words (``st`` is updated)."""
     run = st.get("running")
     if not run:
@@ -307,13 +316,20 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
         msgs.append(f"pause from the page ({pause.get('at')}): conduct OFF")
     starts = got.get("starts") if isinstance(got.get("starts"), dict) else {}
     done = str(st.get("start_applied_at") or "")
-    new = sorted((str(b["at"]), b["ref"]) for b in starts.values() if isinstance(b, dict)
-                 and isinstance(b.get("ref"), str) and b.get("at") and str(b["at"]) > done)
-    for at, ref in new if start else []:
+    newest: dict[str, tuple[str, str]] = {}  # CC66: ref -> (at, op), the newest press wins
+    for b in starts.values():
+        if not (isinstance(b, dict) and isinstance(b.get("ref"), str) and b.get("at")):
+            continue
+        op = str(b.get("op") or "start")
+        if op not in QUEUE_OPS or (b["ref"] == QUEUE_DOC) != (op in ("close", "open")):
+            continue
+        if str(b["at"]) > newest.get(b["ref"], ("", ""))[0]:
+            newest[b["ref"]] = (str(b["at"]), op)
+    for at, op, ref in sorted((at, op, ref) for ref, (at, op) in newest.items() if at > done) if queue_op else []:
         try:
-            msgs.append(f"start from the page ({at}): {start(ref)}")
+            msgs.append(f"{op} from the page ({at}): {queue_op(op, ref)}")
         except (LookupError, ValueError) as e:
-            msgs.append(f"start from the page ({at}): {redact(ref)[:80]} not queued: {e}")
+            msgs.append(f"{op} from the page ({at}): {redact(ref)[:80]} not applied: {e}")
         st["start_applied_at"] = at
     for p, a in (got.get("assets") or {}).items():
         if isinstance(a, dict) and str(a.get("url") or "").startswith("/_blob/"):
@@ -358,7 +374,8 @@ def instructions(url: str, payload: Path, out: Path) -> str:
             f"2) For each path in \"uploads\": upload it to that artifact as an asset (Artifact tool: publish with url, "
             f"asset: true, file_path). Note each returned id and url.\n"
             f"3) ArtifactData set the document state/board to the \"board\" object exactly as it is in the file.\n"
-            f"4) ArtifactData list the collection answers and the collection starts, and get the document "
+            f"4) ArtifactData list the collection answers and the collection starts (every doc, _queue too), "
+            f"and get the document "
             f"control/pause.\n"
             f"5) Write {out} as JSON: {{\"answers\": {{<doc id>: <doc body>, ...}}, \"starts\": {{<doc id>: <doc body>, "
             f"...}}, \"pause\": <control/pause body or null>, "

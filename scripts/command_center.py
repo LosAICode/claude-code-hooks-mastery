@@ -1268,6 +1268,8 @@ def find_prompt(view: View, ref: str) -> pc.Prompt:
     """By ``module/ID``, ``ID``, file name or path (CC35: absolute, repo-relative, or a path from before the prompt
     moved: ``_moved.json``, then its file name). Raises LookupError (unknown or ambiguous)."""
     ref = ref.strip().strip("`").strip("'\"")
+    if ref.lower() == CLOSED:  # CC66: the closed-queue sentinel is never a prompt
+        raise LookupError(f"{ref!r} is reserved (a closed queue), not a prompt")
     if ref.endswith(".md") and "/" in ref:
         repo = Path(str(view.spec["repo"]))
         rel = ref
@@ -3408,6 +3410,9 @@ def set_conduct_only(edit: Callable[[list[str]], list[str]]) -> list[str]:
     return _set_conduct_key("only", lambda cur: edit(list(cur) if isinstance(cur, list) else []))[1]
 
 
+CLOSED = "none"  # CC66: ``only == ["none"]`` = a closed queue: decide skips every ref not in it, so nothing starts
+
+
 def queue_add(view: View, ref: str) -> str:
     """CC64 ``conduct add`` (and a Start from the page): put a prompt in the queue, by any ``find_prompt`` form,
     stored as module/ID. LookupError (unknown) or ValueError (closed: it would never start); the line to print."""
@@ -3419,6 +3424,7 @@ def queue_add(view: View, ref: str) -> str:
     r, was = ref_of(p), []
 
     def edit(cur: list[str]) -> list[str]:
+        cur = [x for x in cur if x != CLOSED]  # CC66: a real ref replaces the closed sentinel
         was.append(r in cur)
         return cur if r in cur else [*cur, r]
 
@@ -3427,7 +3433,8 @@ def queue_add(view: View, ref: str) -> str:
 
 
 def queue_remove(view: View, ref: str, open_: bool) -> str:
-    """CC64 ``conduct remove``: take a ref out; emptying the queue (= anything in ``cc next``) needs ``--open``."""
+    """CC64 ``conduct remove``: take a ref out. CC66: taking out the last one CLOSES the queue (``["none"]``,
+    nothing starts); only ``open_`` (``--open``) empties it (= anything in ``cc next``)."""
     try:
         r = ref_of(find_prompt(view, ref))
     except LookupError:
@@ -3437,21 +3444,32 @@ def queue_remove(view: View, ref: str, open_: bool) -> str:
         if r not in cur:
             raise ValueError(f"{r} is not queued ({queue_line(view, cur)})")
         rest = [x for x in cur if x != r]
-        if not rest and not open_:
-            raise ValueError(f"{r} is the last queued prompt: an empty queue starts anything in cc next; "
-                             f"pass --open to allow that")
-        return rest
+        return rest if rest or open_ else [CLOSED]
 
     only = set_conduct_only(edit)
     return f"removed {r} · {queue_line(view, only)}"
 
 
+def queue_close() -> str:
+    """CC66 ``conduct close`` (and Start nothing on the page): ``only = ["none"]``, so nothing starts."""
+    set_conduct_only(lambda _: [CLOSED])
+    return "queue: closed (nothing starts)"
+
+
+def queue_open() -> str:
+    """CC66: open the queue (``only = []``: anything in ``cc next``), only from the page's confirmed Open."""
+    set_conduct_only(lambda _: [])
+    return "queue: open: anything in cc next"
+
+
 def queue_line(view: View, only: list[str] | None) -> str:
-    """The queue in words: each ref (a finished one marked), or open."""
+    """The queue in words: each ref (a finished one marked), closed, or open."""
     import prompt_conduct as pcd
 
     if not only:
         return "queue: open: anything in cc next"
+    if only == [CLOSED]:
+        return "queue: closed (nothing starts)"
     status = {ref_of(p): p.status for p in view.prompts}
     return "queue: " + ", ".join(f"{r} ({status[r]}: never starts)" if status.get(r) in pcd.FINISHED else r
                                  for r in only)
@@ -3519,6 +3537,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
         return 0
+    if args.switch == "close":  # CC66: start nothing
+        print(f"conduct close: {queue_close()}")
+        return 0
     if args.switch in ("add", "remove"):  # CC64: the queue
         if not args.ref:
             print(f"conduct {args.switch} needs a prompt (module/ID, file name or path)", file=sys.stderr)
@@ -3554,14 +3575,27 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 set_conduct_enabled(False)
                 c["enabled"] = False
 
-            def start(ref: str) -> str:  # CC64: a Start from the page joins the queue, for this tick too
-                line = queue_add(view, ref)
+            def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
+                if op == "start":
+                    line = queue_add(view, ref)
+                elif op in ("cancel", "remove"):
+                    try:
+                        line = queue_remove(view, ref, False)
+                    except ValueError:
+                        line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
+                               f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
+                elif op == "close":
+                    line = queue_close()
+                elif op == "open":
+                    line = queue_open()
+                else:
+                    raise ValueError(f"unknown op {op!r}")
                 c["only"] = pcd.config(pc.prompts_cfg(load_config())).get("only") or []
                 return line
 
             sync["msgs"] = ps.ingest(scfg, sst, view.now, lambda i, t, k: pa.answer(i, t, k, now=view.now),
                                      {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
-                                     start)
+                                     queue_op)
             if sync["msgs"]:
                 inp["asks"] = pa.load()
             inp["cfg"] = c
@@ -3697,7 +3731,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "done_today": done[:15], "done_total": len(done),
         "stops": [calm(x) for x in out["stops"]],
         "pause_applied_at": sst.get("pause_applied_at"),
-        "queue": list(c.get("only") or []) or None,  # CC64: None = open (anything in cc next)
+        "queue": ([x for x in c["only"] if x != CLOSED] if c.get("only") else None),  # CC64: None = open
+        "queue_closed": c.get("only") == [CLOSED],  # CC66: nothing starts
         "start": [item(x["ref"], cost=ps.redact(meta_str(by_ref[x["ref"]], "cost"))[:120],
                        needs_owner=ps.redact(x.get("needs_owner") or "")[:160],
                        queued=x["ref"] in (c.get("only") or []))
@@ -5258,10 +5293,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks.add_argument("--json", action="store_true")
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
-    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove"],
-                     help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64)")
+    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close"],
+                     help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
+                          "close: start nothing (CC66)")
     cnd.add_argument("ref", nargs="?", help="add|remove: the prompt (module/ID, file name or path)")
-    cnd.add_argument("--open", action="store_true", help="remove: allow emptying the queue (= anything in cc next)")
+    cnd.add_argument("--open", action="store_true",
+                     help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
     cnd.add_argument("--dry-run", action="store_true", help="print every action, run none")
     cnd.add_argument("--json", action="store_true")

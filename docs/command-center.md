@@ -114,7 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct --queue  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct close | conduct --queue  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1446,8 +1446,11 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   tmp + replace). Off: a tick reports and does nothing.
 - **Queue a prompt (CC64).** `cc conduct add <module/ID|file|path>` puts it in `prompts.conduct.only` (the only key
   it writes, under the same lock; stored as module/ID; an unknown ref or a finished one, `on-main` and later, is
-  refused; adding twice is a no-op). `cc conduct remove <ref>` takes it out; it refuses to empty the queue unless
-  `--open` is passed, because an EMPTY queue means "anything in `cc next`". `cc conduct --queue` prints it (a
+  refused; adding twice is a no-op). `cc conduct remove <ref>` takes it out. CC66: removing the LAST one CLOSES
+  the queue (`only: ["none"]`, "queue: closed (nothing starts)"), because an EMPTY queue means "anything in
+  `cc next`"; only `remove --open` empties it. `cc conduct close` closes it at any time. `"none"` is a sentinel,
+  never a prompt (`find_prompt` refuses it); `prompt_conduct.decide` is unchanged, since "not in `only`" already
+  skips every ref; `add` on a closed queue drops the sentinel. `cc conduct --queue` prints it (a
   finished ref is marked "never starts"), and each tick's head line names it. Or press **Start** on the Approval
   Desk (below). A queued prompt still waits for the cap and the week's pace, files its plan card and waits for
   Approve, and files its cost ask when it needs credits.
@@ -1482,10 +1485,18 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   writes `control/pause` `{paused, at}`. The page can only pause: `cc conduct on` stays in the terminal. A viewer
   who is not the owner gets a read-only page. **Start next** (CC64) lists up to 8 startable prompts from the tick's
   `cc next` (ref, title, cost, needs-you) and the queue; **Start** writes `starts/<ref with / as _>` `{ref, at}`, and
-  the row reads "Start sent HH:MM" until the tick applies it, then "Queued".
+  the row reads "Start sent HH:MM" until the tick applies it, then "Queued". It sits above the card groups (owner
+  11-28). CC66: the same doc is rewritten with `op`: **Cancel** on a "Start sent" row (`op: "cancel"`), **Remove**
+  on a queued row (`op: "remove"`; a queued prompt that is not startable now gets its own row). The queue line
+  reads "Queued: …", "Closed: nothing starts" or "Open: anything in cc next"; **Start nothing** writes
+  `starts/_queue` `{ref: "_queue", at, op: "close"}`, and **Open the queue** needs a second press ("Confirm: start
+  anything in cc next") before it writes `op: "open"`. A row whose ask is open reads "won't start until you
+  answer: <ask>": `decide` skips it before any other check, and a Start is never that answer.
 - **db layout.** `state/board` (one document, written by the sync: `conduct, pace, working, next, blocked,
-  done_today, stops, pause_applied_at, queue, start[], start_applied_at, cards[]`), `answers/*` (the page),
-  `control/pause` (the page), `starts/*` (the page, CC64).
+  done_today, stops, pause_applied_at, queue, queue_closed, start[], start_applied_at, cards[]`; `queue` = the
+  refs, None when open, `[]` with `queue_closed` when closed), `answers/*` (the page), `control/pause` (the page),
+  `starts/*` (the page, CC64: `{ref, at, op}`, op `start` (default) | `cancel` | `remove`; `starts/_queue` op
+  `close` | `open`, CC66).
 - **Why a `claude --bg` session.** The page cannot reach this server, and `claude -p` is never offered the Artifact
   tools (CC58). Each sync is a short `claude --bg -n cc-sync-<n> --model claude-haiku-5-5 --setting-sources ""
   --permission-mode dontAsk --allowedTools "ArtifactData,Artifact,Read(//<dir>/**),Edit(//<dir>/**)" -- "<steps>"`.
@@ -1495,8 +1506,11 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   refuses Edit/Write there even with an allow rule.
 - **The tick** (`cc conduct`, `scripts/prompt_sync.py`): (1) **ingest** `out-<n>.json` from the last sync. Each
   answer to a still-open ask becomes `prompt_asks.answer`, so the resume happens in the same tick. A pause newer
-  than `pause_applied_at` runs `conduct off`. Each `starts/*` doc newer than `start_applied_at` is `conduct add`ed
-  (oldest first; a refused one is a message), so the same tick can start it; the message lands in
+  than `pause_applied_at` runs `conduct off`. The `starts/*` docs are folded per ref to the newest `at` (CC66: a
+  Start then Cancel before a sync is never queued); each newer than `start_applied_at` (one mark for every op, one
+  ordered stream) is applied oldest first: start = `conduct add`, cancel/remove = `conduct remove` (the last one
+  closes the queue; one never queued is a message), close/open on `_queue`. A refused one is a message too; a start
+  applied here can start in the same tick; every message lands in
   `/var/log/cc-conduct.log`. Screenshot asset URLs are kept. The file becomes `.done`, so it is
   taken in exactly once; an unreadable one becomes `.bad`. (2) The conductor decides and acts. (3) The **board** is
   rebuilt (texts capped at `text_cap` 20 KB, everything through `redact()`: keys, tokens, `password=` values, URL
