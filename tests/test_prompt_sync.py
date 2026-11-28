@@ -294,3 +294,19 @@ def test_a_timed_out_sync_is_stopped_and_the_next_tick_starts_again(sbox, tmp_pa
     assert run("conduct") == 0
     assert "stop sy1" in argv_lines(tmp_path) and sync_state(tmp_path)["running"] is None
     assert run("conduct") == 0 and len(sync_lines(tmp_path)) == 1  # retried as sync 2
+
+
+def test_launch_keeps_only_the_newest_sync_files(tmp_path):
+    c = cfg(tmp_path)
+    d = tmp_path / "sync"
+    d.mkdir()
+    for k in (1, 2, 250):
+        (d / f"payload-{k}.json").write_text("{}")
+        (d / f"out-{k}.done").write_text("{}")
+    (d / "sync.json").write_text("{}")
+    (d / "notes.txt").write_text("mine")
+    s = st(n=250)
+    assert ps.launch(c, s, {"cards": []}, [], "h", "push", T, "claude", lambda a: (0, "")) is None
+    left = sorted(f.name for f in d.iterdir())
+    assert left == ["notes.txt", "out-250.done", "payload-250.json", "payload-251.json", "sync.json"]
+    assert s["running"]["n"] == 251 and s["hash"] == "h" and s["pushed_at"] == T

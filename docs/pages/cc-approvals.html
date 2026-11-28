@@ -270,7 +270,10 @@ footer { color: var(--muted); font-size: 0.8rem; }
   }
 
   function renderCards() {
+    const act = document.activeElement, keepId = act && act.tagName === "TEXTAREA" ? act.id : null;
+    const sel = keepId ? [act.selectionStart, act.selectionEnd] : null;
     const root = $("groups"); root.replaceChildren();
+    if (keepId) queueMicrotask(() => { const t = $(keepId); if (t) { t.focus(); t.setSelectionRange(sel[0], sel[1]); } });
     const cards = (board && board.cards) || [];
     if (!cards.length) {
       root.append(el("div", "empty", board ? "Nothing needs you right now. New plans, questions, costs and reviews show up here."

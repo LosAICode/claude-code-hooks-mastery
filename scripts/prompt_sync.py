@@ -278,7 +278,19 @@ def launch(cfg: dict[str, Any], st: dict[str, Any], board: dict[str, Any], uploa
     st.update(n=n, running={"n": n, "at": now, "name": f"{NAME}-{n}"}, hash=h, polled_at=now)
     if what == "push":
         st["pushed_at"] = now
+    prune(cfg, n)
     return None
+
+
+KEEP = 200
+
+
+def prune(cfg: dict[str, Any], n: int) -> None:
+    """Drop this folder's own payload/out files older than the newest ``KEEP`` syncs (never anything else)."""
+    for f in Path(cfg["dir"]).iterdir():
+        m = re.fullmatch(r"(?:payload|out)-(\d+)\.(?:json|done|bad)", f.name)
+        if m and int(m.group(1)) <= n - KEEP:
+            f.unlink(missing_ok=True)
 
 
 def sweep(agents: list[dict[str, Any]], running: dict[str, Any] | None) -> list[str]:
