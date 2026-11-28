@@ -122,6 +122,36 @@ def _epoch(iso: Any) -> float:
         return 0.0
 
 
+PROJECTS = Path.home() / ".claude" / "projects"
+
+
+def final_report(ref: str, sid: str) -> str | None:
+    """The session's last assistant text, saved as ``<tracker>/reviews/<module>-<ID>-<sid8>.md`` for its review card;
+    None when its transcript cannot be found or read."""
+    try:
+        path = next(PROJECTS.glob(f"*/{sid}.jsonl"))
+        last = ""
+        for line in path.read_text(errors="replace").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            content = (row.get("message") or {}).get("content") if row.get("type") == "assistant" else None
+            text = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text") \
+                if isinstance(content, list) else ""
+            last = text.strip() or last
+        if not last:
+            return None
+        import prompt_asks as pa
+
+        out = pa.store_path().parent / "reviews" / f"{ref.replace('/', '-')}-{short_id(sid)}.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(last + "\n")
+        return str(out)
+    except (StopIteration, OSError):
+        return None
+
+
 def session_env(ref: str) -> dict[str, str]:
     """The env of every session the conductor starts or resumes. ``CC_CONDUCTOR_PROMPT`` lets ``cc ask`` work before
     the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28)."""
@@ -229,6 +259,12 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         if status in FINISHED:
             if sid:
                 acts.append({"do": "stop", "ref": ref, "sid": sid, "argv": [_bin(c), "stop", short_id(sid)]})
+            if status == "on-main" and not any(a.get("kind") == "review" for a in mine):
+                # CC61 live 11-28: a session that lands without `ask review` would ship unsigned (the owner: sign-off
+                # comes before shipping), so the conductor asks for it with the session's last report
+                acts.append({"do": "ask", "ref": ref, "sid": sid, "kind": "review", "final_of": sid, "file": None,
+                             "text": "landed on main without a review ask (filed by the conductor): sign off before "
+                                     "it ships; the session's last report is below"})
             del sessions[ref]
             out["rows"].append({**report, "state": f"finished ({status})"})
             continue
@@ -314,7 +350,8 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
         elif do == "stop":
             run(a["argv"], {})
         elif do == "ask":
-            pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=a.get("file"), now=now)
+            file = a.get("file") or (final_report(ref, a["final_of"]) if a.get("final_of") else None)
+            pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=file, now=now)
         elif do == "park":
             pa.mark_applied(a["ask_id"], now=now)
             if a.get("argv"):
@@ -345,9 +382,11 @@ def command_line(a: dict[str, Any]) -> str:
     import shlex
 
     if a["do"] == "launch":
-        return f"launch {a['ref']}: CC_CONDUCTOR=1 {shlex.join(a['argv'])}"
+        env = " ".join(f"{k}={v}" for k, v in a["env"].items())
+        return f"launch {a['ref']}: {env} {shlex.join(a['argv'])}"
     if a["do"] == "resume":
-        return f"resume {a['ref']} (ask {a['ask_id']}): {a['argv'][0]} stop {a['stop']}; {shlex.join(a['argv'])}"
+        return (f"resume {a['ref']} (ask {a['ask_id']}): {a['argv'][0]} stop {short_id(a['stop'])}; "
+                f"{shlex.join(a['argv'])}")
     if a["do"] == "stop":
         return f"stop {a['ref']}: {shlex.join(a['argv'])}"
     if a["do"] == "park":

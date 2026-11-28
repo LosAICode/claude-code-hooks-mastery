@@ -162,7 +162,7 @@ def test_ended_with_no_ask_and_no_finish_is_stalled():
 
 def test_a_finished_prompt_stops_its_session_and_is_dropped():
     st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
-    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "on-main"}))
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "deployed"}))
     assert [(a["do"], a.get("sid")) for a in out["actions"]] == [("stop", "s9")]
     assert out["state"]["sessions"] == {}
 
@@ -446,7 +446,7 @@ def test_an_answer_before_the_session_is_listed_waits_and_a_vanished_session_is_
 def test_stop_uses_the_short_id_claude_stop_accepts():
     sid = "40cb2224-2f0a-407c-936a-21ce588adfa8"
     st = {"sessions": {"ops/CC9": entry("ops/CC9", sid, stage="build")}}
-    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", sid, "idle")], status={"ops/CC9": "on-main"}))
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", sid, "idle")], status={"ops/CC9": "deployed"}))
     assert [a["argv"][1:] for a in out["actions"]] == [["stop", "40cb2224"]]
     assert pcd.short_id(sid) == "40cb2224" and pcd.short_id("s9") == "s9"
 
@@ -462,3 +462,34 @@ def test_a_resumed_copy_gets_its_prompt_in_the_env(tmp_path, monkeypatch):
     seen = []
     pcd.apply(out, lambda argv, env: seen.append((argv[1], env)) or (0, ""), T, lambda ref, sid: 0)
     assert ("--bg", {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC9"}) in seen
+
+
+def test_landing_without_a_review_ask_gets_one_so_sign_off_comes_before_shipping():
+    """CC61 live 11-28: FP16 landed on main and asked for no review, so the next window would have shipped it."""
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "on-main"}))
+    assert [(a["do"], a.get("kind")) for a in out["actions"]] == [("stop", None), ("ask", "review")]
+    assert out["actions"][1]["final_of"] == "s9" and "landed on main" in out["actions"][1]["text"]
+    review = {"id": "r1", "at": "2026-10-30T15:59:00+00:00", "prompt": "ops/CC9", "kind": "review",
+              "answer_kind": "approve", "applied_at": "2026-10-30T16:00:00+00:00"}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "on-main"},
+                             asks=[review]))
+    assert [a["do"] for a in out["actions"]] == ["stop"]  # the session asked itself (and the owner signed off)
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "done"}))
+    assert [a["do"] for a in out["actions"]] == ["stop"]  # nothing left to ship
+
+
+def test_the_conductors_review_ask_carries_the_sessions_last_report(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_TRACKER_DIR", str(tmp_path / "tracker"))
+    proj = tmp_path / "projects" / "-x"
+    proj.mkdir(parents=True)
+    rows = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t", "input": {}}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Landed: the fix is on main."}]}}]
+    (proj / "s9-full.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(pcd, "PROJECTS", tmp_path / "projects")
+    out = {"actions": [{"do": "ask", "ref": "ops/CC9", "sid": "s9-full", "kind": "review", "text": "t",
+                        "file": None, "final_of": "s9-full"}], "state": {"sessions": {}}}
+    pcd.apply(out, lambda argv, env: (0, ""), T, lambda ref, sid: 0)
+    (row,) = pa.load()
+    assert row["kind"] == "review" and open(row["file"]).read().strip() == "Landed: the fix is on main."
