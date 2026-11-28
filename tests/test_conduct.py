@@ -493,3 +493,72 @@ def test_the_conductors_review_ask_carries_the_sessions_last_report(tmp_path, mo
     pcd.apply(out, lambda argv, env: (0, ""), T, lambda ref, sid: 0)
     (row,) = pa.load()
     assert row["kind"] == "review" and open(row["file"]).read().strip() == "Landed: the fix is on main."
+
+
+# --- CC64: the queue (`conduct add|remove|--queue`) ---------------------------------------------------------------
+
+def conduct_cfg(tmp_path):
+    return json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]
+
+
+def test_add_checks_the_ref_and_is_idempotent(cbox, tmp_path, capsys):
+    assert run("conduct", "add", "CC99") == 0  # any find_prompt form; stored as module/ID
+    assert conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
+    assert "queued ops/CC99" in capsys.readouterr().out
+    assert run("conduct", "add", "ops/CC99") == 0
+    assert "already queued" in capsys.readouterr().out and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
+    assert run("conduct", "add", "ops/CC404") == 1
+    assert "no prompt matches" in capsys.readouterr().err and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
+
+
+def test_add_refuses_a_closed_prompt(cbox, tmp_path, capsys):
+    write_prompt(cbox, "ops/Ops-CC98-Y.md", {"id": "CC98", "status": "done"})
+    assert run("conduct", "add", "ops/CC98") == 1
+    assert "done" in capsys.readouterr().err and "only" not in conduct_cfg(tmp_path)
+
+
+def test_remove_refuses_to_empty_the_queue_without_open(cbox, tmp_path, capsys):
+    write_prompt(cbox, "ops/Ops-CC97-Z.md", {"id": "CC97", "status": "pending"})
+    assert run("conduct", "add", "ops/CC99") == 0 and run("conduct", "add", "ops/CC97") == 0
+    assert run("conduct", "remove", "ops/CC97") == 0 and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
+    assert run("conduct", "remove", "ops/CC97") == 1  # not queued
+    capsys.readouterr()
+    assert run("conduct", "remove", "ops/CC99") == 1
+    assert "--open" in capsys.readouterr().err and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
+    assert run("conduct", "remove", "ops/CC99", "--open") == 0 and conduct_cfg(tmp_path)["only"] == []
+    assert "open: anything in cc next" in capsys.readouterr().out
+
+
+def test_add_and_remove_write_only_the_queue(cbox, tmp_path):
+    before = json.loads((tmp_path / "config.json").read_text())
+    assert run("conduct", "add", "ops/CC99") == 0
+    after = json.loads((tmp_path / "config.json").read_text())
+    assert after["prompts"]["conduct"].pop("only") == ["ops/CC99"] and after == before
+    assert run("conduct", "remove", "ops/CC99", "--open") == 0
+    after = json.loads((tmp_path / "config.json").read_text())
+    assert after["prompts"]["conduct"].pop("only") == [] and after == before
+
+
+def test_queue_prints_the_refs_or_open_and_marks_a_finished_one(cbox, tmp_path, capsys):
+    assert run("conduct", "--queue") == 0
+    assert "open: anything in cc next" in capsys.readouterr().out
+    write_prompt(cbox, "ops/Ops-CC98-Y.md", {"id": "CC98", "status": "pending"})
+    assert run("conduct", "add", "ops/CC98") == 0 and run("conduct", "add", "ops/CC99") == 0
+    write_prompt(cbox, "ops/Ops-CC98-Y.md", {"id": "CC98", "status": "done"})
+    capsys.readouterr()
+    assert run("conduct", "--queue") == 0
+    out = capsys.readouterr().out
+    assert "ops/CC98 (done: never starts)" in out and "ops/CC99" in out and argv_lines(tmp_path) == []
+
+
+def test_the_tick_names_the_queue(cbox, tmp_path, capsys):
+    assert run("conduct", "--dry-run") == 0
+    assert "queue: open: anything in cc next" in capsys.readouterr().out.splitlines()[0]
+    assert run("conduct", "add", "ops/CC99") == 0
+    capsys.readouterr()
+    assert run("conduct", "--dry-run") == 0
+    assert "queue: ops/CC99" in capsys.readouterr().out.splitlines()[0]
+
+
+def test_add_and_remove_need_a_ref(cbox, capsys):
+    assert run("conduct", "add") == 1 and "needs a prompt" in capsys.readouterr().err

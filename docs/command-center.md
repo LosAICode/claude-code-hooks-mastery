@@ -114,7 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct --queue  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1438,6 +1438,13 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   state not written; the only command it runs is `claude agents --json`. It ignores the switch and says so when off.
 - **`conduct on|off`**: writes `prompts.conduct.enabled` in the tracker config, the only key it changes (locked,
   tmp + replace). Off: a tick reports and does nothing.
+- **Queue a prompt (CC64).** `cc conduct add <module/ID|file|path>` puts it in `prompts.conduct.only` (the only key
+  it writes, under the same lock; stored as module/ID; an unknown ref or a finished one, `on-main` and later, is
+  refused; adding twice is a no-op). `cc conduct remove <ref>` takes it out; it refuses to empty the queue unless
+  `--open` is passed, because an EMPTY queue means "anything in `cc next`". `cc conduct --queue` prints it (a
+  finished ref is marked "never starts"), and each tick's head line names it. Or press **Start** on the Approval
+  Desk (below). A queued prompt still waits for the cap and the week's pace, files its plan card and waits for
+  Approve, and files its cost ask when it needs credits.
 - **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (80), `stage_minutes`,
   `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
   `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
@@ -1467,9 +1474,12 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   are labelled Retry / Reply / Park, and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
   A tap writes `answers/<ask id>` `{kind, text, at, prompt}` once, and the card then reads "sent". **Pause all**
   writes `control/pause` `{paused, at}`. The page can only pause: `cc conduct on` stays in the terminal. A viewer
-  who is not the owner gets a read-only page.
+  who is not the owner gets a read-only page. **Start next** (CC64) lists up to 8 startable prompts from the tick's
+  `cc next` (ref, title, cost, needs-you) and the queue; **Start** writes `starts/<ref with / as _>` `{ref, at}`, and
+  the row reads "Start sent HH:MM" until the tick applies it, then "Queued".
 - **db layout.** `state/board` (one document, written by the sync: `conduct, pace, working, next, blocked,
-  done_today, stops, pause_applied_at, cards[]`), `answers/*` (the page), `control/pause` (the page).
+  done_today, stops, pause_applied_at, queue, start[], start_applied_at, cards[]`), `answers/*` (the page),
+  `control/pause` (the page), `starts/*` (the page, CC64).
 - **Why a `claude --bg` session.** The page cannot reach this server, and `claude -p` is never offered the Artifact
   tools (CC58). Each sync is a short `claude --bg -n cc-sync-<n> --model claude-haiku-5-5 --setting-sources ""
   --permission-mode dontAsk --allowedTools "ArtifactData,Artifact,Read(//<dir>/**),Edit(//<dir>/**)" -- "<steps>"`.
@@ -1479,12 +1489,14 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   refuses Edit/Write there even with an allow rule.
 - **The tick** (`cc conduct`, `scripts/prompt_sync.py`): (1) **ingest** `out-<n>.json` from the last sync. Each
   answer to a still-open ask becomes `prompt_asks.answer`, so the resume happens in the same tick. A pause newer
-  than `pause_applied_at` runs `conduct off`. Screenshot asset URLs are kept. The file becomes `.done`, so it is
+  than `pause_applied_at` runs `conduct off`. Each `starts/*` doc newer than `start_applied_at` is `conduct add`ed
+  (oldest first; a refused one is a message), so the same tick can start it; the message lands in
+  `/var/log/cc-conduct.log`. Screenshot asset URLs are kept. The file becomes `.done`, so it is
   taken in exactly once; an unreadable one becomes `.bad`. (2) The conductor decides and acts. (3) The **board** is
   rebuilt (texts capped at `text_cap` 20 KB, everything through `redact()`: keys, tokens, `password=` values, URL
   credentials, and any email that is not `@neurogen.invalid`). Then **`due`**: push when the board changed (the pace
   numbers do not count), else while a card waits poll every `poll_fast_s` 300 for `fast_window_s` 2 h after the
-  newest card or answer, then every `poll_slow_s` 1800. Idle = no session. Never two at once: past `timeout_s` 600 the
+  newest card or answer, then every `poll_slow_s` 1800; with no card waiting it still polls every `poll_slow_s` while conduct is on and the board offers Start rows (CC64: a Start is read within 30 min). Idle = no session. Never two at once: past `timeout_s` 600 the
   running one is stopped and the next tick starts again. Finished `cc-sync-*` sessions are stopped.
 - **`claude stop` takes the short id** (`claude agents --json` `id`, the sessionId's first block); a full
   sessionId gets "No session matching" (found 11-27 on the first live sync: CC60's stops had the same bug, so every
