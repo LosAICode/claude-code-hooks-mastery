@@ -197,12 +197,13 @@ def test_ingest_waits_for_the_file_and_sets_a_torn_one_aside(tmp_path):
 
 
 def test_sweep_stops_finished_syncs_but_not_the_running_or_a_busy_one():
-    agents = [{"name": "cc-sync-1", "sessionId": "s1", "pid": 1, "status": "idle"},
+    agents = [{"name": "cc-sync-1", "sessionId": "5a1b2c3d-0000-4000-8000-000000000001", "id": "5a1b2c3d", "pid": 1,
+               "status": "idle"},
               {"name": "cc-sync-2", "sessionId": "s2", "pid": 2, "status": "busy"},
               {"name": "cc-sync-3", "sessionId": "s3", "pid": 3, "status": "idle"},
               {"name": "cc-sync-0", "sessionId": "s0", "pid": None, "status": None},
               {"name": "cc-ops-CC1", "sessionId": "s9", "pid": 9, "status": "idle"}]
-    assert ps.sweep(agents, {"name": "cc-sync-3"}) == ["s1"]
+    assert ps.sweep(agents, {"name": "cc-sync-3"}) == ["5a1b2c3d"]  # `claude stop` wants the short id
 
 
 # --- the tick (CLI) -------------------------------------------------------------------------------------------------
@@ -266,7 +267,7 @@ def test_a_page_approval_resumes_the_session_in_the_tick_that_reads_it(sbox, tmp
     n = len(argv_lines(tmp_path))
     assert run("conduct") == 0
     new = argv_lines(tmp_path)[n:]
-    assert new[0] == f"stop {sid}" and re.match(rf"--bg --resume {sid} .*Approved\. Go ahead\.$", new[1])
+    assert new[0] == f"stop {sid.split('-')[0]}" and re.match(rf"--bg --resume {sid} .*Approved\. Go ahead\.$", new[1])
     got = pa.load()[0]
     assert got["answer_kind"] == "approve" and got["applied_at"]
     assert sync_state(tmp_path)["n"] == 3  # the answered card drops off: pushed again
@@ -289,10 +290,11 @@ def test_pause_all_on_the_page_turns_the_conductor_off_before_it_starts_anything
 def test_a_timed_out_sync_is_stopped_and_the_next_tick_starts_again(sbox, tmp_path, capsys):
     (tmp_path / "sync").mkdir()
     (tmp_path / "sync" / "sync.json").write_text(json.dumps({"n": 1, "running": {"n": 1, "at": T - 3600, "name": "cc-sync-1"}}))
-    set_agents(tmp_path, [{"name": "cc-sync-1", "sessionId": "sy1", "pid": 7, "status": "busy"}])
+    set_agents(tmp_path, [{"name": "cc-sync-1", "sessionId": "5f00d001-0000-4000-8000-000000000007", "pid": 7,
+                           "status": "busy"}])
     assert run("conduct", "off") == 0
     assert run("conduct") == 0
-    assert "stop sy1" in argv_lines(tmp_path) and sync_state(tmp_path)["running"] is None
+    assert "stop 5f00d001" in argv_lines(tmp_path) and sync_state(tmp_path)["running"] is None
     assert run("conduct") == 0 and len(sync_lines(tmp_path)) == 1  # retried as sync 2
 
 

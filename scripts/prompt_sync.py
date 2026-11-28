@@ -294,9 +294,10 @@ def prune(cfg: dict[str, Any], n: int) -> None:
 
 
 def sweep(agents: list[dict[str, Any]], running: dict[str, Any] | None) -> list[str]:
-    """Session ids of sync sessions to stop: every live ``cc-sync-*`` one that is not the running sync, and the
-    running one too once it is past its turn (its out file was taken in, or it timed out: ``running`` is None)."""
+    """Short ids (what ``claude stop`` accepts) of sync sessions to stop: every live ``cc-sync-*`` one that is not
+    the running sync, and the running one too once it is past its turn (its out file was taken in, or it timed out:
+    ``running`` is None)."""
     keep = (running or {}).get("name")
-    return [str(a["sessionId"]) for a in agents
+    return [str(a.get("id") or str(a["sessionId"]).split("-")[0]) for a in agents
             if str(a.get("name") or "").startswith(NAME + "-") and a.get("pid") and a.get("sessionId")
             and a.get("name") != keep and a.get("status") != "busy"]

@@ -1486,6 +1486,10 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   numbers do not count), else while a card waits poll every `poll_fast_s` 300 for `fast_window_s` 2 h after the
   newest card or answer, then every `poll_slow_s` 1800. Idle = no session. Never two at once: past `timeout_s` 600 the
   running one is stopped and the next tick starts again. Finished `cc-sync-*` sessions are stopped.
+- **`claude stop` takes the short id** (`claude agents --json` `id`, the sessionId's first block); a full
+  sessionId gets "No session matching" (found 11-27 on the first live sync: CC60's stops had the same bug, so every
+  stop before a resume, park or finish left the old process running). `prompt_conduct.short_id`; `--resume` takes the
+  full id. The tests' fake `claude stop` now refuses a full id the same way.
 - The sync runs even when conduct is OFF (cards still show). `--dry-run` prints `Sync · <push|poll|wait|skip|idle>:
   why` and starts nothing. Config `prompts.conduct.sync`: `enabled, page_url, model, dir, poll_fast_s, poll_slow_s,
   fast_window_s, timeout_s, text_cap, sent_hours` (an answered card shows as sent this long while unapplied).
