@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -429,3 +430,83 @@ def test_the_planning_commands_follow_the_prompt_rules(name):
 def test_cc_command_lists_doctor_and_where():
     head = (ROOT / ".claude" / "commands" / "cc.md").read_text().split("---", 2)[1]
     assert "doctor" in head and "where" in head
+
+
+# CC62 (#1424): the Coordinator checks, ported from Control Tower TW5 (``5f3b5d3``) ------------------------------
+
+def _coord(tmp_path, conduct, cron=(), trusted=()):
+    clone, home = tmp_path / "ct", tmp_path / "home"
+    (clone / ".claude").mkdir(parents=True)
+    (clone / ".claude" / "conductor-settings.json").write_text(json.dumps({"permissions": {"deny": ["x"]}}))
+    home.mkdir()
+    (home / ".claude.json").write_text(json.dumps(
+        {"projects": {str(t): {"hasTrustDialogAccepted": True} for t in trusted}}))
+    claude = Path(tempfile.mkdtemp(prefix="cc-claude-", dir="/dev/shm")) / "claude"  # /tmp is noexec
+    claude.write_text("#!/bin/sh\n")
+    claude.chmod(0o755)
+    lines = [ln.format(clone=clone) for ln in cron]
+    got = cd.check_coordinator({"conduct": conduct}, clone, home, run=_cron(lines), which=lambda n: str(claude))
+    return {c.name: c for c in got}, clone, home
+
+
+def test_coordinator_is_off_by_default_and_says_how_to_turn_it_on(tmp_path):
+    got, clone, _ = _coord(tmp_path, {})
+    assert got["conduct cron"].status == "OFF" and "docs/command-center.md" in got["conduct cron"].text
+    assert "conduct on" in got["conduct cron"].text and "install_schedule" not in got["conduct cron"].text
+    assert got["claude_bin"].status == "PASS" and got["conductor settings"].status == "PASS"
+    assert got["approval page"].status == "OFF" and "cc-approvals.html" in got["approval page"].text
+    assert "sync folder" not in got and "trusted folder" not in got
+    assert all(c.status != "FAIL" for c in got.values())
+
+
+def test_coordinator_cron_line_of_this_clone_passes_and_another_clone_does_not(tmp_path):
+    mine = "*/2 * * * * env CC_CLAUDE_BIN=/c {clone}/../py {clone}/scripts/command_center.py conduct >> x 2>&1"
+    got, clone, _ = _coord(tmp_path, {"enabled": True}, cron=[mine], trusted=[tmp_path])
+    assert got["conduct cron"].status == "PASS" and "conduct is on" in got["conduct cron"].text
+    assert got["trusted folder"].status == "WARN"  # a trusted parent does not count (live: "Workspace not trusted")
+    got, clone, _ = _coord(tmp_path / "t", {}, cron=[mine], trusted=[tmp_path / "t" / "ct"])
+    assert got["trusted folder"].status == "PASS"
+    other = "*/2 * * * * python3 /elsewhere/scripts/command_center.py conduct"
+    got, _, _ = _coord(tmp_path / "b", {}, cron=[other, "# " + mine])
+    assert got["conduct cron"].status == "OFF"
+
+
+def test_coordinator_passes_the_command_centers_own_flock_line(tmp_path):
+    """The live line (docs/command-center.md, CC61): ``cd <clone> && … flock … scripts/command_center.py conduct``."""
+    line = ("*/2 * * * * cd {clone} && CC_CLAUDE_BIN=/root/.local/bin/claude flock -n /run/lock/cc-conduct.lock "
+            "/usr/bin/python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1")
+    got, _, _ = _coord(tmp_path, {"enabled": True}, cron=[line])
+    assert got["conduct cron"].status == "PASS"
+
+
+def test_coordinator_missing_claude_or_settings_fail_once_the_cron_runs(tmp_path):
+    line = "*/2 * * * * python3 {clone}/scripts/command_center.py conduct"
+    got, clone, _ = _coord(tmp_path, {"claude_bin": str(tmp_path / "nope"), "settings": str(tmp_path / "gone.json")},
+                           cron=[line])
+    assert got["claude_bin"].status == "FAIL" and "command -v claude" in got["claude_bin"].fix
+    assert got["conductor settings"].status == "FAIL" and "missing" in got["conductor settings"].text
+    assert got["trusted folder"].status == "WARN" and f"cd {clone} && claude" in got["trusted folder"].fix
+    got, _, _ = _coord(tmp_path / "b", {"claude_bin": str(tmp_path / "nope")})
+    assert got["claude_bin"].status == "WARN"
+
+
+def test_sync_folder_must_be_outside_dot_claude_and_writable(tmp_path):
+    url = "https://claude.ai/artifact/abc"
+    got, _, home = _coord(tmp_path, {"sync": {"enabled": True, "page_url": url, "dir": str(tmp_path / "s")}})
+    assert got["approval page"].status == "PASS" and got["sync folder"].status == "PASS"
+    assert got["trusted folder"].status == "WARN"
+    got, _, home = _coord(tmp_path / "b", {"sync": {"page_url": url, "dir": str(tmp_path / "b/home/.claude/sync")}})
+    assert got["sync folder"].status == "FAIL" and "inside ~/.claude" in got["sync folder"].text
+    assert "sync is off" in got["approval page"].text
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        got, _, _ = _coord(tmp_path / "c", {"sync": {"page_url": url, "dir": str(ro / "x")}})
+        assert got["sync folder"].status == ("PASS" if os.geteuid() == 0 else "FAIL")  # root writes anywhere
+    finally:
+        ro.chmod(0o700)
+    got, _, _ = _coord(tmp_path / "d", {"sync": {"enabled": True}})
+    assert got["approval page"].status == "WARN"
+    got, _, _ = _coord(tmp_path / "e", {"sync": {"page_url": "http://x/y"}})
+    assert got["approval page"].status == "WARN"

@@ -174,6 +174,16 @@ def test_the_sync_session_runs_hooks_off_in_dontask_with_only_the_page_tools(tmp
     assert "collection starts" in text and '"starts"' in text  # CC64
 
 
+def test_a_tilde_sync_folder_is_expanded_and_the_default_stays(tmp_path, monkeypatch):
+    """CC62 (from CT TW5): a ``~`` dir is expanded, else the rule would read ``Read(//~/...)``."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert ps.config(None)["dir"] == "/var/lib/neurogen-ops/cc-sync"
+    c = ps.config({"sync": {"dir": "~/elsewhere"}})
+    assert c["dir"] == str(tmp_path / "elsewhere")
+    a = ps.argv(c, "claude", 1, "x")
+    assert a[a.index("--allowedTools") + 1].endswith(f"Read(/{tmp_path}/elsewhere/**),Edit(/{tmp_path}/elsewhere/**)")
+
+
 # --- ingest ---------------------------------------------------------------------------------------------------------
 
 def test_ingest_applies_open_answers_once_and_pauses_once(tmp_path):
