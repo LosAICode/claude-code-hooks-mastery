@@ -15,7 +15,8 @@ launched (``<tracker>/conductor.json``), what the session's state says, then sta
 
 Starts: while working < ``cap``, memory is OK (``slots.guard_reason``) and the week's pace is under ``pace_stop_pct``
 (``usage_cache.summary``; no data = no start), in ``cc next --parallel`` order (``prompt_plan.next_prompts``: deps,
-holds, run-last, overlaps, live holders), skipping ``needs_owner`` prompts and any the conductor already tracks.
+holds, run-last, overlaps, live holders), skipping ``needs_owner`` prompts and any the conductor already tracks
+(and, when ``only`` lists refs, every other one: CC61's cap-1 proof).
 Launch = ``claude --bg -n cc-<module>-<ID> --model <plan model> --permission-mode plan --settings
 <conductor-settings.json> "run <full path>"`` with ``CC_CONDUCTOR=1``: the session claims itself, plans, and stops at
 its plan dialog.
@@ -52,6 +53,7 @@ DEFAULTS: dict[str, Any] = {
     "settings": str(REPO / ".claude" / "conductor-settings.json"),
     "plans_dir": "~/.claude/plans",
     "claude_bin": None,
+    "only": [],  # CC61: when set, only these refs start (the cap-1 proof run)
 }
 
 
@@ -259,6 +261,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         ref = cand["ref"]
         holder = inp["holder"].get(ref)
         why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
+               "not in `only`" if c.get("only") and ref not in c["only"] and ref not in sessions else
                f"tracked ({sessions[ref]['state']})" if ref in sessions else
                f"held by live session {holder[:8]}" if holder and holder in inp["live"] else
                stop if stop else
