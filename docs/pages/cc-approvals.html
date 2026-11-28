@@ -4,11 +4,12 @@
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Atkinson+Hyperlegible:wght@400;700&family=JetBrains+Mono:wght@400;600&display=swap">
 <style>
 /* Layout: a signal-box desk. A sticky status strip on top, then one column of "levers" (cards) grouped by what they
-   ask, review cards that hold a deploy window first. Kind is a coloured edge tab, state is a pill. */
+   ask, review cards that hold a deploy window first. Kind is a coloured edge tab, state is a pill. Hand sessions
+   (CC63: started in a terminal, so they ask there) come last, read-only: each says where to answer it. */
 :root {
   --bg: #eef1f4; --panel: #ffffff; --ink: #17202b; --muted: #5a6674; --line: #d5dbe2;
   --go: #1d7a4f; --go-ink: #ffffff; --stop: #b3402a; --warn: #a86a00;
-  --plan: #2f5fa8; --question: #127a80; --cost: #a86a00; --review: #6b46a8;
+  --plan: #2f5fa8; --question: #127a80; --cost: #a86a00; --review: #6b46a8; --hand: #4a5866;
   --chip: #e4e9ef; --focus: #2f5fa8;
   --f-display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
   --f-body: "Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif;
@@ -17,12 +18,12 @@
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #2b3645;
   --go: #3aa873; --go-ink: #08130d; --stop: #e0735c; --warn: #e0a640;
-  --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0;
+  --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0; --hand: #a3b1c0;
   --chip: #232d3a; --focus: #6f9be0; color-scheme: dark } }
 :root[data-theme="dark"] {
   --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #2b3645;
   --go: #3aa873; --go-ink: #08130d; --stop: #e0735c; --warn: #e0a640;
-  --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0;
+  --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0; --hand: #a3b1c0;
   --chip: #232d3a; --focus: #6f9be0; color-scheme: dark }
 
 body { background: var(--bg); color: var(--ink); font: 16px/1.5 var(--f-body); }
@@ -68,6 +69,7 @@ article.card { position: relative; background: var(--panel); border: 1px solid v
 article.card::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 6px; background: var(--k); }
 .card[data-kind="plan"] { --k: var(--plan); } .card[data-kind="question"] { --k: var(--question); }
 .card[data-kind="cost"] { --k: var(--cost); } .card[data-kind="review"] { --k: var(--review); }
+.card[data-kind="hand"] { --k: var(--hand); }
 .card-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .card-head .ref { font-family: var(--f-mono); font-weight: 600; }
 .card-head .age { margin-left: auto; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
@@ -75,6 +77,11 @@ article.card::before { content: ""; position: absolute; inset: 0 auto 0 0; width
 .badge { font-size: 0.75rem; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: var(--chip); }
 .badge.blocks { background: var(--stop); color: var(--go-ink); }
 .badge.cost { color: var(--cost); }
+.badge.perm { background: var(--stop); color: var(--go-ink); }
+.where { font-weight: 700; }
+.resume { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.resume code { flex: 1 1 16rem; min-width: 0; padding: 10px 12px; background: var(--bg); border-radius: 8px; font: 0.8rem/1.5 var(--f-mono); overflow-wrap: anywhere; user-select: all; }
+.resume button { flex: 0 0 auto; }
 .preview { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 details summary { cursor: pointer; font-weight: 700; color: var(--plan); min-height: 32px; display: flex; align-items: center; }
 details pre { margin: 8px 0 0; padding: 12px; background: var(--bg); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.8rem/1.5 var(--f-mono); max-height: 60vh; overflow: auto; }
@@ -138,7 +145,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <script>
 (() => {
-  const GROUPS = [["review", "Reviews"], ["plan", "Plans"], ["question", "Questions"], ["cost", "Costs"]];
+  const GROUPS = [["review", "Reviews"], ["plan", "Plans"], ["question", "Questions"], ["cost", "Costs"], ["hand", "In a terminal"]];
   const ANSWER_WORDS = { approve: "Approved", change: "Change sent", hold: "Held" };
   const $ = (id) => document.getElementById(id);
   let db = null, owner = false, board = null, answers = {}, pause = null;
@@ -216,7 +223,51 @@ footer { color: var(--muted); font-size: 0.8rem; }
     busy[c.id] = false; renderCards();
   }
 
+  // CC63: a session started by hand waits in its own terminal, or lost it (hung up while holding a prompt).
+  // Read-only: it says where to answer or how to resume, never answers.
+  function handCard(c) {
+    const art = el("article", "card"); art.dataset.kind = "hand";
+    const head = el("div", "card-head");
+    head.append(el("span", "badge", "in a terminal"));
+    if (c.wait === "permission") head.append(el("span", "badge perm", "needs permission"));
+    if (c.wait === "lost") head.append(el("span", "badge perm", "terminal hung up"));
+    head.append(el("span", "ref", c.name || String(c.sid || "").slice(0, 8)));
+    if (c.ref) head.append(el("span", "ref", c.ref));
+    head.append(el("span", "age", ago(c.at)));
+    art.append(head);
+    if (c.title || c.task) art.append(el("div", "title", c.title || c.task));
+    if (c.reason) art.append(el("div", "notice", c.reason));
+    if (c.text) {
+      const d = el("details"); d.open = !!open[c.id];
+      d.addEventListener("toggle", () => { open[c.id] = d.open; });
+      d.append(el("summary", null, "Last message"));
+      d.append(el("pre", null, (c.truncated ? "[the start is cut: the full text is in the session]\n\n" : "") + c.text));
+      art.append(d);
+    }
+    if (c.running) {
+      art.append(el("div", "where", c.tty ? `Running on ${c.tty}: answer it in that terminal.` : "Running, terminal not known: answer it where it runs."));
+      return art;
+    }
+    art.append(el("div", "where", c.wait === "lost" ? "Its terminal hung up and the session stopped. Resume it on the server:"
+      : "The terminal is gone. Resume it on the server:"));
+    const row = el("div", "resume");
+    const code = el("code", null, c.resume || "");
+    const copy = el("button", null, "Copy"); copy.type = "button";
+    copy.setAttribute("aria-label", "Copy the resume line for " + (c.name || c.sid));
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(c.resume || ""); copy.textContent = "Copied"; }
+      catch (e) {
+        const r = document.createRange(); r.selectNodeContents(code);
+        const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+        copy.textContent = "Selected: copy it";
+      }
+    });
+    row.append(code, copy); art.append(row);
+    return art;
+  }
+
   function card(c) {
+    if (c.kind === "hand") return handCard(c);
     const a = answers[c.id];
     const art = el("article", "card"); art.dataset.kind = c.kind;
     const head = el("div", "card-head");
@@ -276,14 +327,14 @@ footer { color: var(--muted); font-size: 0.8rem; }
     if (keepId) queueMicrotask(() => { const t = $(keepId); if (t) { t.focus(); t.setSelectionRange(sel[0], sel[1]); } });
     const cards = (board && board.cards) || [];
     if (!cards.length) {
-      root.append(el("div", "empty", board ? "Nothing needs you right now. New plans, questions, costs and reviews show up here."
+      root.append(el("div", "empty", board ? "Nothing needs you right now. New plans, questions, costs, reviews and sessions waiting in a terminal show up here."
         : "Waiting for the first sync from the command center. Cards show up here when a background session needs you."));
       return;
     }
     for (const [kind, label] of GROUPS) {
       let rows = cards.filter((c) => c.kind === kind);
       if (!rows.length) continue;
-      rows = rows.slice().sort((x, y) => (y.blocks_window ? 1 : 0) - (x.blocks_window ? 1 : 0) || String(x.at).localeCompare(String(y.at)));
+      if (kind !== "hand") rows = rows.slice().sort((x, y) => (y.blocks_window ? 1 : 0) - (x.blocks_window ? 1 : 0) || String(x.at).localeCompare(String(y.at)));  // hand: the server's order, permission waits first
       const s = el("section", "group"); s.append(el("h2", null, `${label} · ${rows.length}`));
       rows.forEach((c) => s.append(card(c)));
       root.append(s);

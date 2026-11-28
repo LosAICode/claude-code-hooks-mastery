@@ -1515,3 +1515,55 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
 
 Tests: `tests/test_prompt_sync.py` (pure: redact, cards, fit, hash, due, argv, ingest, sweep; CLI: a page approval
 resumes the session in the tick that reads it, Pause all, a timed-out sync).
+
+## Hand sessions on the Approval Desk (CC63, 2026-11-28)
+
+The owner, 11-28: a laptop restart lost every SSH terminal, and nothing showed which sessions were waiting on them.
+The desk's ask cards come only from `cc ask` (conductor sessions). A session the owner starts by hand asks in its own
+terminal. So each conduct tick now also puts one **hand card** on the desk for each hand session waiting on the
+owner. Hand cards go in the group "In a terminal", after the ask groups: permission waits first, then lost
+terminals, then turn-end waits.
+
+- **What counts.** A tracker file (`~/.claude/session-tracker/<sid>.json`) in state `waiting_on_owner`:
+  - **Permission waits** are shown at once. They block on a dialog: `waiting_reason` "Claude needs your
+    permission …", or a question.
+  - **Turn-end waits** ("Claude is waiting for your input") are shown only after `prompts.conduct.sync.hand_wait_min`
+    minutes (default 30).
+- **Lost terminals (owner 11-28).** An SSH drop does not leave a session waiting: Claude Code runs SessionEnd with
+  reason `other`, and the tracker records `ended` and clears the wait. On 11-27, each of the owner's drops at
+  19:33–19:52 ("Read error … Connection timed out") ended a session within seconds. So a session that ended with
+  reason `other` and still **holds an open prompt** (the prompt's `session_id`, status not done, deployed,
+  superseded or skipped) gets a card: "terminal hung up" plus its resume line. The card names the prompt the session
+  holds, which can differ from the one its tracker file last named. It drops off once another session takes the
+  prompt, the prompt is finished, or the session runs again. It is shown however old it is (on 11-28, Security-I's
+  holder had hung up 17 days earlier).
+- **Left out:**
+  - the conductor's own sessions: the conduct state's `sessions[*].sid` and `retired`, whose asks are cards already;
+  - `cc-sync-*` sessions;
+  - every other session that is not waiting (idle, working, or ended any other way: `prompt_input_exit`, `clear`,
+    or a hang-up that holds no open prompt);
+  - tracker files not written for 7 days (`TRACKER_SKIP_S`), unless an open prompt names the session.
+- **Where to answer.** Each card says one of two things:
+  - **"Running on pts/N: answer it in that terminal."** The process still runs: its pid comes from
+    `~/.claude/sessions/<pid>.json`, matched by `procStart`, and its tty from one `ps -o pid=,tty=` call. A session
+    that is live by `last_seen` but has no session file shows "terminal not known".
+  - **"The terminal is gone"** (or "hung up" for a lost one) plus the resume line `cd <its cwd> && claude --resume
+    <sid>`, with a Copy button. This appears only when no process runs, because a second process on a live session
+    would fork it. Run the line on the server: transcripts are kept per project folder, hence the `cd`.
+- **The card** shows the session's name (or sid8), its prompt (found by file name, so a prompt moved to
+  `Completed/` still resolves) or its first message, the wait reason and its age. "Last message" is the session's last
+  assistant text. It is read from the transcript's last 256 KB only (`prompt_sync.last_text`), passed through
+  `redact()` and capped at `text_cap` from its **end**, because the question is at the end. `fit()` also cuts a hand
+  card from its start.
+- **Read-only.** A hand card has no answer buttons and is never polled for answers: `due()` leaves it out of
+  "waiting". A new card or a change still pushes the board. No field changes while a wait lasts (the page computes
+  the age), so a waiting card does not push the board every tick.
+- **The tick.** `cc conduct` prints "Hand sessions waiting on you (N: …)" with one line per session: wait kind
+  (`permission`, `lost`, `input`), sid8, prompt, age, and where to answer. It does so in dry runs and real ticks
+  (the cron log), with sync on or off, and `--json` has a `hand` list. The page "Need you" count includes hand cards.
+- **What to do with one.** If it is running, open that terminal (`w` lists the ttys). If it is gone, copy the line
+  into a new SSH shell. Planned: CC65's `cc adopt <sid>` will hand a gone session to the conductor instead, and
+  sessions started in tmux will survive a laptop restart.
+
+Tests: `tests/test_prompt_sync.py` (pure tests of `hand_cards`, including lost terminals, `last_text`, `due` and
+`fit`; CLI tests: the dry run lists running, lost and gone sessions, and a tick puts hand cards after the ask cards).
