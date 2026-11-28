@@ -1,0 +1,296 @@
+"""CC61: the approval page sync (``prompt_sync`` + the ``conduct`` tick's sync step).
+
+Nothing real launches: the CLI tests reuse CC60's box (a fake ``claude`` under /dev/shm that logs its argv and serves
+``agents --json``); a test plays the sync session by writing its ``out-<n>.json``. Fixed clock."""
+# ruff: noqa: F811  (the tests take fixtures imported by name)
+import json
+import re
+
+import pytest
+
+try:
+    import prompt_sync as ps
+except ImportError:  # before CC61: the tests fail one by one, not at collection
+    ps = None
+import prompt_asks as pa
+import prompt_conduct as pcd
+from test_command_center_cc9 import NOW, box, fakebin, run, write_prompt  # noqa: F401
+from test_conduct import FAKE_CLAUDE, T, agent, argv_lines, cbox, set_agents  # noqa: F401
+from test_prompt_join import session, write_sessions
+
+
+def cfg(tmp_path, **over):
+    return {**ps.config({"sync": {"enabled": True, "page_url": "https://claude.ai/artifact/PAGE",
+                                  "dir": str(tmp_path / "sync")}}), **over}
+
+
+def ask(aid, kind="plan", at=T - 60, **kw):
+    base = {"id": aid, "at": pcd.datetime.fromtimestamp(at).astimezone().isoformat(timespec="seconds"),
+            "prompt": "ops/CC99", "session_id": "s1", "kind": kind, "text": "do the thing", "file": None,
+            "cost_credits": None, "answer": None, "answer_kind": None, "answered_at": None, "applied_at": None}
+    return {**base, **kw}
+
+
+def iso(t):
+    return pcd.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+# --- redact ---------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, gone", [
+    ("key sk-ant-api03-abcdefghijklmnopqrstuvwx in a log", "sk-ant-api03"),
+    ("stripe sk_live_51Habcdefghij", "sk_live_51H"),
+    ("token ghp_abcdefghijklmnopqrstuvwxyz0123", "ghp_abc"),
+    ("STRIPE_SECRET_KEY=whsec_abcdef123456", "whsec_abcdef123456"),
+    ("password: hunter2hunter2", "hunter2"),
+    ("postgresql://neurogen:s3cretpass@localhost/db", "s3cretpass"),
+    ("jwt eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4", "eyJhbGci"),
+    ("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----", "MIIE"),
+    ("customer jane.doe@gmail.com wrote in", "jane.doe@gmail.com"),
+])
+def test_redact_removes_secrets_and_customer_addresses(text, gone):
+    out = ps.redact(text)
+    assert gone not in out and ("[secret]" in out or "[email]" in out)
+
+
+def test_redact_keeps_fixture_addresses_and_plain_text():
+    text = "probe proof-321@neurogen.invalid ran pytest tests/test_x.py: 12 passed"
+    assert ps.redact(text) == text
+
+
+# --- cards ----------------------------------------------------------------------------------------------------------
+
+def test_cards_show_open_asks_and_sent_ones_until_applied(tmp_path):
+    c = cfg(tmp_path)
+    rows = [ask("a1"), ask("a2", answer_kind="approve", answered_at=iso(T - 30)),
+            ask("a3", answer_kind="approve", answered_at=iso(T - 30), applied_at=iso(T - 20)),
+            ask("a4", answer_kind="hold", answered_at=iso(T - 25 * 3600))]
+    got, uploads = ps.cards(rows, {"ops/CC99": "The thing"}, {}, {}, T, c)
+    assert [(x["id"], x["sent"]) for x in got] == [("a1", None), ("a2", "approve")]
+    assert got[0]["title"] == "The thing" and got[0]["text"] == "do the thing" and uploads == []
+
+
+def test_a_plan_card_carries_its_file_capped_and_redacted(tmp_path):
+    plan = tmp_path / "plan.md"
+    plan.write_text("# Plan\nuse sk-ant-api03-abcdefghijklmnopqrstuvwx\n" + "x" * 50)
+    (got,), _ = ps.cards([ask("a1", text=None, file=str(plan))], {}, {}, {}, T, cfg(tmp_path, text_cap=40))
+    assert got["truncated"] is True and len(got["text"]) <= 40 and "sk-ant" not in got["text"]
+    (got,), _ = ps.cards([ask("a1", text=None, file=str(tmp_path / "gone.md"))], {}, {}, {}, T, cfg(tmp_path))
+    assert "cannot be read" in got["text"]
+
+
+def test_a_review_lists_screenshots_to_upload_then_shows_their_urls(tmp_path):
+    shot = tmp_path / "after.png"
+    shot.write_bytes(b"\x89PNG")
+    rep = tmp_path / "review.md"
+    rep.write_text(f"walk PASS\n![after]({shot}) and {tmp_path}/missing.png\n")
+    rows = [ask("r1", kind="review", text=None, file=str(rep))]
+    blocks = {"ops/CC99": "holds the 15:00 deploy window"}
+    (got,), uploads = ps.cards(rows, {}, blocks, {}, T, cfg(tmp_path))
+    assert uploads == [str(shot)] and got["images"] == [] and got["blocks_window"] == blocks["ops/CC99"]
+    assets = {str(shot): {"id": "abc", "url": "/_blob/abc"}}
+    (got,), uploads = ps.cards(rows, {}, blocks, assets, T, cfg(tmp_path))
+    assert uploads == [] and got["images"] == ["/_blob/abc"]
+    (got,), _ = ps.cards([ask("p1")], {}, blocks, {}, T, cfg(tmp_path))
+    assert got["blocks_window"] is None  # only a review holds a window
+
+
+def test_fit_shrinks_card_texts_to_one_db_document():
+    board = {"cards": [{"text": "y" * 90_000, "truncated": False} for _ in range(4)]}
+    small = ps.fit(board)
+    assert len(json.dumps(small)) <= ps.BOARD_MAX and all(c["truncated"] for c in small["cards"])
+    assert len(board["cards"][0]["text"]) == 90_000  # the input is not changed
+
+
+def test_the_hash_ignores_the_push_time_and_the_pace():
+    a = {"cards": [], "pushed_at": "x", "pace": {"pct": 10}}
+    b = {"cards": [], "pushed_at": "y", "pace": {"pct": 11}}
+    assert ps.board_hash(a) == ps.board_hash(b) != ps.board_hash({"cards": [1]})
+
+
+# --- due ------------------------------------------------------------------------------------------------------------
+
+def st(**kw):
+    return {"n": 1, "hash": "h", "pushed_at": T - 900, "polled_at": T - 900, "running": None,
+            "pause_applied_at": None, "assets": {}, "last_answer_at": 0.0, **kw}
+
+
+def board(*cards):
+    return {"cards": list(cards)}
+
+
+def test_due_pushes_on_change_and_is_idle_when_nothing_waits(tmp_path):
+    c = cfg(tmp_path)
+    assert ps.due(st(), "new", board(), T, c)[0] == "push"
+    assert ps.due(st(), "h", board(), T, c)[0] == "idle"
+    assert ps.due(st(), "h", board({"at": iso(T - 60), "sent": "approve"}), T, c)[0] == "idle"
+
+
+def test_due_polls_every_5_min_for_2_h_then_every_30(tmp_path):
+    c = cfg(tmp_path)
+    fresh = board({"at": iso(T - 600), "sent": None})
+    assert ps.due(st(polled_at=T - 299), "h", fresh, T, c)[0] == "skip"
+    assert ps.due(st(polled_at=T - 300), "h", fresh, T, c)[0] == "poll"
+    old = board({"at": iso(T - 3 * 3600), "sent": None})
+    assert ps.due(st(polled_at=T - 600), "h", old, T, c)[0] == "skip"
+    assert ps.due(st(polled_at=T - 1800), "h", old, T, c)[0] == "poll"
+    # an answer in the last 2 h keeps it fast
+    assert ps.due(st(polled_at=T - 300, last_answer_at=T - 60), "h", old, T, c)[0] == "poll"
+
+
+def test_due_waits_on_a_running_sync_and_times_it_out(tmp_path):
+    c = cfg(tmp_path)
+    assert ps.due(st(running={"n": 2, "at": T - 60}), "new", board(), T, c)[0] == "wait"
+    assert ps.due(st(running={"n": 2, "at": T - 601}), "new", board(), T, c)[0] == "timeout"
+
+
+# --- argv -----------------------------------------------------------------------------------------------------------
+
+def test_the_sync_session_runs_hooks_off_in_dontask_with_only_the_page_tools(tmp_path):
+    c = cfg(tmp_path)
+    a = ps.argv(c, "claude", 3, "do it")
+    d = "/" + str(tmp_path / "sync")
+    assert a[:6] == ["claude", "--bg", "-n", "cc-sync-3", "--model", "claude-haiku-5-5"]
+    i = a.index("--setting-sources")
+    assert a[i + 1] == ""  # hooks off: the sync never claims a prompt
+    assert a[a.index("--permission-mode") + 1] == "dontAsk"
+    assert a[a.index("--allowedTools") + 1] == f"ArtifactData,Artifact,Read({d}/**),Edit({d}/**)"
+    assert a[-2:] == ["--", "do it"]  # the variadic --allowedTools would eat a prompt without "--"
+    assert "Bash" not in " ".join(a)
+    text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.out_path(c, 3))
+    assert "Never publish" in text and "state/board" in text and "answers" in text and "control/pause" in text
+
+
+# --- ingest ---------------------------------------------------------------------------------------------------------
+
+def test_ingest_applies_open_answers_once_and_pauses_once(tmp_path):
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 4, "at": T - 60, "name": "cc-sync-4"})
+    got, paused = [], []
+    out = ps.out_path(c, 4)
+    out.write_text(json.dumps({
+        "answers": {"a1": {"kind": "approve", "text": ""}, "a2": {"kind": "change", "text": "smaller"},
+                    "gone": {"kind": "approve"}, "a3": {"kind": "rm -rf"}},
+        "pause": {"paused": True, "at": "2026-10-30T15:59:00-04:00"},
+        "assets": {"/x/a.png": {"id": "i1", "url": "/_blob/i1"}, "/x/b.png": {"id": "i2", "url": "https://evil/x"}}}))
+    msgs = ps.ingest(c, s, T, lambda *a: got.append(a), {"a1", "a2", "a3"}, lambda: paused.append(1))
+    assert got == [("a1", "", "approve"), ("a2", "smaller", "change")] and paused == [1]
+    assert s["running"] is None and s["last_answer_at"] == T and s["assets"] == {"/x/a.png": {"id": "i1", "url": "/_blob/i1"}}
+    assert not out.exists() and out.with_suffix(".done").exists() and len(msgs) == 3
+    assert ps.ingest(c, s, T, lambda *a: got.append(a), {"a1"}, lambda: paused.append(1)) == []  # nothing running
+    # the same pause again (a later poll still reads it) does not switch off twice
+    s["running"] = {"n": 5, "at": T}
+    ps.out_path(c, 5).write_text(json.dumps({"answers": {}, "pause": {"paused": True, "at": "2026-10-30T15:59:00-04:00"}}))
+    ps.ingest(c, s, T, lambda *a: got.append(a), set(), lambda: paused.append(1))
+    assert paused == [1]
+
+
+def test_ingest_waits_for_the_file_and_sets_a_torn_one_aside(tmp_path):
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 6, "at": T - 60})
+    assert ps.ingest(c, s, T, None, set(), None) == [] and s["running"]
+    ps.out_path(c, 6).write_text("{not json")
+    (msg,) = ps.ingest(c, s, T, None, set(), None)
+    assert "unreadable" in msg and s["running"] is None and ps.out_path(c, 6).with_suffix(".bad").exists()
+
+
+def test_sweep_stops_finished_syncs_but_not_the_running_or_a_busy_one():
+    agents = [{"name": "cc-sync-1", "sessionId": "s1", "pid": 1, "status": "idle"},
+              {"name": "cc-sync-2", "sessionId": "s2", "pid": 2, "status": "busy"},
+              {"name": "cc-sync-3", "sessionId": "s3", "pid": 3, "status": "idle"},
+              {"name": "cc-sync-0", "sessionId": "s0", "pid": None, "status": None},
+              {"name": "cc-ops-CC1", "sessionId": "s9", "pid": 9, "status": "idle"}]
+    assert ps.sweep(agents, {"name": "cc-sync-3"}) == ["s1"]
+
+
+# --- the tick (CLI) -------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def sbox(cbox, tmp_path):
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"]["sync"] = {"enabled": True, "page_url": "https://claude.ai/artifact/PAGE",
+                                       "dir": str(tmp_path / "sync")}
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    return cbox
+
+
+def sync_lines(tmp_path):
+    return [x for x in argv_lines(tmp_path) if "cc-sync-" in x]
+
+
+def sync_state(tmp_path):
+    return json.loads((tmp_path / "sync" / "sync.json").read_text())
+
+
+def payload(tmp_path, n):
+    return json.loads((tmp_path / "sync" / f"payload-{n}.json").read_text())
+
+
+def test_sync_off_by_default_changes_nothing(cbox, tmp_path, capsys):
+    assert run("conduct") == 0
+    assert "Sync · off" in capsys.readouterr().out and sync_lines(tmp_path) == []
+
+
+def test_dry_run_says_what_the_sync_would_do_and_starts_nothing(sbox, tmp_path, capsys):
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "Sync · push: the board changed" in out and sync_lines(tmp_path) == []
+    assert not (tmp_path / "sync" / "sync.json").exists()
+
+
+def test_a_page_approval_resumes_the_session_in_the_tick_that_reads_it(sbox, tmp_path, capsys):
+    assert run("conduct") == 0  # launches CC99 and pushes the first board
+    (line,) = sync_lines(tmp_path)
+    assert line.startswith("--bg -n cc-sync-1 --model claude-haiku-5-5 --setting-sources  --permission-mode dontAsk ")
+    b = payload(tmp_path, 1)["board"]
+    assert b["conduct"]["on"] is True and b["working"][0]["ref"] == "ops/CC99" and b["cards"] == []
+    # the session sits at its plan dialog: a plan ask; the first sync is still running
+    sid = "dddd4444-0000-0000-0000-000000000004"
+    write_prompt(sbox, "ops/Ops-CC99-X.md", {"id": "CC99", "status": "running", "session_id": sid})
+    write_sessions(tmp_path / "tracker", [session(sid, seen=1)])
+    set_agents(tmp_path, [agent("cc-ops-CC99", sid, "waiting", waitingFor="plan approval")])
+    (tmp_path / "plans" / f"p-{sid}.md").write_text("# plan\nstep one\n")
+    capsys.readouterr()
+    assert run("conduct") == 0
+    assert "Sync · wait" in capsys.readouterr().out and len(sync_lines(tmp_path)) == 1
+    (a,) = pa.open_asks()
+    # sync 1 finishes (no answers yet); the board changed (a plan card): sync 2 pushes it
+    (tmp_path / "sync" / "out-1.json").write_text(json.dumps({"answers": {}, "pause": None, "assets": {}}))
+    assert run("conduct") == 0 and len(sync_lines(tmp_path)) == 2
+    (card,) = payload(tmp_path, 2)["board"]["cards"]
+    assert (card["id"], card["kind"], card["text"]) == (a["id"], "plan", "# plan\nstep one\n")
+    # the owner taps Approve; sync 2 brings it back: the resume runs in the same tick
+    (tmp_path / "sync" / "out-2.json").write_text(json.dumps({"answers": {a["id"]: {"kind": "approve", "text": ""}}}))
+    n = len(argv_lines(tmp_path))
+    assert run("conduct") == 0
+    new = argv_lines(tmp_path)[n:]
+    assert new[0] == f"stop {sid}" and re.match(rf"--bg --resume {sid} .*Approved\. Go ahead\.$", new[1])
+    got = pa.load()[0]
+    assert got["answer_kind"] == "approve" and got["applied_at"]
+    assert sync_state(tmp_path)["n"] == 3  # the answered card drops off: pushed again
+
+
+def test_pause_all_on_the_page_turns_the_conductor_off_before_it_starts_anything(sbox, tmp_path, capsys):
+    s = {"n": 1, "running": {"n": 1, "at": 0, "name": "cc-sync-1"}, "hash": None}
+    (tmp_path / "sync").mkdir()
+    (tmp_path / "sync" / "sync.json").write_text(json.dumps(s))
+    (tmp_path / "sync" / "out-1.json").write_text(json.dumps({"answers": {}, "pause": {"paused": True, "at": NOW}}))
+    assert run("conduct") == 0
+    out = capsys.readouterr().out
+    assert "conduct OFF" in out
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["enabled"] is False
+    assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC99" in x]  # nothing launched
+    st_ = sync_state(tmp_path)
+    assert st_["pause_applied_at"] == NOW and payload(tmp_path, 2)["board"]["conduct"]["on"] is False
+
+
+def test_a_timed_out_sync_is_stopped_and_the_next_tick_starts_again(sbox, tmp_path, capsys):
+    (tmp_path / "sync").mkdir()
+    (tmp_path / "sync" / "sync.json").write_text(json.dumps({"n": 1, "running": {"n": 1, "at": T - 3600, "name": "cc-sync-1"}}))
+    set_agents(tmp_path, [{"name": "cc-sync-1", "sessionId": "sy1", "pid": 7, "status": "busy"}])
+    assert run("conduct", "off") == 0
+    assert run("conduct") == 0
+    assert "stop sy1" in argv_lines(tmp_path) and sync_state(tmp_path)["running"] is None
+    assert run("conduct") == 0 and len(sync_lines(tmp_path)) == 1  # retried as sync 2

@@ -102,6 +102,13 @@ def test_needs_owner_tracked_and_held_by_a_live_session_are_skipped():
     assert "needs owner" in why["ops/CC1"] and "parked" in why["ops/CC2"] and "held by live" in why["ops/CC3"]
 
 
+def test_only_starts_the_listed_prompts():
+    c = pcd.config({"conduct": {"enabled": True, "only": ["ops/CC2"]}})
+    out = pcd.decide({}, inp(cfg=c, candidates=[cand(1), cand(2), cand(3)]))
+    assert launched(out) == ["ops/CC2"]
+    assert [r["why"] for r in out["next"] if r["ref"] != "ops/CC2"] == ["not in `only`"] * 2
+
+
 def test_off_decides_nothing():
     st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
     out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": False}}), candidates=[cand(1)],

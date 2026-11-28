@@ -114,7 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1405,7 +1405,7 @@ Tests: `tests/test_prompt_asks.py`.
 
 Part 2 of the coordinator (`docs/superpowers/specs/2026-11-27-coordinator-design.md`). Each prompt gets a brand-new
 background session that only ever works on that prompt; the owner answers its asks (CC59) and the conductor carries
-the answer back. **Off until CC61** (page + sync) turns it on with cap 1.
+the answer back. CC61 (below) added the owner's page and the sync, and turned it on at cap 1 (2026-11-27).
 
 - **`command_center.py conduct`**: one tick, under a non-blocking lock (`<tracker>/conductor.lock`: a second tick
   prints "another tick is running" and does nothing). State: `<tracker>/conductor.json`, one entry per prompt it
@@ -1448,7 +1448,49 @@ the answer back. **Off until CC61** (page + sync) turns it on with cap 1.
   `systemctl` start/stop/restart/reload/kill, `restart_web.sh`, `deploy_windows.py run`, `Skill(deploy)` and
   `AskUserQuestion` (a conductor session asks with `cc ask`). Deny beats allow in every mode. **Limit:** a restart
   hidden in `python3 -c` or a heredoc is not matched by a rule; the restart hooks still guard it.
-- **Cron (written, NOT installed; CC61 installs it):**
-  `*/2 * * * * cd /opt/claude-code-hooks-mastery && flock -n /run/lock/cc-conduct.lock python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
+- **Cron (installed by CC61, 2026-11-27):**
+  `*/2 * * * * cd /opt/claude-code-hooks-mastery && CC_CLAUDE_BIN=/root/.local/bin/claude flock -n /run/lock/cc-conduct.lock /usr/bin/python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
+- **`only`** (CC61): a list of refs; when set, only those start (the others show `skip … not in \`only\``).
 
 Tests: `tests/test_conduct.py` (a fake `claude` under /dev/shm logs argv and serves `agents --json`; fixed clock).
+
+## The approval page and its sync (CC61, 2026-11-27)
+
+Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai page, **Approval Desk**
+(https://claude.ai/artifact/LQeuzmTHsELwb8mu9C1yFj, source `docs/pages/cc-approvals.html`, tracker config
+`prompts.conduct.sync.page_url`). Capabilities `db` (root rule: read owner, write owner), `user`, `assets`.
+
+- **Page.** A sticky strip shows working now, need you, blocked, done today, the week's pace (bar, stop line and how
+  much of the week is gone), conduct Running/Paused and cap. The cards are grouped Reviews, Plans, Questions, Costs. A
+  review whose prompt is on main says "holds the HH:00 deploy window" and sorts first. Each card has a 6-line preview
+  and "Show me" (the full plan or report text, screenshots), plus Approve / Change (text box) / Hold. Stalled cards
+  are labelled Retry / Reply / Park, and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
+  A tap writes `answers/<ask id>` `{kind, text, at, prompt}` once, and the card then reads "sent". **Pause all**
+  writes `control/pause` `{paused, at}`. The page can only pause: `cc conduct on` stays in the terminal. A viewer
+  who is not the owner gets a read-only page.
+- **db layout.** `state/board` (one document, written by the sync: `conduct, pace, working, next, blocked,
+  done_today, stops, pause_applied_at, cards[]`), `answers/*` (the page), `control/pause` (the page).
+- **Why a `claude --bg` session.** The page cannot reach this server, and `claude -p` is never offered the Artifact
+  tools (CC58). Each sync is a short `claude --bg -n cc-sync-<n> --model claude-haiku-5-5 --setting-sources ""
+  --permission-mode dontAsk --allowedTools "ArtifactData,Artifact,Read(//<dir>/**),Edit(//<dir>/**)" -- "<steps>"`.
+  It runs with hooks off, so it never claims anything, and Bash and every other tool are refused (probed 11-27). The
+  `--` matters, because the variadic `--allowedTools` swallows a prompt that follows it. The folder
+  (`prompts.conduct.sync.dir`, default `/var/lib/neurogen-ops/cc-sync`) must be outside `~/.claude`: Claude Code
+  refuses Edit/Write there even with an allow rule.
+- **The tick** (`cc conduct`, `scripts/prompt_sync.py`): (1) **ingest** `out-<n>.json` from the last sync. Each
+  answer to a still-open ask becomes `prompt_asks.answer`, so the resume happens in the same tick. A pause newer
+  than `pause_applied_at` runs `conduct off`. Screenshot asset URLs are kept. The file becomes `.done`, so it is
+  taken in exactly once; an unreadable one becomes `.bad`. (2) The conductor decides and acts. (3) The **board** is
+  rebuilt (texts capped at `text_cap` 20 KB, everything through `redact()`: keys, tokens, `password=` values, URL
+  credentials, and any email that is not `@neurogen.invalid`). Then **`due`**: push when the board changed (the pace
+  numbers do not count), else while a card waits poll every `poll_fast_s` 300 for `fast_window_s` 2 h after the
+  newest card or answer, then every `poll_slow_s` 1800. Idle = no session. Never two at once: past `timeout_s` 600 the
+  running one is stopped and the next tick starts again. Finished `cc-sync-*` sessions are stopped.
+- The sync runs even when conduct is OFF (cards still show). `--dry-run` prints `Sync · <push|poll|wait|skip|idle>:
+  why` and starts nothing. Config `prompts.conduct.sync`: `enabled, page_url, model, dir, poll_fast_s, poll_slow_s,
+  fast_window_s, timeout_s, text_cap, sent_hours` (an answered card shows as sent this long while unapplied).
+- **Pace week.** `usage.week_starts` = `saturday` since 2026-11-27 (owner: the plan resets Saturday 03:00; the meter
+  counts whole days, so it clears at Saturday 00:00). The /cc Plan week line and `token_usage_report.py` weeks follow.
+
+Tests: `tests/test_prompt_sync.py` (pure: redact, cards, fit, hash, due, argv, ingest, sweep; CLI: a page approval
+resumes the session in the tick that reads it, Pause all, a timed-out sync).

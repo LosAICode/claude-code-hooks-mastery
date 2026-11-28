@@ -1,0 +1,315 @@
+<title>Approval Desk</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Atkinson+Hyperlegible:wght@400;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: a signal-box desk. A sticky status strip on top, then one column of "levers" (cards) grouped by what they
+   ask, review cards that hold a deploy window first. Kind is a coloured edge tab, state is a pill. */
+:root {
+  --bg: #eef1f4; --panel: #ffffff; --ink: #17202b; --muted: #5a6674; --line: #d5dbe2;
+  --go: #1d7a4f; --go-ink: #ffffff; --stop: #b3402a; --warn: #a86a00;
+  --plan: #2f5fa8; --question: #127a80; --cost: #a86a00; --review: #6b46a8;
+  --chip: #e4e9ef; --focus: #2f5fa8;
+  --f-display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
+  --f-body: "Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #2b3645;
+  --go: #3aa873; --go-ink: #08130d; --stop: #e0735c; --warn: #e0a640;
+  --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0;
+  --chip: #232d3a; --focus: #6f9be0; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #2b3645;
+  --go: #3aa873; --go-ink: #08130d; --stop: #e0735c; --warn: #e0a640;
+  --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0;
+  --chip: #232d3a; --focus: #6f9be0; color-scheme: dark }
+
+body { background: var(--bg); color: var(--ink); font: 16px/1.5 var(--f-body); }
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--panel); }
+.wrap { max-width: 44rem; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+h1, h2 { font-family: var(--f-display); text-wrap: balance; margin: 0; }
+h1 { font-size: 1.35rem; font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 0.8rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.mono { font-family: var(--f-mono); font-size: 0.85em; }
+button { font: inherit; cursor: pointer; border-radius: 10px; min-height: 44px; padding: 0 16px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+button:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+button[disabled] { opacity: 0.5; cursor: default; }
+
+/* status strip */
+header.strip { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
+header .wrap { padding-block: 12px; display: grid; gap: 10px; }
+.top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.top h1 { flex: 1 1 auto; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; background: var(--chip); font-size: 0.8rem; font-weight: 700; white-space: nowrap; }
+.pill.on::before, .pill.off::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--go); }
+.pill.off::before { background: var(--stop); }
+#pause { border-color: var(--stop); color: var(--stop); font-weight: 700; }
+.gauges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.gauge { min-width: 0; }
+.gauge b { display: block; font-family: var(--f-display); font-size: 1.4rem; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.gauge span { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.pace { display: grid; gap: 4px; }
+.pace-bar { position: relative; height: 8px; border-radius: 4px; background: var(--chip); overflow: hidden; }
+.pace-bar i { position: absolute; inset: 0 auto 0 0; background: var(--go); border-radius: 4px; }
+.pace-bar i.over { background: var(--stop); }
+.pace-bar em { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--ink); }
+.pace-bar u { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--muted); opacity: 0.7; }
+.pace small { color: var(--muted); font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+.notice { font-size: 0.85rem; color: var(--muted); }
+.notice.alert { color: var(--stop); font-weight: 700; }
+
+main .wrap { padding-block: 16px 48px; display: grid; gap: 24px; }
+section.group { display: grid; gap: 10px; }
+.empty { padding: 20px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); }
+
+/* cards */
+article.card { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 14px 14px 20px; display: grid; gap: 10px; overflow: hidden; }
+article.card::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 6px; background: var(--k); }
+.card[data-kind="plan"] { --k: var(--plan); } .card[data-kind="question"] { --k: var(--question); }
+.card[data-kind="cost"] { --k: var(--cost); } .card[data-kind="review"] { --k: var(--review); }
+.card-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.card-head .ref { font-family: var(--f-mono); font-weight: 600; }
+.card-head .age { margin-left: auto; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
+.card .title { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.badge { font-size: 0.75rem; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: var(--chip); }
+.badge.blocks { background: var(--stop); color: var(--go-ink); }
+.badge.cost { color: var(--cost); }
+.preview { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+details summary { cursor: pointer; font-weight: 700; color: var(--plan); min-height: 32px; display: flex; align-items: center; }
+details pre { margin: 8px 0 0; padding: 12px; background: var(--bg); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.8rem/1.5 var(--f-mono); max-height: 60vh; overflow: auto; }
+details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px solid var(--line); }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.actions .approve { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 1 1 8rem; }
+.actions .change, .actions .hold { flex: 0 1 auto; }
+.changebox { display: grid; gap: 8px; }
+.changebox textarea { font: inherit; min-height: 6rem; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); resize: vertical; }
+.sent { font-weight: 700; color: var(--go); }
+.sent.hold { color: var(--warn); }
+.err { color: var(--stop); font-size: 0.85rem; }
+.lists { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); }
+.lists ul { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.lists li { font-size: 0.9rem; min-width: 0; overflow-wrap: anywhere; }
+.lists li .why { color: var(--muted); }
+footer { color: var(--muted); font-size: 0.8rem; }
+@media (max-width: 420px) { .gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (prefers-reduced-motion: no-preference) { article.card { transition: opacity .2s; } }
+</style>
+
+<header class="strip">
+  <div class="wrap">
+    <div class="top">
+      <h1>Approval Desk</h1>
+      <span id="conduct" class="pill">connecting…</span>
+      <button id="pause" type="button" hidden>Pause all</button>
+    </div>
+    <div class="gauges">
+      <div class="gauge"><b id="g-working">–</b><span>Working</span></div>
+      <div class="gauge"><b id="g-waiting">–</b><span>Need you</span></div>
+      <div class="gauge"><b id="g-blocked">–</b><span>Blocked</span></div>
+      <div class="gauge"><b id="g-done">–</b><span>Done today</span></div>
+    </div>
+    <div class="pace">
+      <div class="pace-bar" aria-hidden="true"><i id="pace-fill" style="width:0"></i><u id="pace-gone" style="left:0"></u><em id="pace-stop" style="left:80%"></em></div>
+      <small id="pace-text">Week pace: waiting for the first sync</small>
+    </div>
+    <div id="notice" class="notice" hidden></div>
+  </div>
+</header>
+
+<main>
+  <div class="wrap">
+    <div id="groups">
+      <div class="empty" id="empty">Waiting for the first sync from the command center. Cards show up here when a background
+        session needs you: a plan to approve, a question, a cost to OK, or finished work to sign off.</div>
+    </div>
+    <section class="group">
+      <h2>Pipeline</h2>
+      <div class="lists">
+        <div><strong>Working now</strong><ul id="l-working"><li class="why">none</li></ul></div>
+        <div><strong>Next up</strong><ul id="l-next"><li class="why">none</li></ul></div>
+        <div><strong>Blocked</strong><ul id="l-blocked"><li class="why">none</li></ul></div>
+        <div><strong>Done today</strong><ul id="l-done"><li class="why">none</li></ul></div>
+      </div>
+    </section>
+    <footer id="foot">Answers are carried to the sessions by the next sync (every 5 minutes while a card is new, then every 30).</footer>
+  </div>
+</main>
+
+<script>
+(() => {
+  const GROUPS = [["review", "Reviews"], ["plan", "Plans"], ["question", "Questions"], ["cost", "Costs"]];
+  const ANSWER_WORDS = { approve: "Approved", change: "Change sent", hold: "Held" };
+  const $ = (id) => document.getElementById(id);
+  let db = null, owner = false, board = null, answers = {}, pause = null;
+  const pausePending = () => !!(pause && pause.paused && String(pause.at || "") > String((board && board.pause_applied_at) || ""));
+  const drafts = {}, open = {}, busy = {}, errs = {};
+
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
+  const ago = (iso) => {
+    const t = Date.parse(iso); if (!t) return "";
+    const m = Math.max(0, Math.round((Date.now() - t) / 60000));
+    return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " d ago";
+  };
+  const hhmm = (iso) => { const t = Date.parse(iso); return t ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""; };
+  const safeUrl = (u) => typeof u === "string" && (u.startsWith("https://") || u.startsWith("/_blob/")) ? u : null;
+  const stalled = (c) => c.kind === "question" && /^stalled:/.test(String(c.text || ""));
+
+  function list(id, rows, fmt) {
+    const ul = $(id); ul.replaceChildren();
+    if (!rows || !rows.length) { ul.append(el("li", "why", "none")); return; }
+    for (const r of rows) ul.append(fmt(r));
+  }
+  const item = (r, extra) => { const li = el("li"); li.append(el("span", "mono", r.ref + " "), document.createTextNode(r.title || "")); if (extra) li.append(el("span", "why", " · " + extra)); return li; };
+
+  function renderStrip() {
+    const b = board || {}, c = b.conduct || {};
+    const pill = $("conduct");
+    if (!board) { pill.textContent = "no sync yet"; pill.className = "pill"; }
+    else if (c.on) { pill.textContent = "Running · cap " + (c.cap ?? "?"); pill.className = "pill on"; }
+    else { pill.textContent = "Paused"; pill.className = "pill off"; }
+    $("pause").hidden = !owner || !board || !c.on || pausePending();
+    const cards = (b.cards || []).filter((x) => !answers[x.id] && !x.sent);
+    $("g-working").textContent = (b.working || []).length;
+    $("g-waiting").textContent = cards.length;
+    $("g-blocked").textContent = b.blocked_total ?? (b.blocked || []).length;
+    $("g-done").textContent = b.done_total ?? (b.done_today || []).length;
+    const p = b.pace || {};
+    if (typeof p.pct === "number") {
+      const stop = p.stop ?? 80;
+      $("pace-fill").style.width = Math.min(100, p.pct) + "%";
+      $("pace-fill").className = p.pct >= stop ? "over" : "";
+      $("pace-stop").style.left = Math.min(100, stop) + "%";
+      $("pace-gone").style.left = Math.min(100, p.week_gone ?? 0) + "%";
+      $("pace-text").textContent = `Week pace ${Math.round(p.pct)}% used · ${Math.round(p.week_gone ?? 0)}% of the week gone · new starts stop at ${stop}%`;
+    } else $("pace-text").textContent = "Week pace: no usage data (no new starts)";
+    const n = $("notice"); const msgs = [];
+    if (pausePending() && c.on) msgs.push(["alert", `Pause sent ${hhmm(pause.at)}. The next sync turns the conductor off.`]);
+    else if (board && !c.on) msgs.push(["", "Paused: no new prompts start and no answers are carried. Turn it back on in the terminal: cc conduct on"]);
+    for (const s of b.stops || []) msgs.push(["", "No new starts: " + s]);
+    if (board && b.pushed_at) msgs.push(["", "Last sync " + ago(b.pushed_at) + "."]);
+    n.hidden = !msgs.length; n.replaceChildren();
+    msgs.forEach(([cls, t], i) => { if (i) n.append(el("br")); const s = el("span", cls ? "notice " + cls : "", t); n.append(s); });
+    list("l-working", b.working, (r) => item(r, r.stage + (r.state && r.state !== "working" ? ", " + r.state : "")));
+    list("l-next", b.next, (r) => item(r));
+    list("l-blocked", b.blocked, (r) => item(r, r.why));
+    list("l-done", b.done_today, (r) => item(r, r.status));
+  }
+
+  function actionLabels(c) {
+    if (stalled(c)) return ["Retry", "Reply", "Park"];
+    if (c.kind === "plan") return ["Approve plan", "Change", "Hold"];
+    if (c.kind === "cost") return ["OK the cost", "Change", "Hold"];
+    if (c.kind === "review") return ["Sign off", "Ask for changes", "Hold"];
+    return ["Approve", "Reply", "Hold"];
+  }
+
+  async function send(c, kind, text) {
+    if (!db || !owner || busy[c.id]) return;
+    busy[c.id] = true; errs[c.id] = ""; renderCards();
+    try {
+      await db.doc("answers/" + c.id).set({ kind, text: text || "", at: new Date().toISOString(), prompt: c.ref });
+      delete drafts[c.id];
+    } catch (e) {
+      errs[c.id] = e && e.code === "permission_denied" ? "Only the page owner can answer." : "Not sent: " + (e && e.code || "error") + ". Try again.";
+    }
+    busy[c.id] = false; renderCards();
+  }
+
+  function card(c) {
+    const a = answers[c.id];
+    const art = el("article", "card"); art.dataset.kind = c.kind;
+    const head = el("div", "card-head");
+    head.append(el("span", "badge", stalled(c) ? "stalled" : c.kind), el("span", "ref", c.ref));
+    if (c.blocks_window) head.append(el("span", "badge blocks", c.blocks_window));
+    if (typeof c.cost === "number") head.append(el("span", "badge cost", c.cost + " credits"));
+    head.append(el("span", "age", ago(c.at)));
+    art.append(head);
+    if (c.title) art.append(el("div", "title", c.title));
+    const text = String(c.text || "");
+    if (text) art.append(el("div", "preview", text.split("\n").filter((l) => l.trim()).slice(0, 6).join("\n")));
+    if (text.length > 240 || (c.images || []).length) {
+      const d = el("details"); d.open = !!open[c.id];
+      d.addEventListener("toggle", () => { open[c.id] = d.open; });
+      d.append(el("summary", null, c.kind === "plan" ? "Show me the plan" : "Show me"));
+      d.append(el("pre", null, text + (c.truncated ? "\n\n[cut here: the full text is in " + (c.file || "the session") + "]" : "")));
+      for (const u of c.images || []) { const s = safeUrl(u); if (s) { const im = el("img"); im.src = s; im.alt = "Screenshot for " + c.ref; im.loading = "lazy"; d.append(im); } }
+      art.append(d);
+    }
+    if (a || c.sent) {
+      const k = (a && a.kind) || c.sent;
+      art.append(el("div", "sent" + (k === "hold" ? " hold" : ""), `${ANSWER_WORDS[k] || "Sent"}${a && a.at ? " at " + hhmm(a.at) : ""}. The next sync carries it to the session.`));
+      if (a && a.text) art.append(el("div", "preview", a.text));
+      return art;
+    }
+    if (!owner) { art.append(el("div", "notice", "Only the page owner can answer.")); return art; }
+    const [yes, chg, hold] = actionLabels(c);
+    if (drafts[c.id] != null) {
+      const box = el("div", "changebox");
+      const ta = el("textarea"); ta.id = "change-" + c.id; ta.value = drafts[c.id]; ta.placeholder = "What should change?";
+      ta.setAttribute("aria-label", "Your answer for " + c.ref);
+      ta.addEventListener("input", () => { drafts[c.id] = ta.value; });
+      const row = el("div", "actions");
+      const go = el("button", "approve", "Send"); go.type = "button"; go.disabled = !!busy[c.id];
+      go.addEventListener("click", () => { if (ta.value.trim()) send(c, "change", ta.value.trim()); else ta.focus(); });
+      const cancel = el("button", "hold", "Cancel"); cancel.type = "button";
+      cancel.addEventListener("click", () => { delete drafts[c.id]; renderCards(); });
+      row.append(go, cancel); box.append(ta, row); art.append(box);
+    } else {
+      const row = el("div", "actions");
+      const b1 = el("button", "approve", yes); b1.type = "button"; b1.disabled = !!busy[c.id];
+      b1.addEventListener("click", () => send(c, "approve", ""));
+      const b2 = el("button", "change", chg); b2.type = "button";
+      b2.addEventListener("click", () => { drafts[c.id] = ""; renderCards(); const t = $("change-" + c.id); if (t) t.focus(); });
+      const b3 = el("button", "hold", hold); b3.type = "button"; b3.disabled = !!busy[c.id];
+      b3.addEventListener("click", () => send(c, "hold", ""));
+      row.append(b1, b2, b3); art.append(row);
+    }
+    if (errs[c.id]) art.append(el("div", "err", errs[c.id]));
+    return art;
+  }
+
+  function renderCards() {
+    const root = $("groups"); root.replaceChildren();
+    const cards = (board && board.cards) || [];
+    if (!cards.length) {
+      root.append(el("div", "empty", board ? "Nothing needs you right now. New plans, questions, costs and reviews show up here."
+        : "Waiting for the first sync from the command center. Cards show up here when a background session needs you."));
+      return;
+    }
+    for (const [kind, label] of GROUPS) {
+      let rows = cards.filter((c) => c.kind === kind);
+      if (!rows.length) continue;
+      rows = rows.slice().sort((x, y) => (y.blocks_window ? 1 : 0) - (x.blocks_window ? 1 : 0) || String(x.at).localeCompare(String(y.at)));
+      const s = el("section", "group"); s.append(el("h2", null, `${label} · ${rows.length}`));
+      rows.forEach((c) => s.append(card(c)));
+      root.append(s);
+    }
+  }
+
+  function render() { renderStrip(); renderCards(); }
+
+  $("pause").addEventListener("click", async () => {
+    if (!db || !owner) return;
+    $("pause").disabled = true;
+    try { await db.doc("control/pause").set({ paused: true, at: new Date().toISOString() }); }
+    catch (e) { $("notice").hidden = false; $("notice").textContent = "Pause not sent: " + (e && e.code || "error") + ". Try again."; }
+    $("pause").disabled = false;
+  });
+
+  render();
+  (async () => {
+    const use = (n) => (window.claude && window.claude.use) ? window.claude.use(n) : Promise.resolve(null);
+    const [d, u] = await Promise.all([use("db"), use("user")]);
+    owner = (await u?.isOwner()) ?? false;
+    db = d;
+    if (!db) { $("conduct").textContent = "sign in to see cards"; render(); return; }
+    const timer = setTimeout(() => { if (!board) { $("notice").hidden = false; $("notice").textContent = "The card store did not answer in 10 seconds. Check your connection; the page fills in when it answers."; } }, 10000);
+    db.doc("state/board").onSnapshot((s) => { clearTimeout(timer); board = s.exists ? s.data() : null; render(); },
+      () => { clearTimeout(timer); $("notice").hidden = false; $("notice").textContent = "Could not read the cards. Reopen the page to try again."; });
+    db.collection("answers").onSnapshot((q) => { answers = {}; q.docs.forEach((x) => { answers[x.id] = x.data(); }); render(); }, () => {});
+    db.doc("control/pause").onSnapshot((s) => { pause = s.exists ? s.data() : null; render(); }, () => {});
+  })();
+  setInterval(render, 60000);
+})();
+</script>

@@ -3452,8 +3452,14 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
         return 0
+    import prompt_asks as pa
+    import prompt_sync as ps
+
     c = pcd.config(view.spec)
     c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    scfg = ps.config((view.spec or {}).get("conduct"))
+    syncing = bool(scfg.get("enabled") and scfg.get("page_url"))
+    sync: dict[str, Any] = {"enabled": syncing, "what": "off", "why": "sync is off (prompts.conduct.sync)", "msgs": []}
     with pcd.tick_lock() as mine:
         if not mine:
             print("conduct: another tick is running: nothing done")
@@ -3462,6 +3468,17 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         if inp is None:
             print(f"conduct: {why}: nothing done", file=sys.stderr)
             return 1
+        sst = ps.load_state(scfg) if syncing else {}
+        if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
+            def pause_off() -> None:
+                set_conduct_enabled(False)
+                c["enabled"] = False
+
+            sync["msgs"] = ps.ingest(scfg, sst, view.now, lambda i, t, k: pa.answer(i, t, k, now=view.now),
+                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off)
+            if sync["msgs"]:
+                inp["asks"] = pa.load()
+            inp["cfg"] = c
         on = bool(c.get("enabled"))
         if args.dry_run:
             inp["cfg"] = {**c, "enabled": True}  # what a tick would do if on
@@ -3481,15 +3498,109 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
             errors = pcd.apply(out, run, view.now, claim)
             pcd.save_state(out["state"])
+        if syncing:
+            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync)
     if args.json:
         print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
-                          **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors},
-                         indent=1, default=str))
+                          **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors,
+                          "sync": {k: v for k, v in sync.items() if k != "board"}}, indent=1, default=str))
         return 1 if errors else 0
     print(conduct_report(view, c, inp, out, on, bool(args.dry_run)))
+    print("\n" + sync_line(sync))
     for e in errors:
         print(f"conduct: {e}", file=sys.stderr)
     return 1 if errors else 0
+
+
+def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
+               out: dict[str, Any], on: bool) -> tuple[dict[str, Any], list[str]]:
+    """CC61: the approval page's board (strip + cards) and the screenshots still to upload."""
+    import prompt_asks as pa
+    import prompt_sync as ps
+    import usage_cache as uc
+
+    by_ref = {ref_of(p): p for p in view.prompts}
+    titles = {r: ps.redact(p.title or p.name) for r, p in by_ref.items()}
+    asks = pa.load()
+    reviews = {str(a.get("prompt")) for a in asks if a.get("kind") == "review" and not a.get("answer_kind")}
+    dw = (view.spec or {}).get("deploy_windows") or {}
+    later = [t for t in sorted(dw.get("times") or []) if t > datetime.fromtimestamp(view.now).strftime("%H:%M")]
+    window = (f"holds the {later[0] if later else sorted(dw['times'])[0]} deploy window" if dw.get("enabled")
+              and dw.get("times") else "holds the next deploy")
+    blocks = {r: window for r in reviews if r in by_ref and by_ref[r].status in ("on-main", "on-branch")}
+    cards, uploads = ps.cards(asks, titles, blocks, sst.get("assets") or {}, view.now, scfg)
+    ucfg = (view.spec or {}).get("usage")
+    summ = uc.summary(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg, view.now) if isinstance(ucfg, dict) else {}
+    today = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
+    item = lambda r, **kw: {"ref": r, "title": titles.get(r, ""), **kw}  # noqa: E731
+    calm = lambda t: re.sub(r"pace \d+% of the week", "pace", ps.redact(t))  # noqa: E731  (the gauge has the number)
+    blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in by_ref.items() if p.status == "blocked"]
+    done = [item(r, status=p.status) for r, p in by_ref.items() if p.status in ("on-main", "deployed", "done")
+            and str(p.meta.get("updated") or "").startswith(today)]
+    rows = [{"ref": r, "stage": e.get("stage"), "state": e.get("state")}  # after this tick's launches
+            for r, e in sorted(out["state"].get("sessions", {}).items())]
+    board = {
+        "conduct": {"on": on, "cap": c["cap"], "working": sum(1 for r in rows if r["state"] == "working"),
+                    "waiting": sum(1 for r in rows if r["state"] == "waiting_owner")},
+        "pace": {"pct": summ.get("pct"), "stop": c["pace_stop_pct"], "week_gone": summ.get("week_gone_pct")},
+        "working": [item(r["ref"], stage=r["stage"], state=r["state"]) for r in rows],
+        "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
+                 for r in out["next"][:5]],
+        "blocked": blocked[:10], "blocked_total": len(blocked),
+        "done_today": done[:15], "done_total": len(done),
+        "stops": [calm(x) for x in out["stops"]],
+        "pause_applied_at": sst.get("pause_applied_at"),
+        "cards": cards,
+    }
+    return ps.fit(board), uploads
+
+
+def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
+                 out: dict[str, Any], on: bool, dry: bool, sync: dict[str, Any]) -> list[str]:
+    """CC61 step 3: rebuild the board, then push/poll when due (``prompt_sync.due``); failures in words."""
+    import prompt_sync as ps
+
+    board, uploads = sync_board(view, c, scfg, sst, inp, out, on)
+    h = ps.board_hash(board)
+    what, why = ps.due(sst, h, board, view.now, scfg)
+    sync.update(what=what, why=why, cards=len(board["cards"]), uploads=len(uploads), n=sst.get("n"))
+    if dry:
+        return []
+
+    def run(argv: list[str]) -> tuple[int, str]:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"])
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, type(e).__name__
+        return r.returncode, (r.stdout + r.stderr)
+
+    errors = []
+    if what == "timeout":
+        name = (sst.get("running") or {}).get("name")
+        for a in inp["agents"]:
+            if a.get("name") == name and a.get("pid") and a.get("sessionId"):
+                run([c["claude_bin"], "stop", str(a["sessionId"])])
+        sst["running"] = None
+    for sid in ps.sweep(inp["agents"], sst.get("running")):
+        run([c["claude_bin"], "stop", sid])
+    if what in ("push", "poll"):
+        board["pushed_at"] = _iso(view.now)
+        err = ps.launch(scfg, sst, board, uploads, h, what, view.now, c["claude_bin"], run)
+        if err:
+            errors.append(err)
+        else:
+            sync["started"] = sst["n"]
+    ps.save_state(scfg, sst)
+    return errors
+
+
+def sync_line(sync: dict[str, Any]) -> str:
+    if not sync.get("enabled"):
+        return "Sync · off (prompts.conduct.sync.enabled + page_url)"
+    head = f"Sync · {sync['what']}: {sync['why']} · {sync.get('cards', 0)} card(s)"
+    if sync.get("started"):
+        head += f" · sync {sync['started']} started"
+    return "\n".join([head] + [f"  {m}" for m in sync.get("msgs") or []])
 
 
 def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict[str, Any], on: bool,
