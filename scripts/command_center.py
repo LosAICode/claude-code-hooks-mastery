@@ -3558,6 +3558,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
 def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
                  out: dict[str, Any], on: bool, dry: bool, sync: dict[str, Any]) -> list[str]:
     """CC61 step 3: rebuild the board, then push/poll when due (``prompt_sync.due``); failures in words."""
+    import prompt_conduct as pcd
     import prompt_sync as ps
 
     board, uploads = sync_board(view, c, scfg, sst, inp, out, on)
@@ -3579,7 +3580,7 @@ def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[
         name = (sst.get("running") or {}).get("name")
         for a in inp["agents"]:
             if a.get("name") == name and a.get("pid") and a.get("sessionId"):
-                run([c["claude_bin"], "stop", str(a["sessionId"])])
+                run([c["claude_bin"], "stop", pcd.short_id(a["sessionId"])])
         sst["running"] = None
     for sid in ps.sweep(inp["agents"], sst.get("running")):
         run([c["claude_bin"], "stop", sid])

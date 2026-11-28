@@ -247,7 +247,10 @@ printf '%s\\n' "$*" >> "$S/claude-argv"
 echo "CC_CONDUCTOR=${CC_CONDUCTOR:-}" >> "$S/claude-env"
 case "$1" in
   agents) cat "$S/agents.json" 2>/dev/null || echo '[]' ;;
-  stop) echo "stopped $2" ;;
+  stop) case "$2" in  # like the real one (probed 11-27): only the short id, the sessionId's first block
+          *-*) echo "No session matching '$2'."; exit 1 ;;
+          *) echo "stopped $2" ;;
+        esac ;;
   *) echo "started in the background" ;;
 esac
 """
@@ -336,7 +339,7 @@ def test_a_tick_launches_then_asks_the_plan_then_resumes_once_then_reclaims(cbox
     n = len(argv_lines(tmp_path))
     assert run("conduct") == 0
     new = argv_lines(tmp_path)[n:]
-    assert new[0] == f"stop {sid}"
+    assert new[0] == f"stop {sid.split('-')[0]}"  # `claude stop` takes the short id only
     assert re.match(rf"--bg --resume {sid} -n cc-ops-CC99 --model claude-opus-5-5 --permission-mode dontAsk "
                     r"--settings \S+ Approved\. Go ahead\.$", new[1])
     assert pa.load()[0]["applied_at"]
@@ -438,3 +441,11 @@ def test_an_answer_before_the_session_is_listed_waits_and_a_vanished_session_is_
     out = pcd.decide(st, inp(status={"ops/CC9": "running"}))
     (a,) = out["actions"]
     assert a["do"] == "ask" and "not in `claude agents`" in a["text"]
+
+
+def test_stop_uses_the_short_id_claude_stop_accepts():
+    sid = "40cb2224-2f0a-407c-936a-21ce588adfa8"
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", sid, stage="build")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", sid, "idle")], status={"ops/CC9": "on-main"}))
+    assert [a["argv"][1:] for a in out["actions"]] == [["stop", "40cb2224"]]
+    assert pcd.short_id(sid) == "40cb2224" and pcd.short_id("s9") == "s9"

@@ -122,6 +122,12 @@ def _epoch(iso: Any) -> float:
         return 0.0
 
 
+def short_id(sid: Any) -> str:
+    """The id ``claude stop`` accepts: the short one (``claude agents --json`` ``id``, the sessionId's first block).
+    A full sessionId is refused with "No session matching" (probed 2026-11-27); ``--resume`` takes the full one."""
+    return str(sid).split("-")[0]
+
+
 def _row_for(e: dict[str, Any], agents: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The session's row in ``claude agents --json --all``: its sid, else the newest row under its name that is not
     a retired id (a resume's copy)."""
@@ -200,7 +206,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             nxt = _resume_for(e, ask)
             if nxt is None:
                 acts.append({"do": "park", "ref": ref, "ask_id": ask["id"], "sid": sid,
-                             "argv": [_bin(c), "stop", sid] if sid else None})
+                             "argv": [_bin(c), "stop", short_id(sid)] if sid else None})
                 e["state"] = "parked"
             else:
                 stage, text = nxt
@@ -216,7 +222,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             continue
         if status in FINISHED:
             if sid:
-                acts.append({"do": "stop", "ref": ref, "sid": sid, "argv": [_bin(c), "stop", sid]})
+                acts.append({"do": "stop", "ref": ref, "sid": sid, "argv": [_bin(c), "stop", short_id(sid)]})
             del sessions[ref]
             out["rows"].append({**report, "state": f"finished ({status})"})
             continue
@@ -311,7 +317,7 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
             if not pa.mark_applied(a["ask_id"], now=now):  # applied by another tick: exactly once
                 continue
             if a.get("stop"):
-                run([a["argv"][0], "stop", a["stop"]], {})
+                run([a["argv"][0], "stop", short_id(a["stop"])], {})
             rc, text = run(a["argv"], {"CC_CONDUCTOR": "1"})
             if rc != 0:
                 errors.append(f"resume {ref} failed (exit {rc}): {text.strip()[:200]}")
