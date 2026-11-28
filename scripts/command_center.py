@@ -3505,23 +3505,83 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
             errors = pcd.apply(out, run, view.now, claim)
             pcd.save_state(out["state"])
+        hand = hand_board(view, scfg, out["state"])  # CC63: built whether the sync is on or not (the report lists it)
         if syncing:
-            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync)
+            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand)
     if args.json:
         print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
                           **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors,
-                          "sync": {k: v for k, v in sync.items() if k != "board"}}, indent=1, default=str))
+                          "sync": {k: v for k, v in sync.items() if k != "board"}, "hand": hand},
+                         indent=1, default=str))
         return 1 if errors else 0
     print(conduct_report(view, c, inp, out, on, bool(args.dry_run)))
     print("\n" + sync_line(sync))
+    print("\n" + hand_lines(view.now, hand))
     for e in errors:
         print(f"conduct: {e}", file=sys.stderr)
     return 1 if errors else 0
 
 
+def hand_live(view: View) -> dict[str, dict[str, Any]]:
+    """CC63: {sid: {tty, name}} for every session whose process runs. The ttys come from one ``ps`` over the live
+    Claude Code session files' pids. A tracker session live by ``last_seen`` alone (no session file, ``pc.is_live``)
+    runs with its tty unknown, so a running session never gets a resume line."""
+    recs = {str(d["pid"]): d for d in view.claude_sessions if d.get("pid") and d.get("sessionId")}
+    ttys: dict[str, str] = {}
+    if recs:
+        try:
+            r = subprocess.run(["ps", "-o", "pid=,tty=", "-p", ",".join(recs)], capture_output=True, text=True,
+                               timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            r = None
+        for line in (r.stdout if r else "").splitlines():
+            pid, _, tty = line.strip().partition(" ")
+            if tty.strip() not in ("", "?"):
+                ttys[pid] = tty.strip()
+    out = {str(d["sessionId"]): {"tty": ttys.get(pid), "name": d.get("name")} for pid, d in recs.items()}
+    for s in view.sessions:
+        sid = str(s.get("session_id") or "")
+        if sid and sid not in out and pc.is_live(s, view.now, view.alive):
+            out[sid] = {"tty": None, "name": None}
+    return out
+
+
+def hand_board(view: View, scfg: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
+    """CC63: this tick's hand-session cards (``prompt_sync.hand_cards``); the conductor's own sessions (current and
+    retired ids) are left out. A prompt is found by its file name, so a move to Completed/ still names it. Holders:
+    the sessions an open prompt names (a hung-up one among them is lost work to resume)."""
+    import prompt_sync as ps
+
+    sids = {str(x) for e in (state.get("sessions") or {}).values() for x in [e.get("sid"), *(e.get("retired") or [])]
+            if x}
+    refs = {Path(p.rel).name: (ref_of(p), ps.redact(p.title or p.name)) for p in view.prompts}
+    holders = {str(p.meta["session_id"]): (ref_of(p), ps.redact(p.title or p.name)) for p in view.prompts
+               if p.meta.get("session_id") and str(p.meta.get("status") or p.status) not in HOLDERLESS}
+    return ps.hand_cards(view.sessions, hand_live(view), sids, ps.last_text, view.now, scfg, refs, holders)
+
+
+def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
+    """CC63: the hand sessions waiting on the owner as the tick prints them, each with where to answer it."""
+    if not hand:
+        return "Hand sessions waiting on you · none"
+    lines = [f"Hand sessions waiting on you ({len(hand)}: permission waits, then lost terminals, then turn ends)"]
+    for h in hand:
+        try:
+            mins = max(0.0, (now - datetime.fromisoformat(str(h["at"])).timestamp()) / 60)
+        except ValueError:
+            mins = 0.0
+        age = f"{mins:.0f} min" if mins < 90 else f"{mins / 60:.1f} h"
+        where = (f"running on {h['tty']}: answer it in that terminal" if h["tty"] else "running (terminal unknown)") \
+            if h["running"] else f"{'terminal hung up' if h['wait'] == 'lost' else 'terminal gone'}: {h['resume']}"
+        lines.append(f"  {h['wait']:<10} {h['sid'][:8]} {h['ref'] or '-':<14} {age:>8}  {where} · {h['name']}")
+    return "\n".join(lines)
+
+
 def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
-               out: dict[str, Any], on: bool) -> tuple[dict[str, Any], list[str]]:
-    """CC61: the approval page's board (strip + cards) and the screenshots still to upload."""
+               out: dict[str, Any], on: bool, hand: list[dict[str, Any]] | None = None
+               ) -> tuple[dict[str, Any], list[str]]:
+    """CC61: the approval page's board (strip + cards) and the screenshots still to upload. CC63: the hand-session
+    cards go after the ask cards."""
     import prompt_asks as pa
     import prompt_sync as ps
     import usage_cache as uc
@@ -3557,18 +3617,19 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "done_today": done[:15], "done_total": len(done),
         "stops": [calm(x) for x in out["stops"]],
         "pause_applied_at": sst.get("pause_applied_at"),
-        "cards": cards,
+        "cards": cards + list(hand or []),
     }
     return ps.fit(board), uploads
 
 
 def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
-                 out: dict[str, Any], on: bool, dry: bool, sync: dict[str, Any]) -> list[str]:
+                 out: dict[str, Any], on: bool, dry: bool, sync: dict[str, Any],
+                 hand: list[dict[str, Any]] | None = None) -> list[str]:
     """CC61 step 3: rebuild the board, then push/poll when due (``prompt_sync.due``); failures in words."""
     import prompt_conduct as pcd
     import prompt_sync as ps
 
-    board, uploads = sync_board(view, c, scfg, sst, inp, out, on)
+    board, uploads = sync_board(view, c, scfg, sst, inp, out, on, hand)
     h = ps.board_hash(board)
     what, why = ps.due(sst, h, board, view.now, scfg)
     sync.update(what=what, why=why, cards=len(board["cards"]), uploads=len(uploads), n=sst.get("n"))

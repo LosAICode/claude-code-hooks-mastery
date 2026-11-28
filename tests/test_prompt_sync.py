@@ -1,9 +1,10 @@
-"""CC61: the approval page sync (``prompt_sync`` + the ``conduct`` tick's sync step).
+"""CC61: the approval page sync (``prompt_sync`` + the ``conduct`` tick's sync step); CC63: its hand-session cards.
 
 Nothing real launches: the CLI tests reuse CC60's box (a fake ``claude`` under /dev/shm that logs its argv and serves
 ``agents --json``); a test plays the sync session by writing its ``out-<n>.json``. Fixed clock."""
 # ruff: noqa: F811  (the tests take fixtures imported by name)
 import json
+import os
 import re
 
 import pytest
@@ -13,6 +14,7 @@ try:
 except ImportError:  # before CC61: the tests fail one by one, not at collection
     ps = None
 import prompt_asks as pa
+import prompt_center as pc
 import prompt_conduct as pcd
 from test_command_center_cc9 import NOW, box, fakebin, run, write_prompt  # noqa: F401
 from test_conduct import FAKE_CLAUDE, T, agent, argv_lines, cbox, set_agents  # noqa: F401
@@ -206,6 +208,135 @@ def test_sweep_stops_finished_syncs_but_not_the_running_or_a_busy_one():
     assert ps.sweep(agents, {"name": "cc-sync-3"}) == ["5a1b2c3d"]  # `claude stop` wants the short id
 
 
+# --- hand sessions (CC63) -------------------------------------------------------------------------------------------
+
+INPUT = "Claude is waiting for your input"
+PERMISSION = "Claude needs your permission to use Bash"
+
+
+def hand(sid, reason=INPUT, waited_min=45, state="waiting_on_owner", **kw):
+    return {"session_id": sid, "state": state, "waiting_reason": reason, "waiting_since": iso(T - waited_min * 60),
+            "cwd": "/opt/hooks", "task": "run Documentation/Prompts/Ops/Pending/Ops-CC99-X.md",
+            "prompt_file": "Documentation/Prompts/Ops/Pending/Ops-CC99-X.md", "transcript_path": f"/t/{sid}.jsonl",
+            **kw}
+
+
+def hands(sessions, live=None, conductor=(), tail=lambda p: "Which one?", holders=(), **over):
+    held = {sid: ("ops/CC98", "The held one") for sid in holders}
+    return ps.hand_cards(sessions, live or {}, set(conductor), tail, T, {**ps.config({}), **over},
+                         {"Ops-CC99-X.md": ("ops/CC99", "The thing")}, held)
+
+
+def lost(sid, end_reason="other", hung_min=20, **kw):
+    """A session whose terminal hung up: SessionEnd ran (reason "other") and cleared its wait (11-27 19:33-19:52)."""
+    return hand(sid, state="ended", reason=None, end_reason=end_reason, waiting_since=None,
+                last_seen=iso(T - hung_min * 60), **kw)
+
+
+def test_a_permission_wait_shows_at_once_and_sorts_first():
+    got = hands([hand("old-input", waited_min=90), hand("new-perm", PERMISSION, waited_min=0),
+                 hand("new-input", waited_min=40)])
+    assert [(c["sid"], c["wait"]) for c in got] == [("new-perm", "permission"), ("old-input", "input"),
+                                                     ("new-input", "input")]
+    c = got[0]
+    assert (c["id"], c["kind"], c["ref"], c["title"], c["reason"]) == ("hand-new-perm", "hand", "ops/CC99", "The thing",
+                                                                      PERMISSION)
+    assert c["at"] == iso(T) and c["text"] == "Which one?" and c["truncated"] is False
+
+
+def test_a_turn_end_wait_shows_only_past_hand_wait_min():
+    assert ps.config({})["hand_wait_min"] == 30
+    assert [c["sid"] for c in hands([hand("a", waited_min=29), hand("b", waited_min=31)])] == ["b"]
+    assert hands([hand("b", waited_min=31)], hand_wait_min=60) == []
+    assert [c["sid"] for c in hands([hand("q", "AskUserQuestion", waited_min=0)])] == ["q"]  # a question dialog
+
+
+def test_conductor_sync_and_ended_sessions_are_left_out():
+    rows = [hand("cond"), hand("retired"), hand("sync"), hand("ended", state="ended"), hand("idle", state="idle"),
+            hand("busy", state="working"), hand("mine")]
+    live = {"sync": {"tty": None, "name": "cc-sync-12"}, "mine": {"tty": "pts/3", "name": "fix-it"}}
+    assert [c["sid"] for c in hands(rows, live, conductor={"cond", "retired"})] == ["mine"]
+
+
+def test_hand_text_is_redacted_and_capped_keeping_its_end():
+    text = "x" * 5000 + " key sk-ant-api03-abcdefghijklmnopqrstuvwx and jane.doe@gmail.com. Merge it?"
+    (c,) = hands([hand("s1", task="mail jane.doe@gmail.com")], tail=lambda p: text, text_cap=200)
+    assert len(c["text"]) <= 200 and c["text"].endswith("Merge it?") and c["truncated"] is True
+    assert "sk-ant" not in c["text"] and "jane.doe" not in c["text"] and "[secret]" in c["text"]
+    assert "jane.doe" not in c["task"]
+    asked = []
+    hands([hand("s1")], tail=lambda p: asked.append(p) or "")
+    assert asked == ["/t/s1.jsonl"]
+
+
+def test_a_running_session_names_its_tty_and_has_no_resume_line():
+    (c,) = hands([hand("abcd1234-0000-0000-0000-000000000001")],
+                 {"abcd1234-0000-0000-0000-000000000001": {"tty": "pts/5", "name": "land-ux21"}})
+    assert (c["running"], c["tty"], c["name"], c["resume"]) == (True, "pts/5", "land-ux21", None)
+
+
+def test_a_gone_process_gets_the_resume_line():
+    sid = "abcd1234-0000-0000-0000-000000000002"
+    (c,) = hands([hand(sid)])
+    assert (c["running"], c["tty"], c["name"]) == (False, None, "abcd1234")
+    assert c["resume"] == f"cd /opt/hooks && claude --resume {sid}"
+    (c,) = hands([hand(sid, cwd=None)])
+    assert c["resume"] == f"claude --resume {sid}"
+
+
+def test_a_hung_up_session_that_still_holds_an_open_prompt_gets_a_lost_card():
+    got = hands([hand("input"), lost("hung"), hand("perm", PERMISSION, waited_min=0)], holders={"hung"})
+    assert [(c["sid"], c["wait"]) for c in got] == [("perm", "permission"), ("hung", "lost"), ("input", "input")]
+    c = got[1]
+    # it names the open prompt it holds, not the older one its tracker file last named (11-28: e0d8a43c held
+    # Security-I while its tracker still said HF7, done)
+    assert (c["running"], c["tty"], c["at"], c["ref"], c["title"]) == (False, None, iso(T - 20 * 60), "ops/CC98",
+                                                                       "The held one")
+    assert c["resume"] == "cd /opt/hooks && claude --resume hung" and "hung up" in c["reason"]
+    assert c["text"] == "Which one?"
+
+
+def test_a_lost_card_needs_a_hang_up_and_the_prompt_still_held():
+    assert hands([lost("hung")]) == []  # its prompt was taken over or finished: nothing to resume
+    assert hands([lost("quit", end_reason="prompt_input_exit")], holders={"quit"}) == []  # the owner quit it
+    assert hands([lost("clear", end_reason="clear")], holders={"clear"}) == []
+    assert hands([lost("cond")], holders={"cond"}, conductor={"cond"}) == []
+    assert hands([lost("back")], {"back": {"tty": "pts/2", "name": "x"}}, holders={"back"}) == []  # resumed: it runs
+
+
+def test_hand_cards_do_not_poll_but_a_change_still_pushes(tmp_path):
+    c = cfg(tmp_path)
+    b = board(*hands([hand("s1", PERMISSION, waited_min=1)]))
+    assert ps.due(st(polled_at=0), "h", b, T, c)[0] == "idle"
+    assert ps.due(st(), "new", b, T, c)[0] == "push"
+
+
+def test_fit_keeps_the_end_of_a_hand_text():
+    b = ps.fit({"cards": [{"kind": "hand", "text": "a" * 300_000 + "the question?", "truncated": False}]})
+    assert b["cards"][0]["text"].endswith("the question?") and b["cards"][0]["truncated"] is True
+
+
+def turn(kind, text, side=False):
+    return json.dumps({"type": kind, "isSidechain": side,
+                       "message": {"role": kind, "content": [{"type": "text", "text": text}]}})
+
+
+def test_last_text_reads_only_the_tail(tmp_path):
+    p = tmp_path / "t.jsonl"
+    p.write_text("\n".join([turn("assistant", "old"), turn("user", "an answer"), turn("assistant", "the new question?"),
+                            json.dumps({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}),
+                            turn("assistant", "a subagent's words", side=True), turn("user", "x")]) + "\n")
+    assert ps.last_text(str(p)) == "the new question?"  # tool use and sidechain entries are not the question
+    big = tmp_path / "big.jsonl"
+    big.write_text(turn("assistant", "old " + "z" * 300_000) + "\n" + turn("user", "x") + "\n")
+    assert ps.last_text(str(big)) == ""  # it starts before the last 256 KB: never read
+    cut = tmp_path / "cut.jsonl"
+    tail = turn("assistant", "half a line") + "\n" + turn("user", "x") + "\n"
+    cut.write_text("#" * 10 + tail)
+    assert ps.last_text(str(cut), tail=len(tail)) == ""  # the cut first line is dropped, even when it parses
+    assert ps.last_text(str(tmp_path / "missing.jsonl")) == "" and ps.last_text(None) == ""
+
+
 # --- the tick (CLI) -------------------------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -312,3 +443,43 @@ def test_launch_keeps_only_the_newest_sync_files(tmp_path):
     left = sorted(f.name for f in d.iterdir())
     assert left == ["notes.txt", "out-250.done", "payload-250.json", "payload-251.json", "sync.json"]
     assert s["running"]["n"] == 251 and s["hash"] == "h" and s["pushed_at"] == T
+
+
+def test_dry_run_lists_the_hand_sessions_waiting_on_the_owner(sbox, tmp_path, capsys, monkeypatch):
+    files = tmp_path / "claude-sessions"
+    files.mkdir()
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(files))
+    mine, gone = "eeee5555-0000-4000-8000-000000000005", "ffff6666-0000-4000-8000-000000000006"
+    (files / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": mine, "name": "fix-it",
+                                                           "procStart": pc.proc_start(os.getpid())}))
+    write_sessions(tmp_path / "tracker", [
+        session(mine, "waiting_on_owner", seen=1, waiting_reason=PERMISSION, waiting_since=iso(T - 60), cwd="/opt/h"),
+        session(gone, "waiting_on_owner", seen=300, waiting_reason=INPUT, waiting_since=iso(T - 5 * 3600),
+                cwd="/opt/h"),
+        session("abab7777-0000-4000-8000-000000000007", "waiting_on_owner", seen=1, waiting_reason=INPUT,
+                waiting_since=iso(T - 60))])  # a turn-end wait of 1 min: not yet
+    hung = "cdcd8888-0000-4000-8000-000000000009"
+    write_prompt(sbox, "ops/Ops-CC98-X.md", {"id": "CC98", "status": "on-branch", "session_id": hung})
+    write_sessions(tmp_path / "tracker", [session(hung, "ended", seen=30, end_reason="other", cwd="/opt/h",
+                                                  prompt_file="docs/Prompts/ops/Ops-CC98-X.md")])
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    head, rest = out.split("Hand sessions waiting on you (3")[1].split("\n", 1)
+    first, second, third = rest.splitlines()[:3]
+    assert "eeee5555" in first and "permission" in first and "running" in first and "--resume" not in first
+    assert "cdcd8888" in second and "lost" in second and "ops/CC98" in second
+    assert f"cd /opt/h && claude --resume {hung}" in second
+    assert "ffff6666" in third and f"cd /opt/h && claude --resume {gone}" in third
+    assert "abab7777" not in out
+
+
+def test_a_tick_puts_hand_cards_after_the_ask_cards(sbox, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    pa.add("ops/CC99", "s1", "question", text="which db?", now=T - 60)
+    sid = "abab1212-0000-4000-8000-000000000008"
+    write_sessions(tmp_path / "tracker", [session(sid, "waiting_on_owner", seen=1, waiting_reason=PERMISSION,
+                                                  waiting_since=iso(T - 60))])
+    assert run("conduct") == 0
+    cards = payload(tmp_path, 1)["board"]["cards"]
+    assert [c["kind"] for c in cards] == ["question", "hand"]
+    assert cards[1]["sid"] == sid and cards[1]["running"] is True and cards[1]["resume"] is None  # live by last_seen

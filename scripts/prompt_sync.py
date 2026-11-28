@@ -18,8 +18,13 @@ The tick (``command_center.py conduct``) runs it in three steps:
    every ``poll_slow_s`` (1800). It does nothing when idle, and never starts while the last sync still runs (past
    ``timeout_s`` that one is stopped and the next tick starts again).
 
-Pure parts (``redact``, ``cards``, ``board_hash``, ``due``, ``argv``) take plain data. ``ingest`` and ``launch``
-take injected callables, so the tests run without ``claude``.
+CC63: the board also carries one read-only card per hand session waiting on the owner (``hand_cards``): a session
+started by hand in a terminal asks there, not with ``cc ask``, and a lost terminal hid it. Each card says where to
+answer it: the terminal it still runs in, or the resume line once its process is gone. A session whose terminal hung
+up (SessionEnd ran with reason "other") while it still holds an open prompt is shown too (owner 11-28).
+
+Pure parts (``redact``, ``cards``, ``hand_cards``, ``board_hash``, ``due``, ``argv``) take plain data. ``ingest`` and
+``launch`` take injected callables, so the tests run without ``claude``.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -45,10 +51,15 @@ DEFAULTS: dict[str, Any] = {
     "timeout_s": 600,
     "text_cap": 20000,
     "sent_hours": 24,  # an answered card stays "sent" this long while the conductor has not applied it
+    "hand_wait_min": 30,  # CC63: a hand session's turn-end wait shows after this long (a dialog wait at once)
 }
 NAME = "cc-sync"
 IMAGE = re.compile(r"(/[\w./-]+\.(?:png|jpe?g|webp|gif))\b", re.IGNORECASE)
 BOARD_MAX = 200_000  # one db document holds 256 KiB
+TAIL_BYTES = 262_144  # CC63: a transcript is read from its last 256 KB only
+INPUT_WAIT = re.compile(r"waiting for your input", re.IGNORECASE)  # the Notification a turn end sends
+HUNG_UP = "other"  # SessionEnd's reason when the terminal went away (each SSH drop of 11-27 19:33-19:52 ended so)
+ORDER = {"permission": 0, "lost": 1, "input": 2}
 
 
 def config(conduct: dict[str, Any] | None) -> dict[str, Any]:
@@ -133,6 +144,79 @@ def cards(asks: list[dict[str, Any]], titles: dict[str, str], blocks: dict[str, 
     return out, list(dict.fromkeys(uploads))
 
 
+# --- hand sessions (CC63) -----------------------------------------------------------------------------------------
+
+def last_text(path: str | None, tail: int = TAIL_BYTES) -> str:
+    """The last assistant text in a transcript, read from its last ``tail`` bytes only (never the whole file; the cut
+    first line is dropped). Sidechain (subagent) entries and tool calls are skipped; "" when there is none."""
+    if not path:
+        return ""
+    try:
+        with open(os.path.expanduser(path), "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - tail))
+            raw = fh.read()
+    except OSError:
+        return ""
+    if size > tail:
+        raw = raw.split(b"\n", 1)[-1]
+    last = ""
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain"):
+            continue
+        content = (row.get("message") or {}).get("content")
+        if isinstance(content, list):
+            text = "\n".join(str(b.get("text") or "") for b in content
+                             if isinstance(b, dict) and b.get("type") == "text")
+            last = text.strip() or last
+    return last
+
+
+def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], conductor_sids: set[str],
+               read_tail: Callable[[str | None], str], now: float, cfg: dict[str, Any],
+               refs: dict[str, tuple[str, str]] | None = None, holders: dict[str, tuple[str, str]] | None = None
+               ) -> list[dict[str, Any]]:
+    """One read-only card per hand session waiting on the owner: dialog waits, then lost ones, then turn-end waits,
+    each oldest first. A tracker ``waiting_on_owner`` session with a dialog wait (a permission prompt, a question)
+    shows at once; a turn-end wait ("waiting for your input") only past ``hand_wait_min``. A **lost** session ended
+    because its terminal hung up (reason "other": SessionEnd runs on an SSH drop and clears the wait) and is still the
+    holder of an open prompt (``holders``: {sid: (ref, title)}, the prompt the card names); it drops off once another
+    session takes the prompt, it is finished, or the session runs again. Left out: the conductor's sessions (current
+    and retired ids: their asks are cards already) and ``cc-sync-*`` ones. ``live``: {sid: {tty, name}} for the
+    sessions whose process runs; a gone one gets the resume line instead. ``refs``: {prompt file name: (ref, title)}.
+    The text is the session's last assistant text, redacted and capped at ``text_cap`` from its end. No field changes while the wait lasts (the page computes the
+    age), so a waiting card does not push the board again each tick."""
+    out = []
+    for s in sessions:
+        sid, run = str(s.get("session_id") or ""), live.get(str(s.get("session_id") or ""))
+        hung = s.get("state") == "ended" and s.get("end_reason") == HUNG_UP and sid in (holders or {}) and run is None
+        if (not sid or (s.get("state") != "waiting_on_owner" and not hung) or sid in conductor_sids
+                or str((run or {}).get("name") or "").startswith(NAME + "-")):
+            continue
+        reason = "The terminal hung up" if hung else " ".join(str(s.get("waiting_reason") or "").split())
+        wait = "lost" if hung else "input" if not reason or INPUT_WAIT.search(reason) else "permission"
+        if wait == "input" and now - _epoch(s.get("waiting_since")) < cfg["hand_wait_min"] * 60:
+            continue
+        text = redact(read_tail(s.get("transcript_path")) or "")  # redacted before the cut: no half secret survives
+        cut = len(text) > cfg["text_cap"]
+        ref, title = (holders or {})[sid] if hung else (refs or {}).get(
+            os.path.basename(str(s.get("prompt_file") or "")), (holders or {}).get(sid, ("", "")))
+        cwd = str(s.get("cwd") or "")
+        out.append({"id": f"hand-{sid}", "kind": "hand", "wait": wait, "ref": ref, "title": title,
+                    "at": s.get("last_seen") if hung else s.get("waiting_since"), "sid": sid,
+                    "name": str((run or {}).get("name") or sid.split("-")[0]),
+                    "task": redact(str(s.get("task") or ""))[:200], "reason": redact(reason)[:200],
+                    "text": text[-cfg["text_cap"]:] if cut else text, "truncated": cut, "running": run is not None,
+                    "tty": (run or {}).get("tty") or None,
+                    "resume": None if run is not None else (f"cd {shlex.quote(cwd)} && " if cwd else "")
+                    + f"claude --resume {sid}"})
+    return sorted(out, key=lambda c: (ORDER[c["wait"]], _epoch(c["at"])))
+
+
 def fit(board: dict[str, Any]) -> dict[str, Any]:
     """Shrink card texts until the board fits one db document."""
     b = copy.deepcopy(board)
@@ -140,8 +224,8 @@ def fit(board: dict[str, Any]) -> dict[str, Any]:
     while len(json.dumps(b)) > BOARD_MAX and cap > 500:
         cap //= 2
         for c in b["cards"]:
-            if len(c["text"]) > cap:
-                c["text"], c["truncated"] = c["text"][:cap], True
+            if len(c["text"]) > cap:  # a hand card keeps its end: the question is there
+                c["text"], c["truncated"] = (c["text"][-cap:] if c.get("kind") == "hand" else c["text"][:cap]), True
     return b
 
 
@@ -235,9 +319,9 @@ def due(st: dict[str, Any], h: str, board: dict[str, Any], now: float, cfg: dict
         return "wait", f"sync {run['n']} running ({age:.0f} s)"
     if h != st.get("hash"):
         return "push", "the board changed"
-    waiting = [c for c in board["cards"] if not c.get("sent")]
+    waiting = [c for c in board["cards"] if not c.get("sent") and c.get("kind") != "hand"]  # CC63: nothing to poll for
     if not waiting:
-        return "idle", "nothing waits on the owner and the board is unchanged"
+        return "idle", "no card waits for an answer and the board is unchanged"
     recent = max([_epoch(c.get("at")) for c in waiting] + [float(st.get("last_answer_at") or 0)])
     every = cfg["poll_fast_s"] if now - recent < cfg["fast_window_s"] else cfg["poll_slow_s"]
     since = now - float(st.get("polled_at") or 0)
