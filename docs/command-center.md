@@ -1352,7 +1352,7 @@ Owner 11-27: "any features should be built internally first and then to Control 
   `--json` for scripts, `--online` adds the GitHub `issues` check. It runs before the config is read, so a broken
   config is diagnosed, not refused. Read-only (the Command Center checks run `prompts`, `--json` and `audit`, which
   write nothing). It takes about two minutes here: `audit` is most of it (its limit is 300 s; past that it is a WARN, not a FAIL). Sections: Tools, Install, Settings, Hooks,
-  Version, Command Center (misfiled, stalled, audit, issues, next.json), Optional (unit map, nightly, deploy windows,
+  Version, Command Center (misfiled, stalled, audit, issues, next.json), Coordinator, Optional (unit map, nightly, deploy windows,
   test runner), Memory.
 - **Not a Control Tower install.** A clone without `VERSION` (this one) turns the install-only checks OFF: version,
   unmerged `.ct-new` updates, and the project CLAUDE.md `<...>` holes (NeuroGen's CLAUDE.md has `<module>/<ID>` as
@@ -1363,6 +1363,12 @@ Owner 11-27: "any features should be built internally first and then to Control 
 - **Cron lines.** next.json is checked only when this clone's `command_center.py next-cache` is in the crontab (the
   CC56 line); the nightly is on when `nightly.test_cmd` is set or this clone's `scripts/night_launch.sh` is in it.
   So a worktree's doctor shows both OFF; the live tree's shows them.
+- **Coordinator** (CC62, from Control Tower TW5 `5f3b5d3`): conduct cron (this clone's `command_center.py conduct`
+  line, uncommented; OFF without it), `claude_bin` (`prompts.conduct.claude_bin`, `CC_CLAUDE_BIN`, else `claude` on
+  PATH), conductor settings (a `permissions.deny` list), approval page (`prompts.conduct.sync.page_url`, a claude.ai
+  link), sync folder (outside `~/.claude`, writable; a `~` dir is expanded by `prompt_sync.config`) and trusted folder
+  (the conduct cwd itself accepted in `~/.claude.json`: a trusted parent does not count, `claude --bg` refuses it).
+  A missing `claude` or settings file is a FAIL only while the cron line runs.
 - **Stalled prompts** come from `--json`'s `work_queue.counts` (`stalled` beside it is the list of rows).
 - **Test runner.** The probe asks the project's `venv/bin/python` (else `python3`) to `import pytest` from `/`:
   never `pytest` with the project as cwd, which would load its conftest (in the live tree that boots production: NeuroGen CLAUDE.md §1).
