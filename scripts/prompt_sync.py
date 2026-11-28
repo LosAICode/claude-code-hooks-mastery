@@ -20,8 +20,9 @@ The tick (``command_center.py conduct``) runs it in three steps:
 
 CC63: the board also carries one read-only card per hand session waiting on the owner (``hand_cards``): a session
 started by hand in a terminal asks there, not with ``cc ask``, and a lost terminal hid it. Each card says where to
-answer it: the terminal it still runs in, or the resume line once its process is gone. A session whose terminal hung
-up (SessionEnd ran with reason "other") while it still holds an open prompt is shown too (owner 11-28).
+answer it: the terminal it still runs in, or ``/resume <sid>`` (to paste into Claude Code) once its process is gone.
+A session whose terminal hung up (SessionEnd ran with reason "other") while it still holds an open prompt is shown
+too (owner 11-28).
 
 Pure parts (``redact``, ``cards``, ``hand_cards``, ``board_hash``, ``due``, ``argv``) take plain data. ``ingest`` and
 ``launch`` take injected callables, so the tests run without ``claude``.
@@ -35,7 +36,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -187,9 +187,11 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
     holder of an open prompt (``holders``: {sid: (ref, title)}, the prompt the card names); it drops off once another
     session takes the prompt, it is finished, or the session runs again. Left out: the conductor's sessions (current
     and retired ids: their asks are cards already) and ``cc-sync-*`` ones. ``live``: {sid: {tty, name}} for the
-    sessions whose process runs; a gone one gets the resume line instead. ``refs``: {prompt file name: (ref, title)}.
-    The text is the session's last assistant text, redacted and capped at ``text_cap`` from its end. No field changes while the wait lasts (the page computes the
-    age), so a waiting card does not push the board again each tick."""
+    sessions whose process runs; a gone one gets ``/resume <sid>`` instead, for the owner to paste into the Claude Code
+    session they are in (owner 11-28), with ``cwd``, the folder it started in. ``refs``: {prompt file name: (ref,
+    title)}. The text is the session's last assistant text, redacted and capped at ``text_cap`` from its end. No
+    field changes while the wait lasts (the page computes the age), so a waiting card does not push the board again
+    each tick."""
     out = []
     for s in sessions:
         sid, run = str(s.get("session_id") or ""), live.get(str(s.get("session_id") or ""))
@@ -211,9 +213,8 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
                     "name": str((run or {}).get("name") or sid.split("-")[0]),
                     "task": redact(str(s.get("task") or ""))[:200], "reason": redact(reason)[:200],
                     "text": text[-cfg["text_cap"]:] if cut else text, "truncated": cut, "running": run is not None,
-                    "tty": (run or {}).get("tty") or None,
-                    "resume": None if run is not None else (f"cd {shlex.quote(cwd)} && " if cwd else "")
-                    + f"claude --resume {sid}"})
+                    "tty": (run or {}).get("tty") or None, "cwd": cwd,
+                    "resume": None if run is not None else f"/resume {sid}"})
     return sorted(out, key=lambda c: (ORDER[c["wait"]], _epoch(c["at"])))
 
 

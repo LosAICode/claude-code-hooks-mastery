@@ -279,9 +279,11 @@ def test_a_gone_process_gets_the_resume_line():
     sid = "abcd1234-0000-0000-0000-000000000002"
     (c,) = hands([hand(sid)])
     assert (c["running"], c["tty"], c["name"]) == (False, None, "abcd1234")
-    assert c["resume"] == f"cd /opt/hooks && claude --resume {sid}"
+    # the owner pastes it into the Claude Code session they are already in (owner 11-28), so no shell line; the
+    # folder it started in is shown beside it
+    assert (c["resume"], c["cwd"]) == (f"/resume {sid}", "/opt/hooks")
     (c,) = hands([hand(sid, cwd=None)])
-    assert c["resume"] == f"claude --resume {sid}"
+    assert (c["resume"], c["cwd"]) == (f"/resume {sid}", "")
 
 
 def test_a_hung_up_session_that_still_holds_an_open_prompt_gets_a_lost_card():
@@ -292,7 +294,7 @@ def test_a_hung_up_session_that_still_holds_an_open_prompt_gets_a_lost_card():
     # Security-I while its tracker still said HF7, done)
     assert (c["running"], c["tty"], c["at"], c["ref"], c["title"]) == (False, None, iso(T - 20 * 60), "ops/CC98",
                                                                        "The held one")
-    assert c["resume"] == "cd /opt/hooks && claude --resume hung" and "hung up" in c["reason"]
+    assert c["resume"] == "/resume hung" and c["cwd"] == "/opt/hooks" and "hung up" in c["reason"]
     assert c["text"] == "Which one?"
 
 
@@ -466,10 +468,10 @@ def test_dry_run_lists_the_hand_sessions_waiting_on_the_owner(sbox, tmp_path, ca
     out = capsys.readouterr().out
     head, rest = out.split("Hand sessions waiting on you (3")[1].split("\n", 1)
     first, second, third = rest.splitlines()[:3]
-    assert "eeee5555" in first and "permission" in first and "running" in first and "--resume" not in first
+    assert "eeee5555" in first and "permission" in first and "running" in first and "/resume" not in first
     assert "cdcd8888" in second and "lost" in second and "ops/CC98" in second
-    assert f"cd /opt/h && claude --resume {hung}" in second
-    assert "ffff6666" in third and f"cd /opt/h && claude --resume {gone}" in third
+    assert f"/resume {hung} (started in /opt/h)" in second and "claude --resume" not in out
+    assert "ffff6666" in third and f"/resume {gone} (started in /opt/h)" in third
     assert "abab7777" not in out
 
 
