@@ -58,7 +58,7 @@ def test_starts_in_next_order_up_to_the_cap():
     a = out["actions"][0]
     assert a["argv"][1:7] == ["--bg", "-n", "cc-ops-CC1", "--model", "claude-fable-5-2", "--permission-mode"]
     assert a["argv"][7] == "plan" and a["argv"][-1] == "run /r/docs/Prompts/ops/Ops-CC1-X.md"
-    assert a["env"] == {"CC_CONDUCTOR": "1"}
+    assert a["env"] == {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC1"}  # `cc ask` works before any claim
     assert set(out["state"]["sessions"]) == {"ops/CC1", "ops/CC2"}
 
 
@@ -449,3 +449,16 @@ def test_stop_uses_the_short_id_claude_stop_accepts():
     out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", sid, "idle")], status={"ops/CC9": "on-main"}))
     assert [a["argv"][1:] for a in out["actions"]] == [["stop", "40cb2224"]]
     assert pcd.short_id(sid) == "40cb2224" and pcd.short_id("s9") == "s9"
+
+
+def test_a_resumed_copy_gets_its_prompt_in_the_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_TRACKER_DIR", str(tmp_path))
+    pa.add("ops/CC9", "s9", "plan", text="p", now=T - 60)
+    (row,) = pa.load()
+    pa.answer(row["id"], "", "approve", now=T - 30)
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "waiting")], status={"ops/CC9": "running"},
+                             asks=pa.load()))
+    seen = []
+    pcd.apply(out, lambda argv, env: seen.append((argv[1], env)) or (0, ""), T, lambda ref, sid: 0)
+    assert ("--bg", {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC9"}) in seen

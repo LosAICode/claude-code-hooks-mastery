@@ -3326,11 +3326,18 @@ def inbox_mine(args: argparse.Namespace) -> int:
 
 def cmd_ask(view: View, args: argparse.Namespace) -> int:
     """CC59: record what this session needs from the owner (``prompt_asks``); the prompt and session come from this
-    session's claim. A coordinator-launched session (``CC_CONDUCTOR=1``) then ends its turn (README, Start)."""
+    session's claim (a conductor session with no claim yet: ``CC_CONDUCTOR_PROMPT``, CC61). A coordinator-launched session (``CC_CONDUCTOR=1``) then ends its turn (README, Start)."""
     import prompt_asks as pa
 
     sid = own_sid()
     mine = session_prompts(view, sid)
+    given = os.environ.get("CC_CONDUCTOR_PROMPT") if os.environ.get("CC_CONDUCTOR") == "1" else None
+    if not mine and given:  # CC61: a conductor session before its claim (a resumed copy has a new id)
+        try:
+            mine = [find_prompt(view, given)]
+        except LookupError as e:
+            print(f"ask: CC_CONDUCTOR_PROMPT {given}: {e}", file=sys.stderr)
+            return 2
     if len(mine) != 1:
         print("ask: this session holds no prompt: claim one (`run <path>`) first" if not mine else
               "ask: this session holds " + ", ".join(ref_of(q) for q in mine) + ": set all but one back first",
