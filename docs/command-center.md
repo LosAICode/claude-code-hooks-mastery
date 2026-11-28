@@ -1375,3 +1375,27 @@ Owner 11-27: "any features should be built internally first and then to Control 
 
 Tests: `tests/test_cc_doctor.py` (a temp copy of this repo with its own HOME, config and project; never the live
 config).
+
+## Owner asks from background sessions (CC59, 2026-11-27)
+
+Part 1 of the coordinator (`docs/superpowers/specs/2026-11-27-coordinator-design.md`). A session the coordinator
+launches (`CC_CONDUCTOR=1`) cannot stop at a dialog, so it records what it needs from the owner and ends its turn
+(the README's Start rule; hand-run sessions are unchanged).
+
+- **`command_center.py ask <plan|question|cost|review> (--text T | --file F) [--cost N]`**: the prompt and session
+  come from this session's claim (no claim, or two, is refused with exit 2); `cost` needs `--cost` (credits); a
+  `--file` must exist and is stored as an absolute path. Prints `written: ask <id> <module/ID> <kind>`.
+- **`command_center.py asks [--open] [--json]`**: every ask, oldest first, `open` or `<answer kind>: <answer>`.
+- **Store** (`scripts/prompt_asks.py`, the `prompt_inbox.py` pattern): `<tracker>/asks.jsonl`, fcntl lock, tmp +
+  replace, a reader that never raises (a torn line is skipped). Row: `id, at, prompt, session_id, kind, text, file,
+  cost_credits, answer, answer_kind (approve|change|hold), answered_at, applied_at`. Asks are keyed by the prompt,
+  not the session: approving a plan resumes into a copy with a new session id (CC58). Nothing is pruned.
+- **No command answers an ask.** A page answer is not an owner quote (CC42 is unchanged) and no session clears its
+  own review gate; `prompt_asks.answer()` is the coordinator page's helper (CC61) and the tests'.
+- **Review pending (deploy-ready).** Owner 11-27: sign-off comes before shipping. For each prompt the plan would ship
+  (on main, units waiting), its NEWEST review ask decides: unanswered → `WAIT: <module/ID> review pending (asked
+  HH:MM)`; answered `change` → `WAIT: <module/ID> review: changes asked` (the session re-asks, a newer row); `approve`
+  clears it. A prompt that ships nothing never WAITs. It is not an owner hold (`hold`/`unhold` never see it) and not
+  in the deploy windows' retryable set: a window WAITs on it, as on a hold.
+
+Tests: `tests/test_prompt_asks.py`.

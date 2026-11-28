@@ -469,13 +469,28 @@ def holds(view: Any, plan: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def reviews(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """CC59: one WAIT per prompt the plan would ship whose newest review ask is not approved (owner 11-27: sign-off
+    comes before shipping). Not a hold: the coordinator page answers it, ``hold``/``unhold`` never see it."""
+    import prompt_asks as pa
+
+    refs = [f"{e['module']}/{e['id'] or e['name']}" for e in plan.get("prompts") or [] if e.get("waits")]
+    out = []
+    for ref, ask in pa.review_pending(refs).items():
+        if ask.get("answer_kind") == "change":
+            out.append(_check(f"{ref} review: changes asked", False, str(ask.get("answer") or "")[:80]))
+        else:
+            out.append(_check(f"{ref} review pending (asked {str(ask.get('at') or '')[11:16]})", False))
+    return out
+
+
 def ready(view: Any, umap: dict[str, Any], plan: dict[str, Any], prod: list[str] | None,
           run: Any = subprocess.run, meminfo: str | None = None, also: list[str] | None = None) -> list[dict[str, Any]]:
     """[{name, ok, detail}]: the guards, then the ready checks the map turns on. ``also``: sessions whose landings
     don't count (the request being answered)."""
     opt = options(umap)
     repo = str(view.spec["repo"])
-    out = guards(umap, plan, run) + holds(view, plan)
+    out = guards(umap, plan, run) + holds(view, plan) + reviews(plan)
     if opt.get("min_available_mb"):
         out.append(memory(int(opt["min_available_mb"]), meminfo))
     out.append(locks([str(f) for f in opt.get("locks") or []], run))
