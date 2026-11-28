@@ -517,16 +517,32 @@ def test_add_refuses_a_closed_prompt(cbox, tmp_path, capsys):
     assert "done" in capsys.readouterr().err and "only" not in conduct_cfg(tmp_path)
 
 
-def test_remove_refuses_to_empty_the_queue_without_open(cbox, tmp_path, capsys):
+def test_remove_of_the_last_ref_closes_the_queue_and_open_opens_it(cbox, tmp_path, capsys):
+    """CC66: emptying the queue never turns into "anything in cc next": the last remove closes it (``["none"]``)."""
     write_prompt(cbox, "ops/Ops-CC97-Z.md", {"id": "CC97", "status": "pending"})
     assert run("conduct", "add", "ops/CC99") == 0 and run("conduct", "add", "ops/CC97") == 0
     assert run("conduct", "remove", "ops/CC97") == 0 and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
     assert run("conduct", "remove", "ops/CC97") == 1  # not queued
     capsys.readouterr()
-    assert run("conduct", "remove", "ops/CC99") == 1
-    assert "--open" in capsys.readouterr().err and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]
+    assert run("conduct", "remove", "ops/CC99") == 0 and conduct_cfg(tmp_path)["only"] == ["none"]
+    assert "closed (nothing starts)" in capsys.readouterr().out
+    assert run("conduct", "add", "ops/CC99") == 0 and conduct_cfg(tmp_path)["only"] == ["ops/CC99"]  # sentinel dropped
+    capsys.readouterr()
     assert run("conduct", "remove", "ops/CC99", "--open") == 0 and conduct_cfg(tmp_path)["only"] == []
     assert "open: anything in cc next" in capsys.readouterr().out
+
+
+def test_close_starts_nothing(cbox, tmp_path, capsys):
+    """CC66 ``conduct close``: ``only = ["none"]``; ``--queue`` and the tick say so, and a tick starts nothing."""
+    assert run("conduct", "close") == 0 and conduct_cfg(tmp_path)["only"] == ["none"]
+    capsys.readouterr()
+    assert run("conduct", "--queue") == 0
+    assert "queue: closed (nothing starts)" in capsys.readouterr().out
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "queue: closed (nothing starts)" in out.splitlines()[0] and "not in `only`" in out
+    assert run("conduct") == 0 and argv_lines(tmp_path) == []
+    assert run("conduct", "add", "none") == 1 and conduct_cfg(tmp_path)["only"] == ["none"]  # never a prompt
 
 
 def test_add_and_remove_write_only_the_queue(cbox, tmp_path):
@@ -537,6 +553,9 @@ def test_add_and_remove_write_only_the_queue(cbox, tmp_path):
     assert run("conduct", "remove", "ops/CC99", "--open") == 0
     after = json.loads((tmp_path / "config.json").read_text())
     assert after["prompts"]["conduct"].pop("only") == [] and after == before
+    assert run("conduct", "close") == 0
+    after = json.loads((tmp_path / "config.json").read_text())
+    assert after["prompts"]["conduct"].pop("only") == ["none"] and after == before
 
 
 def test_queue_prints_the_refs_or_open_and_marks_a_finished_one(cbox, tmp_path, capsys):

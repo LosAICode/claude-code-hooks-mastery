@@ -226,7 +226,8 @@ def test_ingest_applies_each_page_start_once(tmp_path):
     s = st(running={"n": 7, "at": T - 60})
     started = []
 
-    def start(ref):
+    def start(op, ref):
+        assert op == "start"
         if ref == "ops/CC404":
             raise LookupError("no prompt matches 'ops/CC404'")
         started.append(ref)
@@ -247,6 +248,37 @@ def test_ingest_applies_each_page_start_once(tmp_path):
     ps.out_path(c, 8).write_text(json.dumps({"answers": {}, "starts": starts}))
     ps.ingest(c, s, T, None, set(), None, start)
     assert started == ["ops/CC1", "ops/CC2", "ops/CC3"] and s["start_applied_at"] == "2026-10-30T16:01:00-04:00"
+
+
+def test_ingest_folds_each_ref_to_its_newest_press(tmp_path):
+    """CC66: a Start then a newer Cancel for one ref cancel out (never queued); remove, close and open are applied
+    once each, oldest first, on the one ``start_applied_at`` mark; each applied op is a message."""
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 7, "at": T - 60})
+    ops = []
+
+    def queue_op(op, ref):
+        ops.append((op, ref))
+        return f"{op} {ref} done"
+
+    starts = {"a": {"ref": "ops/CC1", "at": "2026-10-30T15:57:00-04:00"},  # a CC64 doc: no op = start
+              "a2": {"ref": "ops/CC1", "at": "2026-10-30T15:58:00-04:00", "op": "cancel"},
+              "b": {"ref": "ops/CC2", "at": "2026-10-30T15:59:00-04:00", "op": "remove"},
+              "_queue": {"ref": "_queue", "at": "2026-10-30T16:00:00-04:00", "op": "close"},
+              "x": {"ref": "ops/CC3", "at": "2026-10-30T16:00:30-04:00", "op": "explode"}}
+    ps.out_path(c, 7).write_text(json.dumps({"answers": {}, "starts": starts}))
+    msgs = ps.ingest(c, s, T, None, set(), None, queue_op)
+    assert ops == [("cancel", "ops/CC1"), ("remove", "ops/CC2"), ("close", "_queue")]  # never ("start", "ops/CC1")
+    assert s["start_applied_at"] == "2026-10-30T16:00:00-04:00"
+    assert any(m.startswith("cancel from the page") and "cancel ops/CC1 done" in m for m in msgs)
+    assert any(m.startswith("remove from the page") for m in msgs) and any(m.startswith("close from the page") for m in msgs)
+    # read again: nothing twice; a newer open is applied
+    starts["_queue"] = {"ref": "_queue", "at": "2026-10-30T16:02:00-04:00", "op": "open"}
+    s["running"] = {"n": 8, "at": T}
+    ps.out_path(c, 8).write_text(json.dumps({"answers": {}, "starts": starts}))
+    ps.ingest(c, s, T, None, set(), None, queue_op)
+    assert ops[3:] == [("open", "_queue")] and s["start_applied_at"] == "2026-10-30T16:02:00-04:00"
 
 
 def test_load_state_has_no_start_applied_yet(tmp_path):
@@ -564,3 +596,35 @@ def test_a_start_on_the_page_queues_the_prompt_and_the_same_tick_starts_it(sbox,
     assert sync_state(tmp_path)["start_applied_at"] == NOW
     assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC98" in x]  # cap 1: CC99 still works
     assert payload(tmp_path, 2)["board"]["start_applied_at"] == NOW
+
+
+def test_cancel_and_remove_on_the_page_take_a_prompt_out_and_the_last_closes_the_queue(sbox, tmp_path, capsys):
+    """CC66: a Cancel before any sync never queues; a Remove of a queued prompt takes it off; the last one closes the
+    queue (``["none"]``, the board says ``queue_closed``) and nothing starts."""
+    write_prompt(sbox, "ops/Ops-CC98-Y.md", {"id": "CC98", "status": "pending", "cost": "0 credits"})
+    assert run("conduct", "add", "ops/CC99") == 0
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"]["cap"] = 0  # nothing launches: only the queue is under test
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    assert run("conduct") == 0  # pushes sync 1
+    later = "2026-10-30T16:05:00-04:00"
+    (tmp_path / "sync" / "out-1.json").write_text(json.dumps(
+        {"answers": {}, "starts": {"ops_CC98": {"ref": "ops/CC98", "at": later, "op": "cancel"}}}))
+    capsys.readouterr()
+    assert run("conduct") == 0
+    out = capsys.readouterr().out
+    assert "cancel from the page" in out and "never queued" in out
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["only"] == ["ops/CC99"]
+    n = sync_state(tmp_path)["running"]["n"]
+    later2 = "2026-10-30T16:06:00-04:00"
+    (tmp_path / "sync" / f"out-{n}.json").write_text(json.dumps(
+        {"answers": {}, "starts": {"ops_CC98": {"ref": "ops/CC98", "at": later, "op": "cancel"},
+                                   "ops_CC99": {"ref": "ops/CC99", "at": later2, "op": "remove"}}}))
+    capsys.readouterr()
+    assert run("conduct") == 0
+    out = capsys.readouterr().out
+    assert "remove from the page" in out and "closed (nothing starts)" in out
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["only"] == ["none"]
+    b = payload(tmp_path, sync_state(tmp_path)["running"]["n"])["board"]
+    assert b["queue_closed"] is True and b["queue"] == [] and b["start_applied_at"] == later2
+    assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC9" in x]
