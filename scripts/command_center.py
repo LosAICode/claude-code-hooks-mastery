@@ -2205,6 +2205,12 @@ def cmd_where(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def session_prompts(view: View, sid: str | None) -> list[pc.Prompt]:
+    """The open prompts ``sid`` (or a prefix of it) holds."""
+    return [q for q in view.prompts if sid and str(q.meta.get("session_id") or "").startswith(sid)
+            and q.status not in pc.CLOSED]
+
+
 def cmd_sbx_path(view: View, args: argparse.Namespace) -> int:
     """CC14 Do 3: the next free ``/var/tmp/sbx-<module>-<ID>-<n>`` for a frozen sandbox copy of the session's prompt
     (or of ``ref``). Named after the prompt, ``set … done`` removes what is left; run_sandboxed_tests.sh removes it when
@@ -2219,8 +2225,7 @@ def cmd_sbx_path(view: View, args: argparse.Namespace) -> int:
             return 2
     else:
         sid = args.session or os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
-        mine = [q for q in view.prompts if sid and str(q.meta.get("session_id") or "").startswith(sid)
-                and q.status not in pc.CLOSED]
+        mine = session_prompts(view, sid)
         if len(mine) != 1:
             print("no prompt held by this session: pass module/ID (or --session <id>)" if not mine else
                   "this session holds " + ", ".join(f"{q.module}/{q.id}" for q in mine) + ": pass module/ID",
@@ -3316,6 +3321,54 @@ def inbox_mine(args: argparse.Namespace) -> int:
         if not rows:
             print("  none")
     pin.mark_read(sid, [r["id"] for r in rows if not r.get("read_at")])
+    return 0
+
+
+def cmd_ask(view: View, args: argparse.Namespace) -> int:
+    """CC59: record what this session needs from the owner (``prompt_asks``); the prompt and session come from this
+    session's claim. A coordinator-launched session (``CC_CONDUCTOR=1``) then ends its turn (README, Start)."""
+    import prompt_asks as pa
+
+    sid = own_sid()
+    mine = session_prompts(view, sid)
+    if len(mine) != 1:
+        print("ask: this session holds no prompt: claim one (`run <path>`) first" if not mine else
+              "ask: this session holds " + ", ".join(ref_of(q) for q in mine) + ": set all but one back first",
+              file=sys.stderr)
+        return 2
+    if not args.text and not args.file:
+        print("ask: give --text or --file", file=sys.stderr)
+        return 2
+    if args.kind == "cost" and args.cost is None:
+        print("ask cost: give --cost <credits>", file=sys.stderr)
+        return 2
+    path = os.path.abspath(args.file) if args.file else None
+    if path and not os.path.isfile(path):
+        print(f"ask: no such file: {path}", file=sys.stderr)
+        return 2
+    row = pa.add(ref_of(mine[0]), sid, args.kind, text=args.text, file=path, cost=args.cost, now=view.now)
+    print(f"written: ask {row['id']} {row['prompt']} {row['kind']}", flush=True)
+    print("end your turn: the owner answers on the coordinator page")
+    return 0
+
+
+def ask_line(r: dict[str, Any]) -> str:
+    cost = f" {r['cost_credits']:g} cr" if isinstance(r.get("cost_credits"), (int, float)) else ""
+    what = r.get("text") or r.get("file") or ""
+    state = f"{r['answer_kind']}: {r.get('answer') or ''}".rstrip(": ") if r.get("answer_kind") else "open"
+    return f"  {r['id']} {str(r.get('at') or '')[11:16]} {r.get('prompt')} {r.get('kind')}{cost} {what} · {state}"
+
+
+def cmd_asks(view: View, args: argparse.Namespace) -> int:
+    """CC59: the asks background sessions recorded, oldest first (``--open``: the unanswered ones)."""
+    import prompt_asks as pa
+
+    rows = pa.open_asks() if args.open else pa.load()
+    if args.json:
+        print(json.dumps({"now": _iso(view.now), "asks": rows}, indent=1, default=str))
+        return 0
+    print(f"Asks · {len(rows)} {'open' if args.open else 'in all'}, oldest first")
+    print("\n".join(ask_line(r) for r in rows) if rows else "  none")
     return 0
 
 
@@ -4779,6 +4832,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     dr_.add_argument("--json", action="store_true")
     dr_.add_argument("--online", action="store_true", help="also check GitHub (`issues`)")
     sub.add_parser("slots", help="CCLOAD: slot holders and waiters, load, memory pressure, swap (slots.py status)")
+    ak = sub.add_parser("ask", help="CC59: record what this session needs from the owner (plan, question, cost, "
+                                    "review), then end the turn")
+    ak.add_argument("kind", choices=["plan", "question", "cost", "review"])
+    ak.add_argument("--text", help="the ask in words")
+    ak.add_argument("--file", help="a file that holds it (a plan, a proof report)")
+    ak.add_argument("--cost", type=float, help="credits it would spend (required for cost)")
+    aks = sub.add_parser("asks", help="CC59: the asks background sessions recorded, oldest first")
+    aks.add_argument("--open", action="store_true", help="only the unanswered ones")
+    aks.add_argument("--json", action="store_true")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
@@ -5038,6 +5100,10 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_deploy_check(view, args)
     if args.cmd == "inbox":
         return cmd_inbox(view, args)
+    if args.cmd == "ask":
+        return cmd_ask(view, args)
+    if args.cmd == "asks":
+        return cmd_asks(view, args)
     if args.cmd == "deploy-plan":
         return cmd_deploy_plan(view, args)
     if args.cmd == "deploy-ready":
