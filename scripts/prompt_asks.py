@@ -111,6 +111,20 @@ def answer(ask_id: str, text: str, answer_kind: str, now: float | None = None) -
     return hit[0]
 
 
+def mark_applied(ask_id: str, now: float | None = None) -> bool:
+    """CC60: the conductor resumed the session with this ask's answer. Check-and-set under the lock: True the first
+    time, False when it was already applied (or there is no such ask), so an answer is applied exactly once."""
+    now = time.time() if now is None else now
+    with _locked() as path:
+        rows = _read(path)
+        hit = [r for r in rows if r["id"] == ask_id]
+        if not hit or hit[0].get("applied_at"):
+            return False
+        hit[0]["applied_at"] = _iso(now)
+        _write(path, rows)
+    return True
+
+
 def review_pending(prompts: Iterable[str]) -> dict[str, dict[str, Any]]:
     """{prompt: its newest review ask} for each of ``prompts`` whose newest review is not approved (unanswered, or
     answered ``change``/``hold``: a re-ask is a newer row and replaces it)."""

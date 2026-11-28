@@ -114,6 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1399,3 +1400,55 @@ launches (`CC_CONDUCTOR=1`) cannot stop at a dialog, so it records what it needs
   in the deploy windows' retryable set: a window WAITs on it, as on a hold.
 
 Tests: `tests/test_prompt_asks.py`.
+
+## The conductor: prompts start themselves (CC60, 2026-11-27)
+
+Part 2 of the coordinator (`docs/superpowers/specs/2026-11-27-coordinator-design.md`). Each prompt gets a brand-new
+background session that only ever works on that prompt; the owner answers its asks (CC59) and the conductor carries
+the answer back. **Off until CC61** (page + sync) turns it on with cap 1.
+
+- **`command_center.py conduct`**: one tick, under a non-blocking lock (`<tracker>/conductor.lock`: a second tick
+  prints "another tick is running" and does nothing). State: `<tracker>/conductor.json`, one entry per prompt it
+  launched (name `cc-<module>-<ID>`, session id, stage plan|build, state working|waiting_owner|parked, the ids a
+  resume retired). Session states come from `claude agents --json --all`.
+  - **Answered ask, not yet applied** → `prompt_asks.mark_applied` (check-and-set: exactly once), `claude stop
+    <sid>`, then `claude --bg --resume <sid> -n <name> --model M --permission-mode P --settings <conductor settings>
+    "<text>"`. Plan approved → build stage, `claude-opus-5-5`, `dontAsk` (owner 11-27), text `Approved. Go ahead.`;
+    plan change → plan stage again (Fable, plan mode) with the owner's words; any other answer → the same stage with
+    the answer's text; `hold` → parked (no resume, the session is stopped). A failed resume becomes a question ask.
+  - **The copy.** A resume with new flags starts a COPY with a new session id (CC58). The next tick finds it by name
+    (newest row not retired) and re-claims the prompt for it (`claim <ref> --session <new>`): its first message is no
+    `run` line, so the hook does not claim.
+  - **Open ask** → waiting on the owner: does not count toward the cap.
+  - **Busy past its stage limit** (`stage_minutes`, default plan 45 / build 180) → one `question` ask `stalled: …`
+    per stage. **Ended its turn with no ask** and the prompt not finished → `stalled: …` (the page offers Retry /
+    Park). **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else
+    a question naming what it waits for.
+  - **Finished** (on-main, deployed, done, skipped, superseded, blocked) with no ask left → `claude stop`, entry
+    dropped (one task per session). An ask comes first: a review asked at on-main is answered into the session.
+  - **Starts** while working < `cap` (default 4), `slots.guard_reason()` is None and the week's pace
+    (`usage_cache.summary`'s `pct`) is under `pace_stop_pct` (80; no usage data = no start). Order and rules are
+    `prompt_plan.next_prompts(view, umap, parallel=True)`, the `cc next --parallel` list (deps, project holds,
+    run-last, overlaps, live holders); it also skips `needs_owner` prompts and any it already tracks (parked ones
+    too). Launch: `CC_CONDUCTOR=1 claude --bg -n cc-<module>-<ID> --model claude-fable-5-2 --permission-mode plan
+    --settings .claude/conductor-settings.json "run <full path>"`, from `/opt/claude-code-hooks-mastery` (`--bg` needs
+    a trusted directory). The session claims itself (the `run` hook), plans, and stops at its plan dialog. A failed
+    launch is not tracked and the tick exits 1.
+- **`conduct --dry-run`**: the same decisions printed (Sessions, Next with start/skip and why, Actions), none run,
+  state not written; the only command it runs is `claude agents --json`. It ignores the switch and says so when off.
+- **`conduct on|off`**: writes `prompts.conduct.enabled` in the tracker config, the only key it changes (locked,
+  tmp + replace). Off: a tick reports and does nothing.
+- **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (80), `stage_minutes`,
+  `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
+  `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
+  set it for cron, whose PATH is short).
+- **`.claude/conductor-settings.json`**: `env.CC_CONDUCTOR=1` (in case `--bg` does not pass the environment), an
+  allow-list seeded from the sessions' commands in the week to 11-27, and a deny list: the owner-quote commands
+  (`hold`, `unhold`, `deploy-run`, `requests … --close`, `proofs --legacy … --close`, `park --archive`), every
+  `systemctl` start/stop/restart/reload/kill, `restart_web.sh`, `deploy_windows.py run`, `Skill(deploy)` and
+  `AskUserQuestion` (a conductor session asks with `cc ask`). Deny beats allow in every mode. **Limit:** a restart
+  hidden in `python3 -c` or a heredoc is not matched by a rule; the restart hooks still guard it.
+- **Cron (written, NOT installed; CC61 installs it):**
+  `*/2 * * * * cd /opt/claude-code-hooks-mastery && flock -n /run/lock/cc-conduct.lock python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
+
+Tests: `tests/test_conduct.py` (a fake `claude` under /dev/shm logs argv and serves `agents --json`; fixed clock).

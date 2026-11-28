@@ -1,0 +1,433 @@
+"""CC60: ``cc conduct``, the tick that starts prompts in background sessions and resumes them on the owner's answer.
+
+Nothing real launches: ``claude`` is a fake script first on PATH that logs its argv (and CC_CONDUCTOR) and serves
+``agents --json`` from a file. ``decide`` tests feed plain dicts with a fixed clock; the CLI tests reuse the CC9 box
+(fakes under /dev/shm: /tmp is noexec)."""
+# ruff: noqa: F811  (the tests take fixtures imported by name)
+import fcntl
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+try:
+    import prompt_conduct as pcd
+except ImportError:  # before CC60: the tests fail one by one, not at collection
+    pcd = None
+import prompt_asks as pa
+from test_command_center_cc9 import NOW, box, fakebin, run, write_prompt  # noqa: F401
+from test_prompt_join import session, write_sessions
+
+T = datetime.fromisoformat(NOW).timestamp()
+REPO = Path(__file__).resolve().parents[1]
+
+
+# --- decide(): pure ----------------------------------------------------------------------------------------------
+
+def cand(n, needs_owner=""):
+    return {"ref": f"ops/CC{n}", "path": f"/r/docs/Prompts/ops/Ops-CC{n}-X.md", "needs_owner": needs_owner}
+
+
+def entry(ref, sid, state="working", stage="plan", at=T - 60, **kw):
+    return {"ref": ref, "name": pcd.session_name(ref), "sid": sid, "stage": stage, "state": state,
+            "launched_at": at, "stage_at": at, "retired": [], **kw}
+
+
+def agent(name, sid, status="busy", started=T - 60, **kw):
+    return {"pid": 1, "kind": "background", "sessionId": sid, "name": name, "status": status,
+            "startedAt": int(started * 1000), **kw}
+
+
+def inp(**over):
+    base = {"now": T, "cfg": pcd.config({"conduct": {"enabled": True}}), "agents": [], "asks": [], "status": {},
+            "holder": {}, "live": set(), "candidates": [], "guard": None, "pace": 10.0, "plan_files": {}}
+    return {**base, **over}
+
+
+def launched(out):
+    return [a["ref"] for a in out["actions"] if a["do"] == "launch"]
+
+
+def test_starts_in_next_order_up_to_the_cap():
+    out = pcd.decide({}, inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 2}}),
+                             candidates=[cand(1), cand(2), cand(3)]))
+    assert launched(out) == ["ops/CC1", "ops/CC2"]
+    assert any("cap 2" in r["why"] for r in out["next"] if r["ref"] == "ops/CC3")
+    a = out["actions"][0]
+    assert a["argv"][1:7] == ["--bg", "-n", "cc-ops-CC1", "--model", "claude-fable-5-2", "--permission-mode"]
+    assert a["argv"][7] == "plan" and a["argv"][-1] == "run /r/docs/Prompts/ops/Ops-CC1-X.md"
+    assert a["env"] == {"CC_CONDUCTOR": "1"}
+    assert set(out["state"]["sessions"]) == {"ops/CC1", "ops/CC2"}
+
+
+def test_a_working_session_counts_toward_the_cap():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 2}}),
+                             agents=[agent("cc-ops-CC9", "s9")], status={"ops/CC9": "running"},
+                             candidates=[cand(1), cand(2)]))
+    assert launched(out) == ["ops/CC1"]
+
+
+def test_sessions_waiting_on_the_owner_do_not_count():
+    st = {"sessions": {f"ops/CC{n}": entry(f"ops/CC{n}", f"s{n}") for n in (8, 9)}}
+    asks = [{"id": f"a{n}", "at": "2026-10-30T15:59:30+00:00", "prompt": f"ops/CC{n}", "session_id": f"s{n}",
+             "kind": "plan", "answer_kind": None, "applied_at": None} for n in (8, 9)]
+    out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 2}}), asks=asks,
+                             agents=[agent("cc-ops-CC8", "s8", "idle"), agent("cc-ops-CC9", "s9", "idle")],
+                             status={"ops/CC8": "running", "ops/CC9": "running"}, candidates=[cand(1), cand(2)]))
+    assert launched(out) == ["ops/CC1", "ops/CC2"]
+    assert {r["ref"]: r["state"] for r in out["rows"]} == {"ops/CC8": "waiting_owner", "ops/CC9": "waiting_owner"}
+
+
+@pytest.mark.parametrize("pace,why", [(80.0, "pace 80% of the week"), (91.5, "pace 92% of the week"),
+                                      (None, "no usage data")])
+def test_pace_at_80_percent_or_unknown_stops_new_starts(pace, why):
+    out = pcd.decide({}, inp(pace=pace, candidates=[cand(1)]))
+    assert launched(out) == [] and any(why in s for s in out["stops"])
+
+
+def test_low_memory_stops_new_starts():
+    out = pcd.decide({}, inp(guard="MemAvailable 1.20 GB < 1.5 GB", candidates=[cand(1)]))
+    assert launched(out) == [] and any("MemAvailable" in s for s in out["stops"])
+
+
+def test_needs_owner_tracked_and_held_by_a_live_session_are_skipped():
+    st = {"sessions": {"ops/CC2": entry("ops/CC2", "s2", state="parked")}}
+    out = pcd.decide(st, inp(candidates=[cand(1, needs_owner="yes: pick a tier"), cand(2), cand(3), cand(4)],
+                             holder={"ops/CC3": "live-sid"}, live={"live-sid"}))
+    assert launched(out) == ["ops/CC4"]
+    why = {r["ref"]: r["why"] for r in out["next"]}
+    assert "needs owner" in why["ops/CC1"] and "parked" in why["ops/CC2"] and "held by live" in why["ops/CC3"]
+
+
+def test_off_decides_nothing():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": False}}), candidates=[cand(1)],
+                             agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "running"}))
+    assert out["actions"] == [] and out["state"] == st
+    assert any("conduct is off" in s for s in out["stops"])
+
+
+def test_a_plan_at_its_dialog_becomes_a_plan_ask_once():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    common = {"agents": [agent("cc-ops-CC9", "s9", "waiting", waitingFor="plan approval")],
+              "status": {"ops/CC9": "running"}, "plan_files": {"s9": "/p/plan-s9.md"}}
+    out = pcd.decide(st, inp(**common))
+    asks = [a for a in out["actions"] if a["do"] == "ask"]
+    assert [(a["kind"], a["file"]) for a in asks] == [("plan", "/p/plan-s9.md")]
+    # next tick: the ask is in the store, open → waiting on the owner, nothing new
+    row = {"id": "x1", "at": "2026-10-30T16:00:00+00:00", "prompt": "ops/CC9", "session_id": "s9", "kind": "plan",
+           "answer_kind": None, "applied_at": None}
+    again = pcd.decide(out["state"], inp(**common, asks=[row]))
+    assert [a for a in again["actions"] if a["do"] == "ask"] == []
+    assert again["rows"][0]["state"] == "waiting_owner"
+
+
+def test_a_session_waiting_on_anything_else_asks_a_question():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "waiting", waitingFor="permission prompt")],
+                             status={"ops/CC9": "running"}))
+    asks = [a for a in out["actions"] if a["do"] == "ask"]
+    assert [a["kind"] for a in asks] == ["question"] and "permission prompt" in asks[0]["text"]
+
+
+def test_busy_past_its_stage_limit_is_stalled_once():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", at=T - 46 * 60)}}
+    common = {"agents": [agent("cc-ops-CC9", "s9", "busy")], "status": {"ops/CC9": "running"}}
+    out = pcd.decide(st, inp(**common))
+    asks = [a for a in out["actions"] if a["do"] == "ask"]
+    assert len(asks) == 1 and asks[0]["kind"] == "question" and asks[0]["text"].startswith("stalled:")
+    assert "46 min" in asks[0]["text"]
+    assert pcd.decide(out["state"], inp(**common))["actions"] == []  # marked: not asked again this stage
+    # a build stage gets longer
+    st2 = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build", at=T - 46 * 60)}}
+    assert pcd.decide(st2, inp(**common))["actions"] == []
+
+
+def test_ended_with_no_ask_and_no_finish_is_stalled():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "running"}))
+    asks = [a for a in out["actions"] if a["do"] == "ask"]
+    assert len(asks) == 1 and asks[0]["text"].startswith("stalled:") and "running" in asks[0]["text"]
+
+
+def test_a_finished_prompt_stops_its_session_and_is_dropped():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "on-main"}))
+    assert [(a["do"], a.get("sid")) for a in out["actions"]] == [("stop", "s9")]
+    assert out["state"]["sessions"] == {}
+
+
+def test_a_new_launch_not_listed_yet_is_still_starting():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", None, at=T - 30)}}
+    out = pcd.decide(st, inp(status={"ops/CC9": "pending"}))
+    assert out["actions"] == [] and out["rows"][0]["state"] == "working"
+
+
+def answered(kind, answer_kind, answer="", aid="a1"):
+    return {"id": aid, "at": "2026-10-30T15:59:00+00:00", "prompt": "ops/CC9", "session_id": "s9", "kind": kind,
+            "answer": answer, "answer_kind": answer_kind, "answered_at": "2026-10-30T15:59:30+00:00",
+            "applied_at": None}
+
+
+def test_an_approved_plan_resumes_as_build_on_opus_in_dontask():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "waiting")], status={"ops/CC9": "running"},
+                             asks=[answered("plan", "approve")]))
+    (a,) = [a for a in out["actions"] if a["do"] == "resume"]
+    assert a["ask_id"] == "a1" and a["stop"] == "s9"
+    assert a["argv"][1:4] == ["--bg", "--resume", "s9"]
+    assert ["--model", "claude-opus-5-5"] == a["argv"][6:8] and ["--permission-mode", "dontAsk"] == a["argv"][8:10]
+    assert a["argv"][-1] == "Approved. Go ahead."
+    e = out["state"]["sessions"]["ops/CC9"]
+    assert (e["stage"], e["state"], e["retired"], e["stage_at"]) == ("build", "working", ["s9"], T)
+
+
+def test_a_plan_change_stays_in_plan_mode_with_the_owners_words():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "waiting")], status={"ops/CC9": "running"},
+                             asks=[answered("plan", "change", "split step 3")]))
+    (a,) = [a for a in out["actions"] if a["do"] == "resume"]
+    assert "claude-fable-5-2" in a["argv"] and a["argv"][a["argv"].index("--permission-mode") + 1] == "plan"
+    assert a["argv"][-1] == "split step 3"
+
+
+def test_hold_parks_without_a_resume():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "running"},
+                             asks=[answered("cost", "hold")]))
+    assert [a["do"] for a in out["actions"]] == ["park"]
+    assert out["state"]["sessions"]["ops/CC9"]["state"] == "parked"
+
+
+def test_an_applied_answer_is_not_applied_again():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
+    done = {**answered("question", "approve", "use 321"), "applied_at": "2026-10-30T15:59:40+00:00"}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "busy")], status={"ops/CC9": "running"},
+                             asks=[done]))
+    assert out["actions"] == []
+
+
+def test_the_copy_is_found_by_name_and_reclaimed():
+    e = entry("ops/CC9", "s9", stage="build", retired=["s9"])
+    e["sid"] = None
+    st = {"sessions": {"ops/CC9": e}}
+    out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle", started=T - 600),
+                                     agent("cc-ops-CC9", "s10", "busy", started=T - 20)],
+                             status={"ops/CC9": "running"}, holder={"ops/CC9": "s9"}, live={"s10"}))
+    assert [(a["do"], a.get("sid")) for a in out["actions"]] == [("claim", "s10")]
+    assert out["state"]["sessions"]["ops/CC9"]["sid"] == "s10"
+
+
+# --- the store: mark_applied ---------------------------------------------------------------------------------------
+
+def test_mark_applied_is_check_and_set(tracker_env):
+    row = pa.add("ops/CC9", "s9", "plan", text="x", now=T)
+    pa.answer(row["id"], "", "approve", now=T + 1)
+    assert pa.mark_applied(row["id"], now=T + 2) is True
+    assert pa.mark_applied(row["id"], now=T + 3) is False
+    assert pa.load()[0]["applied_at"]
+    assert pa.mark_applied("nope") is False
+
+
+# --- the CLI against the CC9 box with a fake claude ------------------------------------------------------------------
+
+FAKE_CLAUDE = """#!/bin/sh
+S="$FAKE_STATE"
+printf '%s\\n' "$*" >> "$S/claude-argv"
+echo "CC_CONDUCTOR=${CC_CONDUCTOR:-}" >> "$S/claude-env"
+case "$1" in
+  agents) cat "$S/agents.json" 2>/dev/null || echo '[]' ;;
+  stop) echo "stopped $2" ;;
+  *) echo "started in the background" ;;
+esac
+"""
+
+
+@pytest.fixture
+def cbox(box, fakebin, tmp_path, monkeypatch):
+    """The CC9 box plus a pending ops/CC99, a fake claude, a usage cache at 10% and conduct on (cap 4)."""
+    (fakebin / "claude").write_text(FAKE_CLAUDE)
+    (fakebin / "claude").chmod(0o755)
+    write_prompt(box, "ops/Ops-CC99-X.md", {"id": "CC99", "status": "pending"})
+    cache = tmp_path / "usage.json"
+    cache.write_text(json.dumps({"fetched": NOW, "week_cost": 214.0}))
+    plans = tmp_path / "plans"
+    plans.mkdir()
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["usage"] = {"cache": str(cache), "dollars_per_percent": 21.4}
+    c["prompts"]["conduct"] = {"enabled": True, "cwd": str(tmp_path), "plans_dir": str(plans)}
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    return box
+
+
+def argv_lines(tmp_path):
+    f = tmp_path / "state" / "claude-argv"
+    return [x for x in f.read_text().splitlines() if not x.startswith("agents")] if f.exists() else []
+
+
+def set_agents(tmp_path, rows):
+    (tmp_path / "state" / "agents.json").write_text(json.dumps(rows))
+
+
+def conductor_state(tmp_path):
+    p = tmp_path / "tracker" / "conductor.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def test_dry_run_prints_the_next_start_and_runs_nothing(cbox, tmp_path, capsys):
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "dry run" in out and "start  ops/CC99" in out and "run " + str(cbox / "docs/Prompts/ops/Ops-CC99-X.md") in out
+    assert argv_lines(tmp_path) == [] and conductor_state(tmp_path) is None
+
+
+def test_dry_run_when_off_says_a_real_tick_would_do_nothing(cbox, tmp_path, capsys):
+    assert run("conduct", "off") == 0
+    capsys.readouterr()
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "OFF" in out and "start  ops/CC99" in out and argv_lines(tmp_path) == []
+
+
+def test_off_and_on_write_only_the_switch(cbox, tmp_path, capsys):
+    before = json.loads((tmp_path / "config.json").read_text())
+    assert run("conduct", "off") == 0
+    after = json.loads((tmp_path / "config.json").read_text())
+    assert after["prompts"]["conduct"]["enabled"] is False
+    after["prompts"]["conduct"]["enabled"] = True
+    assert after == before
+    assert run("conduct") == 0  # off: reports, launches nothing
+    assert "conduct is off" in capsys.readouterr().out and argv_lines(tmp_path) == []
+    assert run("conduct", "on") == 0
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["enabled"] is True
+
+
+def test_a_tick_launches_then_asks_the_plan_then_resumes_once_then_reclaims(cbox, tmp_path, capsys):
+    path = cbox / "docs/Prompts/ops/Ops-CC99-X.md"
+    assert run("conduct") == 0
+    (launch,) = argv_lines(tmp_path)
+    assert launch.startswith("--bg -n cc-ops-CC99 --model claude-fable-5-2 --permission-mode plan --settings ")
+    assert launch.endswith(f"conductor-settings.json run {path}")
+    assert "CC_CONDUCTOR=1" in (tmp_path / "state" / "claude-env").read_text()
+    assert conductor_state(tmp_path)["sessions"]["ops/CC99"]["state"] == "working"
+    # the session claimed itself and sits at its plan dialog
+    sid = "dddd4444-0000-0000-0000-000000000004"
+    write_prompt(cbox, "ops/Ops-CC99-X.md", {"id": "CC99", "status": "running", "session_id": sid})
+    write_sessions(tmp_path / "tracker", [session(sid, seen=1)])
+    set_agents(tmp_path, [agent("cc-ops-CC99", sid, "waiting", waitingFor="plan approval")])
+    plan = tmp_path / "plans" / f"cc99-plan-{sid}.md"
+    plan.write_text("# plan\n")
+    assert run("conduct") == 0
+    (ask,) = pa.open_asks()
+    assert (ask["prompt"], ask["kind"], ask["file"], ask["session_id"]) == ("ops/CC99", "plan", str(plan), sid)
+    assert run("conduct") == 0 and len(pa.load()) == 1  # asked once
+    # the owner approves: stop + resume as build, applied exactly once
+    pa.answer(ask["id"], "", "approve")
+    n = len(argv_lines(tmp_path))
+    assert run("conduct") == 0
+    new = argv_lines(tmp_path)[n:]
+    assert new[0] == f"stop {sid}"
+    assert re.match(rf"--bg --resume {sid} -n cc-ops-CC99 --model claude-opus-5-5 --permission-mode dontAsk "
+                    r"--settings \S+ Approved\. Go ahead\.$", new[1])
+    assert pa.load()[0]["applied_at"]
+    assert run("conduct") == 0 and argv_lines(tmp_path)[n + 2:] == []
+    # the copy shows up under the same name with a new id: the prompt is re-claimed for it
+    copy = "eeee5555-0000-0000-0000-000000000005"
+    write_sessions(tmp_path / "tracker", [session(copy, seen=1)])
+    (tmp_path / "tracker" / f"{sid}.json").unlink()
+    set_agents(tmp_path, [agent("cc-ops-CC99", copy, "busy", started=T)])
+    capsys.readouterr()
+    assert run("conduct") == 0
+    assert f"session_id: {copy}" in path.read_text()
+    assert conductor_state(tmp_path)["sessions"]["ops/CC99"]["sid"] == copy
+
+
+def test_a_failed_launch_is_not_tracked(cbox, tmp_path, fakebin, capsys):
+    (fakebin / "claude").write_text(FAKE_CLAUDE.replace('*) echo "started in the background" ;;',
+                                                        '*) echo "Workspace not trusted" >&2; exit 1 ;;'))
+    assert run("conduct") == 1
+    assert "launch ops/CC99 failed" in capsys.readouterr().err
+    assert conductor_state(tmp_path)["sessions"] == {}
+
+
+def test_a_tick_while_another_runs_does_nothing(cbox, tmp_path, capsys):
+    (tmp_path / "tracker").mkdir(exist_ok=True)
+    with open(tmp_path / "tracker" / "conductor.lock", "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        assert run("conduct") == 0
+    assert "another tick is running" in capsys.readouterr().out and argv_lines(tmp_path) == []
+
+
+# --- the permissions file -------------------------------------------------------------------------------------------
+
+def rule_matches(rule, command):
+    """Claude Code's Bash rule forms: ``Bash(prefix:*)`` (a word-boundary prefix) and ``Bash(glob)`` with ``*``."""
+    m = re.fullmatch(r"Bash\((.*)\)", rule)
+    if not m:
+        return False
+    pat = m.group(1)
+    if pat.endswith(":*"):
+        pre = pat[:-2]
+        return command == pre or command.startswith(pre + " ")
+    return re.fullmatch(".*".join(re.escape(x) for x in pat.split("*")), command) is not None
+
+
+OWNER_QUOTE = ["hold ops/CC9 --why x", "unhold ops/CC9", "deploy-run", "deploy-run --only web",
+               "requests --close abcd", "requests --open --close abcd", "proofs --legacy --close ops/CC9",
+               "park --archive /var/lib/neurogen-worktrees/x"]
+RESTARTS = ["systemctl restart neurogenserver", "sudo systemctl restart neurogenserver-celery",
+            "systemctl stop neurogenserver-voice", "systemctl reload neurogenserver", "systemctl start neurogenserver",
+            "flock /run/lock/neurogen-aa-deploy.lock scripts/restart_web.sh", "bash scripts/restart_web.sh",
+            "python3 /opt/claude-code-hooks-mastery/scripts/deploy_windows.py run --cron"]
+
+
+@pytest.mark.parametrize("command", [f"{pre}{c}" for c in OWNER_QUOTE for pre in (
+    "python3 /opt/claude-code-hooks-mastery/scripts/command_center.py ", "python3 scripts/command_center.py ",
+    "/opt/claude-code-hooks-mastery/scripts/command_center.py ")] + RESTARTS)
+def test_the_conductor_settings_deny_owner_quote_commands_and_restarts(command):
+    perms = json.loads((REPO / ".claude" / "conductor-settings.json").read_text())["permissions"]
+    assert any(rule_matches(r, command) for r in perms["deny"]), command
+
+
+def test_the_conductor_settings_set_the_flag_and_keep_reads_allowed():
+    s = json.loads((REPO / ".claude" / "conductor-settings.json").read_text())
+    assert s["env"]["CC_CONDUCTOR"] == "1"
+    for ok in ("python3 scripts/command_center.py ask plan --file /x.md", "python3 scripts/command_center.py next",
+               "git status", "systemctl status neurogenserver"):
+        assert not any(rule_matches(r, ok) for r in s["permissions"]["deny"]), ok
+    assert "AskUserQuestion" in s["permissions"]["deny"] and "Skill(deploy)" in s["permissions"]["deny"]
+    assert "ExitPlanMode" in s["permissions"]["allow"]
+    assert not any(re.search(r"(?i)password|PGPASSWORD|secret", r) for r in s["permissions"]["allow"])
+
+
+def test_a_review_asked_at_on_main_is_answered_into_the_session_before_it_is_dropped():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
+    common = {"agents": [agent("cc-ops-CC9", "s9", "idle")], "status": {"ops/CC9": "on-main"}}
+    review = {**answered("review", None), "answer": None, "answered_at": None}
+    out = pcd.decide(st, inp(**common, asks=[review]))
+    assert out["actions"] == [] and out["rows"][0]["state"] == "waiting_owner"
+    out = pcd.decide(st, inp(**common, asks=[answered("review", "approve")]))
+    assert [a["do"] for a in out["actions"]] == ["resume"] and out["actions"][0]["argv"][-1] == "Approved. Go ahead."
+
+
+def test_an_answered_needs_owner_starts_and_an_open_one_is_skipped(cbox, tmp_path, capsys):
+    write_prompt(cbox, "ops/Ops-CC99-X.md", {"id": "CC99", "status": "pending", "needs_owner": '"yes: pick a tier"'})
+    write_prompt(cbox, "ops/Ops-CC98-X.md", {"id": "CC98", "status": "pending",
+                                             "needs_owner": '"answered: owner 11-19: tier B"'})
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert re.search(r"skip\s+ops/CC99\s+needs owner: yes: pick a tier", out)
+    assert re.search(r"start\s+ops/CC98\s+run ", out)
+
+
+def test_an_answer_before_the_session_is_listed_waits_and_a_vanished_session_is_stalled():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", None, at=T - 120)}}  # launched 15:58, answered 15:59
+    out = pcd.decide(st, inp(status={"ops/CC9": "pending"}, asks=[answered("plan", "approve")]))
+    assert out["actions"] == [] and out["state"]["sessions"]["ops/CC9"]["stage"] == "plan"
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", None, at=T - 600)}}
+    out = pcd.decide(st, inp(status={"ops/CC9": "running"}))
+    (a,) = out["actions"]
+    assert a["do"] == "ask" and "not in `claude agents`" in a["text"]

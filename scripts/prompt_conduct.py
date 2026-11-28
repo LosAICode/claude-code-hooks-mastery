@@ -1,0 +1,342 @@
+"""The conductor (CC60): each tick starts the next prompts in brand-new background sessions and moves them on.
+
+One tick (``command_center.py conduct``, cron every 2 min under ``flock``; CC61 installs it) does, per prompt it
+launched (``<tracker>/conductor.json``), what the session's state says, then starts new prompts:
+
+- an answered ask (``prompt_asks``) not yet applied → ``claude stop`` + ``claude --bg --resume`` with the answer.
+  A resume with new flags starts a COPY with a NEW session id (CC58), found next tick by the session's name and
+  re-claimed (the copy's first message is no ``run`` line). Approving a plan resumes the build on Opus in
+  ``dontAsk``, which the owner chose for build turns; ``hold`` parks the prompt (no resume).
+- an open ask → waiting on the owner (does not count toward the cap).
+- busy past its stage's time limit, or ended with no ask and the prompt not finished → a ``question`` ask
+  "stalled: …" (the page offers Retry / Park); waiting at a dialog → a ``plan`` ask with its plan file, or a question.
+- a finished prompt (on-main, deployed, done, …) with no ask left → its session is stopped and forgotten (one task
+  per session); an open or answered ask comes first (a review asked at on-main is answered into the session).
+
+Starts: while working < ``cap``, memory is OK (``slots.guard_reason``) and the week's pace is under ``pace_stop_pct``
+(``usage_cache.summary``; no data = no start), in ``cc next --parallel`` order (``prompt_plan.next_prompts``: deps,
+holds, run-last, overlaps, live holders), skipping ``needs_owner`` prompts and any the conductor already tracks.
+Launch = ``claude --bg -n cc-<module>-<ID> --model <plan model> --permission-mode plan --settings
+<conductor-settings.json> "run <full path>"`` with ``CC_CONDUCTOR=1``: the session claims itself, plans, and stops at
+its plan dialog.
+
+``decide`` is pure (state + inputs → actions + new state); ``apply`` runs the actions with an injected ``run``.
+``enabled: false`` (the kill switch, ``conduct on|off``) makes a tick decide nothing.
+"""
+
+from __future__ import annotations
+
+import copy
+import fcntl
+import json
+import os
+import secrets
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+REPO = Path(__file__).resolve().parents[1]
+APPROVED = "Approved. Go ahead."
+FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
+DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "cap": 4,
+    "pace_stop_pct": 80,
+    "stage_minutes": {"plan": 45, "build": 180},
+    "launch_grace_s": 300,  # a launch (or a resume's copy) not yet in `claude agents` is still starting
+    "plan_model": "claude-fable-5-2",
+    "build_model": "claude-opus-5-5",
+    "build_mode": "dontAsk",
+    "cwd": str(REPO),  # --bg needs a trusted directory (CC58)
+    "settings": str(REPO / ".claude" / "conductor-settings.json"),
+    "plans_dir": "~/.claude/plans",
+    "claude_bin": None,
+}
+
+
+def config(spec: dict[str, Any] | None) -> dict[str, Any]:
+    """The ``prompts.conduct`` block over the defaults."""
+    got = (spec or {}).get("conduct")
+    got = got if isinstance(got, dict) else {}
+    out = {**DEFAULTS, **{k: v for k, v in got.items() if not k.startswith("_")}}
+    out["stage_minutes"] = {**DEFAULTS["stage_minutes"], **(got.get("stage_minutes") or {})}
+    return out
+
+
+def session_name(ref: str) -> str:
+    return "cc-" + ref.replace("/", "-")
+
+
+# --- state ----------------------------------------------------------------------------------------------------------
+
+def _tracker() -> Path:
+    return Path(os.environ.get("SESSION_TRACKER_DIR") or Path.home() / ".claude" / "session-tracker")
+
+
+def state_path() -> Path:
+    return _tracker() / "conductor.json"
+
+
+def load_state() -> dict[str, Any]:
+    try:
+        got = json.loads(state_path().read_text())
+    except (OSError, ValueError):
+        return {"sessions": {}}
+    return got if isinstance(got, dict) and isinstance(got.get("sessions"), dict) else {"sessions": {}}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    path = state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".conductor.{os.getpid()}.{secrets.token_hex(2)}.tmp")
+    tmp.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+@contextmanager
+def tick_lock() -> Iterator[bool]:
+    """True while this process holds the tick lock; False when another tick runs (nothing is done then)."""
+    path = _tracker() / "conductor.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+# --- decide ---------------------------------------------------------------------------------------------------------
+
+def _epoch(iso: Any) -> float:
+    try:
+        return datetime.fromisoformat(str(iso)).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _row_for(e: dict[str, Any], agents: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The session's row in ``claude agents --json --all``: its sid, else the newest row under its name that is not
+    a retired id (a resume's copy)."""
+    if e.get("sid"):
+        hit = [a for a in agents if a.get("sessionId") == e["sid"]]
+        if hit:
+            return hit[0]
+    named = [a for a in agents if a.get("name") == e["name"] and a.get("sessionId") not in e.get("retired", [])]
+    return max(named, key=lambda a: a.get("startedAt") or 0) if named else None
+
+
+def _argv_launch(c: dict[str, Any], name: str, path: str) -> list[str]:
+    return [_bin(c), "--bg", "-n", name, "--model", c["plan_model"], "--permission-mode", "plan",
+            "--settings", c["settings"], f"run {path}"]
+
+
+def _argv_resume(c: dict[str, Any], sid: str, name: str, stage: str, text: str) -> list[str]:
+    model, mode = (c["plan_model"], "plan") if stage == "plan" else (c["build_model"], c["build_mode"])
+    return [_bin(c), "--bg", "--resume", sid, "-n", name, "--model", model, "--permission-mode",
+            mode, "--settings", c["settings"], text]
+
+
+def _resume_for(e: dict[str, Any], ask: dict[str, Any]) -> tuple[str, str] | None:
+    """(next stage, text) for an answered ask, None for hold (park)."""
+    kind, how, words = ask.get("kind"), ask.get("answer_kind"), str(ask.get("answer") or "").strip()
+    if how == "hold":
+        return None
+    if kind == "plan":
+        return ("build", APPROVED) if how == "approve" else ("plan", words or "Change the plan.")
+    return e["stage"], (words or APPROVED) if how == "approve" else (words or "Change it.")
+
+
+def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
+    """One tick's actions and the state after them (assuming they succeed; ``apply`` patches failures).
+
+    ``inp``: now, cfg (``config()``), agents (``claude agents --json --all``), asks (``prompt_asks.load()``),
+    status/holder ({ref: prompt status / session_id}), live (live session ids), candidates ([{ref, path,
+    needs_owner}] in ``cc next --parallel`` order), guard (``slots.guard_reason()``), pace (week %, None = no data),
+    plan_files ({sid: plan path}).
+    """
+    c, now = inp["cfg"], inp["now"]
+    st = copy.deepcopy(state) if state else {}
+    sessions: dict[str, dict[str, Any]] = st.setdefault("sessions", {})
+    out: dict[str, Any] = {"actions": [], "rows": [], "next": [], "stops": [], "state": st}
+    acts = out["actions"]
+    if not c.get("enabled"):
+        out["stops"].append("conduct is off (`conduct on` turns it on)")
+        for ref, e in sessions.items():
+            out["rows"].append({"ref": ref, "sid": e.get("sid"), "stage": e.get("stage"), "state": e.get("state"),
+                                "agent": None, "since": e.get("stage_at")})
+        out["next"] = [{**cand, "verdict": "skip", "why": "conduct is off"} for cand in inp["candidates"]]
+        out["state"] = state if state else {"sessions": {}}
+        return out
+
+    asks = inp["asks"]
+    for ref, e in list(sessions.items()):
+        row = _row_for(e, inp["agents"])
+        if row and row.get("sessionId") != e.get("sid"):
+            e["sid"] = row["sessionId"]
+        sid, status = e.get("sid"), inp["status"].get(ref)
+        if sid and e.get("retired") and inp["holder"].get(ref) != sid and sid in inp["live"]:
+            acts.append({"do": "claim", "ref": ref, "sid": sid})
+        mine = [a for a in asks if a.get("prompt") == ref and _epoch(a.get("at")) >= e["launched_at"] - 1]
+        due = [a for a in mine if a.get("answer_kind") and not a.get("applied_at")]
+        report = {"ref": ref, "sid": sid, "stage": e["stage"], "agent": (row or {}).get("status"),
+                  "since": e["stage_at"]}
+        if e["state"] == "parked":
+            out["rows"].append({**report, "state": "parked"})
+            continue
+        live_sid = sid or (e.get("retired") or [None])[-1]
+        if due and live_sid is None:  # answered before the launch shows in `claude agents`: resume next tick
+            out["rows"].append({**report, "state": e["state"]})
+            continue
+        if due:
+            ask = due[0]
+            nxt = _resume_for(e, ask)
+            if nxt is None:
+                acts.append({"do": "park", "ref": ref, "ask_id": ask["id"], "sid": sid,
+                             "argv": [_bin(c), "stop", sid] if sid else None})
+                e["state"] = "parked"
+            else:
+                stage, text = nxt
+                acts.append({"do": "resume", "ref": ref, "ask_id": ask["id"], "stop": live_sid, "stage": stage,
+                             "argv": _argv_resume(c, live_sid, e["name"], stage, text)})
+                e.update(stage=stage, state="working", stage_at=now, stalled=False,
+                         retired=[*e.get("retired", []), live_sid], sid=None)
+            out["rows"].append({**report, "state": e["state"]})
+            continue
+        if any(not a.get("answer_kind") for a in mine):
+            e["state"] = "waiting_owner"
+            out["rows"].append({**report, "state": "waiting_owner"})
+            continue
+        if status in FINISHED:
+            if sid:
+                acts.append({"do": "stop", "ref": ref, "sid": sid, "argv": [_bin(c), "stop", sid]})
+            del sessions[ref]
+            out["rows"].append({**report, "state": f"finished ({status})"})
+            continue
+        e["state"] = "working"
+        agent_status = (row or {}).get("status")
+        mins = (now - e["stage_at"]) / 60
+        ask = None
+        if row is None and now - e["stage_at"] < c["launch_grace_s"]:
+            pass  # still starting
+        elif agent_status == "busy":
+            if mins > c["stage_minutes"].get(e["stage"], 180) and not e.get("stalled"):
+                ask = {"kind": "question", "text": f"stalled: {e['stage']} turn busy {mins:.0f} min "
+                                                   f"(limit {c['stage_minutes'].get(e['stage'])} min). Retry or park?"}
+                e["stalled"] = True
+        elif agent_status == "waiting":
+            plan = inp["plan_files"].get(sid or "")
+            if e["stage"] == "plan" and plan:
+                ask = {"kind": "plan", "file": plan, "text": None}
+            else:
+                ask = {"kind": "question",
+                       "text": f"the session is waiting on {row.get('waitingFor') or 'a dialog'}: answer it here"}
+        else:  # idle, done or gone
+            how = "ended its turn with no ask" if row else "is not in `claude agents` any more"
+            ask = {"kind": "question", "text": f"stalled: the session {how}; the prompt is "
+                                               f"{status or 'unknown'}. Retry or park?"}
+        if ask:
+            acts.append({"do": "ask", "ref": ref, "sid": sid, **ask})
+            e["state"] = "waiting_owner"
+        out["rows"].append({**report, "state": e["state"]})
+
+    working = sum(1 for e in sessions.values() if e["state"] == "working")
+    stop = None
+    if inp["guard"]:
+        stop = inp["guard"]
+    elif inp["pace"] is None:
+        stop = "no usage data: the week's pace is unknown"
+    elif inp["pace"] >= c["pace_stop_pct"]:
+        stop = f"pace {inp['pace']:.0f}% of the week >= {c['pace_stop_pct']}%: running sessions finish, none start"
+    if stop:
+        out["stops"].append(stop)
+    for cand in inp["candidates"]:
+        ref = cand["ref"]
+        holder = inp["holder"].get(ref)
+        why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
+               f"tracked ({sessions[ref]['state']})" if ref in sessions else
+               f"held by live session {holder[:8]}" if holder and holder in inp["live"] else
+               stop if stop else
+               f"cap {c['cap']} reached ({working} working)" if working >= c["cap"] else "")
+        if ref in sessions and sessions[ref]["state"] == "parked":
+            why = "parked"
+        if why:
+            out["next"].append({**cand, "verdict": "skip", "why": why})
+            continue
+        name = session_name(ref)
+        acts.append({"do": "launch", "ref": ref, "path": cand["path"], "name": name,
+                     "argv": _argv_launch(c, name, cand["path"]), "env": {"CC_CONDUCTOR": "1"}})
+        sessions[ref] = {"ref": ref, "name": name, "sid": None, "stage": "plan", "state": "working",
+                         "launched_at": now, "stage_at": now, "retired": [], "path": cand["path"]}
+        working += 1
+        out["next"].append({**cand, "verdict": "start", "why": f"next in `cc next` order ({working}/{c['cap']})"})
+    return out
+
+
+# --- apply ----------------------------------------------------------------------------------------------------------
+
+Run = Callable[[list[str], dict[str, str]], tuple[int, str]]
+
+
+def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str], int]) -> list[str]:
+    """Run ``out``'s actions; the failures in words (the state is patched so a failed launch is not tracked and a
+    failed resume becomes a question ask)."""
+    import prompt_asks as pa
+
+    st, errors = out["state"], []
+    for a in out["actions"]:
+        do, ref = a["do"], a["ref"]
+        if do == "launch":
+            rc, text = run(a["argv"], a["env"])
+            if rc != 0:
+                st["sessions"].pop(ref, None)
+                errors.append(f"launch {ref} failed (exit {rc}): {text.strip()[:200]}")
+        elif do == "stop":
+            run(a["argv"], {})
+        elif do == "ask":
+            pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=a.get("file"), now=now)
+        elif do == "park":
+            pa.mark_applied(a["ask_id"], now=now)
+            if a.get("argv"):
+                run(a["argv"], {})
+        elif do == "resume":
+            if not pa.mark_applied(a["ask_id"], now=now):  # applied by another tick: exactly once
+                continue
+            if a.get("stop"):
+                run([a["argv"][0], "stop", a["stop"]], {})
+            rc, text = run(a["argv"], {"CC_CONDUCTOR": "1"})
+            if rc != 0:
+                errors.append(f"resume {ref} failed (exit {rc}): {text.strip()[:200]}")
+                pa.add(ref, a.get("stop"), "question", text=f"resume failed (exit {rc}): {text.strip()[:300]}",
+                       now=now)
+                st["sessions"].get(ref, {})["state"] = "waiting_owner"
+        elif do == "claim":
+            if claim(ref, a["sid"]) != 0:
+                errors.append(f"re-claim {ref} for {a['sid'][:8]} refused (retried next tick)")
+    return errors
+
+
+def _bin(c: dict[str, Any]) -> str:
+    return c.get("claude_bin") or "claude"
+
+
+def command_line(a: dict[str, Any]) -> str:
+    """One action in words, for the report and ``--dry-run``."""
+    import shlex
+
+    if a["do"] == "launch":
+        return f"launch {a['ref']}: CC_CONDUCTOR=1 {shlex.join(a['argv'])}"
+    if a["do"] == "resume":
+        return f"resume {a['ref']} (ask {a['ask_id']}): {a['argv'][0]} stop {a['stop']}; {shlex.join(a['argv'])}"
+    if a["do"] == "stop":
+        return f"stop {a['ref']}: {shlex.join(a['argv'])}"
+    if a["do"] == "park":
+        return f"park {a['ref']} (ask {a['ask_id']} held)"
+    if a["do"] == "claim":
+        return f"re-claim {a['ref']} for {a['sid']}"
+    return f"ask {a['kind']} {a['ref']}: {a.get('file') or a.get('text')}"
