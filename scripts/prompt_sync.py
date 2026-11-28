@@ -68,7 +68,9 @@ ORDER = {"permission": 0, "lost": 1, "input": 2}
 def config(conduct: dict[str, Any] | None) -> dict[str, Any]:
     got = (conduct or {}).get("sync")
     got = got if isinstance(got, dict) else {}
-    return {**DEFAULTS, **{k: v for k, v in got.items() if not k.startswith("_")}}
+    out = {**DEFAULTS, **{k: v for k, v in got.items() if not k.startswith("_")}}
+    out["dir"] = os.path.expanduser(str(out["dir"]))  # CC62 (CT TW5): the Read/Edit rules need an absolute path
+    return out
 
 
 # --- redaction --------------------------------------------------------------------------------------------------

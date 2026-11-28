@@ -419,6 +419,89 @@ def check_next(clone: Path, tracker: Path, now: float, run=_run) -> list[Check]:
     return [Check(s, "next.json", "PASS", f"updated {int(age // 60)} min ago by the 10-minute cron")]
 
 
+# 5b. the coordinator (CC62, from Control Tower TW5: cc ask / cc conduct / the approval page) ---------------------
+
+
+def _trusted(folder: Path, home: Path) -> bool:
+    """``claude --bg`` needs a trusted working folder (CC58): that exact folder accepted in ``~/.claude.json``. A
+    trusted parent does not count (TW5, live 11-28: ``/opt`` trusted, ``/opt/<clone>`` refused "Workspace not
+    trusted")."""
+    data, _ = read_json(home / ".claude.json")
+    projects = data.get("projects") if isinstance(data, dict) and isinstance(data.get("projects"), dict) else {}
+    entry = projects.get(str(folder))
+    return isinstance(entry, dict) and bool(entry.get("hasTrustDialogAccepted"))
+
+
+def check_coordinator(prompts: dict[str, Any], clone: Path, home: Path, run=_run,
+                      which=shutil.which) -> list[Check]:
+    """CC62: the conductor tick's cron line, ``claude``, its settings file; the page sync's url and folder."""
+    s = "Coordinator"
+    conduct = prompts.get("conduct") if isinstance(prompts.get("conduct"), dict) else {}
+    sync = conduct.get("sync") if isinstance(conduct.get("sync"), dict) else {}
+    cc = clone / "scripts" / "command_center.py"
+    out = []
+    rc, o, _ = run(["crontab", "-l"], timeout=30)
+    # the command center's line runs `cd <clone> && … flock … scripts/command_center.py conduct` (CC61)
+    cron = rc == 0 and any("command_center.py conduct" in ln and str(clone) in ln and not ln.lstrip().startswith("#")
+                           for ln in (o or "").splitlines())
+    on = "on" if conduct.get("enabled") else "off (cc conduct on)"
+    out.append(Check(s, "conduct cron", "PASS", f"the 2-minute tick is scheduled; conduct is {on}") if cron else
+               Check(s, "conduct cron", "OFF", "the 2-minute tick is not scheduled. To turn it on: add the conduct "
+                     "line from docs/command-center.md (\"The conductor\") to the crontab, then python3 "
+                     f"{cc} conduct on"))
+    raw = str(conduct.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or "").strip()
+    claude = os.path.expanduser(raw) if raw else which("claude")
+    if claude and os.access(claude, os.X_OK):
+        out.append(Check(s, "claude_bin", "PASS", claude))
+    else:
+        out.append(Check(s, "claude_bin", "FAIL" if cron else "WARN",
+                         f"{raw or 'claude'} is not an executable the tick can start",
+                         "set prompts.conduct.claude_bin to the output of `command -v claude`"))
+    st = Path(os.path.expanduser(str(conduct.get("settings") or clone / ".claude" / "conductor-settings.json")))
+    got, why = read_json(st)
+    ok = isinstance(got, dict) and isinstance((got.get("permissions") or {}).get("deny"), list)
+    out.append(Check(s, "conductor settings", "PASS", str(st)) if ok else
+               Check(s, "conductor settings", "FAIL" if cron else "WARN", f"{st}: {why or 'no permissions.deny list'}",
+                     f"restore it: git -C {clone} checkout -- .claude/conductor-settings.json"))
+    url = str(sync.get("page_url") or "").strip()
+    if not url:
+        out.append(Check(s, "approval page", "WARN" if sync.get("enabled") else "OFF",
+                         "no prompts.conduct.sync.page_url: publish docs/pages/cc-approvals.html as your own private "
+                         "Artifact (docs/command-center.md, \"The approval page and its sync\"), then set page_url "
+                         "and sync.enabled",
+                         "publish the page, then set prompts.conduct.sync.page_url"))
+        return out + (_trust_check(s, conduct, clone, home) if cron else [])
+    if not url.startswith("https://claude.ai/"):
+        out.append(Check(s, "approval page", "WARN", f"{url} is not a claude.ai artifact link",
+                         "set prompts.conduct.sync.page_url to the page's https://claude.ai/... link"))
+    else:
+        out.append(Check(s, "approval page", "PASS", url + ("" if sync.get("enabled") else
+                                                            " (sync is off: set prompts.conduct.sync.enabled)")))
+    if str(CLONE / "scripts") not in sys.path:
+        sys.path.insert(0, str(CLONE / "scripts"))
+    import prompt_sync  # the sync's own default folder
+
+    folder = Path(prompt_sync.config(conduct)["dir"]).absolute()
+    dot = (home / ".claude").absolute()
+    near = next((d for d in (folder, *folder.parents) if d.exists()), Path("/"))
+    if folder == dot or dot in folder.parents:
+        out.append(Check(s, "sync folder", "FAIL", f"{folder} is inside ~/.claude: Claude Code refuses writes there",
+                         "set prompts.conduct.sync.dir outside ~/.claude (e.g. /var/lib/neurogen-ops/cc-sync)"))
+    elif not (near.is_dir() and os.access(near, os.W_OK | os.X_OK)):
+        out.append(Check(s, "sync folder", "FAIL", f"{folder} cannot be created or written ({near})",
+                         "set prompts.conduct.sync.dir to a folder you can write"))
+    else:
+        out.append(Check(s, "sync folder", "PASS", str(folder)))
+    return out + _trust_check(s, conduct, clone, home)
+
+
+def _trust_check(s: str, conduct: dict[str, Any], clone: Path, home: Path) -> list[Check]:
+    cwd = Path(os.path.expanduser(str(conduct.get("cwd") or clone))).absolute()
+    return [Check(s, "trusted folder", "PASS", f"{cwd} is trusted") if _trusted(cwd, home) else
+            Check(s, "trusted folder", "WARN", f"{cwd} is not trusted: claude --bg refuses to start there",
+                  f"cd {cwd} && claude   (accept the trust prompt once, then /exit)")]
+
+
 # 6. optional features --------------------------------------------------------------------------------------------
 
 
@@ -614,10 +697,11 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     if prompts:
         checks += check_command_center(clone, online)
         checks += check_next(clone, tracker, time.time() if now is None else now)
+        checks += check_coordinator(prompts, clone, home)
         checks += check_optional(prompts, cfg or {}, cfg_path, clone=clone)
         checks += check_memory(prompts, clone)
     else:
-        for sec in ("Command Center", "Optional", "Memory"):
+        for sec in ("Command Center", "Coordinator", "Optional", "Memory"):
             checks.append(Check(sec, sec.lower(), "WARN", "skipped: no readable config with a 'prompts' block",
                                 "fix the config FAIL above, then rerun doctor"))
     return checks, 1 if any(c.status == "FAIL" for c in checks) else 0
