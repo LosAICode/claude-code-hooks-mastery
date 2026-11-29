@@ -251,10 +251,11 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const answeredCards = () => ((board && board.cards) || []).filter((x) => answers[x.id] || x.sent);
   const needItems = () => { const b = board || {}; return b.needs || []; };
   const waitingCount = () => openCards().length + needItems().length;
-  // CC68: "ready, waits on you" (it would start now but for the owner) comes before every other rule
+  // CC68: "ready, waits on you" (it would start now but for the owner) comes next, before every other rule
   const readyCount = () => [...openCards(), ...needItems()].filter((x) => x.ready).length;
-  const rank = (x) => [x.ready ? 0 : 1, x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
-  const byRank = (x, y) => { const a = rank(x), b = rank(y); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]; };
+  // owner 11-28: a card answered here (it has buttons) comes first; hand cards and terminal items are read-only
+  const rank = (x) => [x._card && x.kind !== "hand" ? 0 : 1, x.ready ? 0 : 1, x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
+  const byRank = (x, y) => { const a = rank(x), b = rank(y); return a.reduce((d, v, i) => d || v - b[i], 0); };
 
   // the oldest press the sync has not picked up past STALE_MS: an answer still on its card, a Start, a Pause
   function staleSince() {
