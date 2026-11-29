@@ -185,3 +185,65 @@ def test_a_hand_row_keeps_its_details_folded():
         assert all("more.append(" in x for x in body.splitlines() if what in x), what
     assert "art.append(copyRow(c.resume" in body  # the /resume line stays visible
     assert 'head.append(el("span", "ref", c.name' not in body  # no separate sid chip
+
+
+# --- round 4: the UX review ------------------------------------------------------------------------------------------
+
+def fn_body(name):
+    return SCRIPT.split(f"function {name}(", 1)[1].split("\n  function ", 1)[0]
+
+
+def test_focus_survives_a_rerender_by_a_stable_key():
+    assert "function keepFocus(" in SCRIPT and "[data-k=" in SCRIPT
+    for k in ('":approve"', '":change"', '":hold"', '":send"', '":cancel"', '":text"', '":more"', '":copy"'):
+        assert k in SCRIPT, k
+    assert '"start:" + startId(r.ref)' in SCRIPT and '"queue:' in SCRIPT
+    assert "const render = () => keepFocus(" in SCRIPT
+
+
+def test_every_card_action_names_its_card_and_show_me_is_one_word():
+    assert "Show me the plan" not in SCRIPT
+    body = fn_body("card")
+    for v in ("yes", "chg", "hold", '"Send"', '"Cancel"'):
+        assert f'named({v}, c.ref)' in body, v
+    assert 'setAttribute("aria-label", "Show me " +' in SCRIPT
+
+
+def test_titles_and_reasons_clamp_at_two_lines_and_are_h3():
+    for sel in (r"\.card \.title", r"\.card \.line1"):
+        assert re.search(sel + r" \{[^}]*-webkit-line-clamp: 2;[^}]*overflow-wrap: anywhere", STYLE), sel
+    assert 'el("h3", "title"' in SCRIPT and 'el("div", "title"' not in SCRIPT
+
+
+def test_the_primary_does_not_stretch_on_a_wide_screen():
+    assert re.search(r"@media \(min-width: 600px\) \{ \.actions \.approve \{ flex: 0 0 auto; min-width: 10rem; \} \}", STYLE)
+
+
+def test_live_regions_change_only_when_their_words_do():
+    assert "const setText = " in SCRIPT
+    assert 'setText($("conduct")' in SCRIPT and 'setText(st,' in SCRIPT
+    assert 'id="last-sync"' in MARKUP and "Last sync " in fn_body("renderStrip")
+    notice = MARKUP.split('id="notice"', 1)[1].split("</div>", 1)[0]
+    assert "last-sync" not in notice
+    assert re.search(r'<div id="say" class="sr-only" aria-live="polite"></div>', MARKUP)
+    assert ". The next sync carries it." in SCRIPT and "say(errs[c.id])" in SCRIPT
+
+
+def test_the_stale_box_names_what_was_not_picked_up():
+    for lead in ("An answer you sent", "A Start you sent", "The Pause you sent"):
+        assert lead in SCRIPT
+
+
+def test_copy_says_what_it_did_and_hand_rows_put_show_me_before_the_copy_line():
+    assert 'label.replace(/^Copy/, "Copied")' in SCRIPT
+    body = fn_body("handCard")
+    assert body.index("art.append(more)") < body.index("art.append(copyRow(c.resume")
+
+
+def test_round_4_css():
+    assert re.search(r"article\.card > details\.more > summary \{[^}]*top: 6px", STYLE)
+    assert re.search(r"\.card \.meta \{[^}]*flex-wrap: wrap", STYLE)
+    assert re.search(r":root \{[^}]*color-scheme: light", STYLE)
+    assert ".card-head .age" not in STYLE
+    code = re.search(r"\.resume code \{([^}]*)\}", STYLE).group(1)
+    assert code.count("overflow-wrap") == 1 and "max-height" not in code
