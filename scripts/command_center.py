@@ -601,7 +601,8 @@ def _needs_do(row: dict[str, Any], repo: str) -> str:
 
 
 def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str]], hand_sids: set[str], repo: str,
-                titles: dict[str, str] | None = None) -> tuple[list[dict[str, Any]], int]:
+                titles: dict[str, str] | None = None,
+                hand_refs: set[str] | None = None) -> tuple[list[dict[str, Any]], int]:
     """CC67: ``needs_you_rows`` as the page's ``board.needs``: {kind, ref, title, why, at, blocks, held_refs, do}, at
     most ``NEEDS_CAP``, and the uncapped count. A waiting row whose session has a hand card is left out (the card is
     it). ``at`` is the minute the wait began (the rows carry only ``age_s``): the same on every tick, so an unchanged
@@ -612,6 +613,10 @@ def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str
     out = []
     for r in rows:
         if r["kind"] == "waiting" and any(s.startswith(str(r.get("session") or "-")) for s in hand_sids):
+            continue
+        # round 7: a hand card's resume line leads to the session that asks it: one row is enough (a restart plan's
+        # ref is a list of the prompts it ships, never one hand card's)
+        if r["kind"] != "restart plan" and str(r["ref"]).lower() in (hand_refs or set()):
             continue
         age = r.get("age_s")
         at = _iso(float((now - age) // 60 * 60)) if age is not None else ""
@@ -3835,7 +3840,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         card["blocks"], card["held_refs"] = len(refs), refs[:HELD_REFS_CAP]
     board["needs"], board["needs_total"] = needs_items(
         needs_you_rows(view), view.now, held, {str(h.get("sid") or "") for h in hand or []},
-        str((view.spec or {}).get("repo") or "."), titles)
+        str((view.spec or {}).get("repo") or "."), titles,
+        {str(h["ref"]).lower() for h in hand or [] if h.get("ref")})
     return ps.fit(board), uploads
 
 
