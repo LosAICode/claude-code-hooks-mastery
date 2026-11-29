@@ -181,7 +181,7 @@ def test_rows_are_compact_a_two_line_preview_and_one_row_copy_lines():
 def test_a_hand_row_keeps_its_details_folded():
     body = SCRIPT.split("function handCard(c)", 1)[1].split("\n  function ", 1)[0]
     assert 'el("details", "more")' in body
-    for what in ('"Last message"', '"Started in "', "c.sid", '"Its terminal hung up and the session stopped."'):
+    for what in ('"Last message"', '"Started in "', '"Session "', '"Its terminal hung up and the session stopped."'):
         assert all("more.append(" in x for x in body.splitlines() if what in x), what
     assert "art.append(copyRow(c.resume" in body  # the /resume line stays visible
     assert 'head.append(el("span", "ref", c.name' not in body  # no separate sid chip
