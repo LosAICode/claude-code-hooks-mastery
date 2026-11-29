@@ -27,6 +27,16 @@ def no_auto_comment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_claude(monkeypatch):
+    """CC72: a conductor session's env names the real ``claude`` (``CC_CLAUDE_BIN``, from the cron line), and
+    ``conduct`` prefers it over PATH; no test launches the real one, so the tests' fake ``claude`` on PATH wins.
+    CC65: the session also inherits ``CC_CONDUCTOR``/``CC_CONDUCTOR_PROMPT`` (``cc ask`` reads them) and adopt's
+    ``CC_SS_BIN``; no test sees them unless it sets them."""
+    for k in ("CC_CLAUDE_BIN", "CC_CONDUCTOR", "CC_CONDUCTOR_PROMPT", "CC_SS_BIN"):
+        monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_next_cache(monkeypatch):
     """CC56: commands rewrite next.json and push owner changes; no test does unless it asks (CC_NEXT_CACHE=1)."""
     monkeypatch.setenv("CC_NEXT_CACHE", "0")
@@ -39,15 +49,6 @@ def no_real_transcripts(tmp_path_factory, monkeypatch):
     points CLAUDE_PROJECTS_DIR at its own."""
     monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(tmp_path_factory.mktemp("no-projects")))
 
-
-@pytest.fixture(autouse=True)
-def no_real_claude(monkeypatch):
-    """CC65: the conductor's cron line sets ``CC_CLAUDE_BIN=/root/.local/bin/claude``, and a session it launches
-    inherits it with ``CC_CONDUCTOR``/``CC_CONDUCTOR_PROMPT``. Run from there, the conductor tests skipped the fake
-    ``claude`` on PATH and ran the REAL ``claude --bg`` (11-29: refused only because the tmp folder was not trusted).
-    No test sees them unless it sets them."""
-    for k in ("CC_CLAUDE_BIN", "CC_CONDUCTOR", "CC_CONDUCTOR_PROMPT", "CC_SS_BIN"):
-        monkeypatch.delenv(k, raising=False)
 
 
 @pytest.fixture(autouse=True)
