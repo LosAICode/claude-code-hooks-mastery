@@ -586,6 +586,7 @@ def test_a_start_on_the_page_queues_the_prompt_and_the_same_tick_starts_it(sbox,
     assert b["queue"] == ["ops/CC99"]
     rows = {r["ref"]: r for r in b["start"]}
     assert rows["ops/CC98"]["cost"] == "0 credits" and rows["ops/CC98"]["queued"] is False and "title" in rows["ops/CC98"]
+    assert "ops/CC99" not in rows  # owner 11-29: started (Working now), so never shown as "Queued" in Start next
     (tmp_path / "sync" / "out-1.json").write_text(json.dumps(
         {"answers": {}, "starts": {"ops_CC98": {"ref": "ops/CC98", "at": NOW}}}))
     capsys.readouterr()

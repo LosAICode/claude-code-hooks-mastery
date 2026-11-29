@@ -3978,6 +3978,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         w["title"] = w["title"] or titles.get(w["ref"], "")
     rows = [{"ref": r, "stage": e.get("stage"), "state": e.get("state")}  # after this tick's launches
             for r, e in sorted(out["state"].get("sessions", {}).items())]
+    # Owner 11-29: a queued prompt that already has a session is shown under Working now, not as "Queued" here
+    started = {r["ref"] for r in rows} | {w["ref"] for w in working if w.get("ref")}
     board = {
         "conduct": {"on": on, "cap": out.get("cap", c["cap"]),  # CC68: the effective cap (auto: follows memory)
                     "working": sum(1 for r in rows if r["state"] == "working"),
@@ -3997,7 +3999,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "start": [item(x["ref"], cost=ps.redact(meta_str(by_ref[x["ref"]], "cost"))[:120],
                        needs_owner=ps.redact(x.get("needs_owner") or "")[:160],
                        queued=x["ref"] in (c.get("only") or []) or x["ref"] in (c.get("owner_starts") or []))
-                  for x in inp["candidates"] if x["ref"] in by_ref][:8],
+                  for x in inp["candidates"] if x["ref"] in by_ref and x["ref"] not in started][:8],
         "start_applied_at": sst.get("start_applied_at"),
         "cards": cards + list(hand or []),
     }
