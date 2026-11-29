@@ -125,15 +125,24 @@ def write_record(path: Path, rec: dict[str, Any]) -> None:
 
 def last_deploy(directory: Path | None = None) -> float | None:
     """When the newest deploy-run ended (or started, if it has not)."""
+    rec = last_deploy_record(directory)
+    return rec["at"] if rec else None
+
+
+def last_deploy_record(directory: Path | None = None) -> dict[str, Any] | None:
+    """CC72 (CC71 reuses it): the newest deploy-run with a time: ``{id, at, result, units, deployed}``, ``at`` its end
+    (or start, if it has not ended)."""
     d = directory or tracker_deploys()
     for f in sorted(d.glob("*.json"), reverse=True) if d.is_dir() else []:
         try:
             rec = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
-        t = rec.get("end") or rec.get("started")
+        t = (rec.get("end") or rec.get("started")) if isinstance(rec, dict) else None
         if t:
-            return float(t)
+            return {"id": str(rec.get("id") or f.stem), "at": float(t), "result": rec.get("result"),
+                    "units": [s.get("unit") for s in rec.get("steps") or [] if isinstance(s, dict)],
+                    "deployed": rec.get("deployed") or []}
     return None
 
 
