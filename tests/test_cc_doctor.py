@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import cc_doctor as cd  # noqa: E402
 
-SKIP = shutil.ignore_patterns(".git", "reports", "__pycache__", "tests", "logs", "parked", "settings.local.json",
+SKIP = shutil.ignore_patterns(".git", "venv", ".venv", "reports", "__pycache__", "tests", "logs", "parked", "settings.local.json",
                               "*.log", "*.jsonl")
 
 
@@ -29,14 +29,34 @@ def _git(cwd, *args):
     subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True)
 
 
+def copy_clone(src, dst):
+    """The fixture's copy of this clone. Its own CLAUDE.md imports the live project: the fixture writes its own."""
+    def ignore(d, names):
+        return set(SKIP(d, names)) | ({"CLAUDE.md"} if Path(d) == Path(src) else set())
+
+    shutil.copytree(src, dst, ignore=ignore)
+
+
+def test_copy_skips_a_venv_symlink(tmp_path):
+    """CC80: a worktree's ``venv`` symlink was followed and copied (7.1 GB per fixture use, /var/tmp 99% 11-29)."""
+    env = tmp_path / "env"
+    env.mkdir()
+    (env / "big.bin").write_bytes(b"\0" * (60 * 1024 * 1024))
+    src = tmp_path / "clone"
+    (src / "scripts").mkdir(parents=True)
+    (src / "scripts" / "x.py").write_text("x = 1\n")
+    (src / "venv").symlink_to(env)
+    (src / ".venv").symlink_to(env)
+    copy_clone(src, tmp_path / "ct")
+    size = sum(f.stat().st_size for f in (tmp_path / "ct").rglob("*") if f.is_file())
+    assert size < 50 * 1024 * 1024
+    assert (tmp_path / "ct" / "scripts" / "x.py").exists()
+
+
 @pytest.fixture
 def setup(tmp_path):
     ct = tmp_path / "ct"
-
-    def ignore(d, names):  # this clone's own CLAUDE.md imports the live project: the fixture writes its own
-        return set(SKIP(d, names)) | ({"CLAUDE.md"} if Path(d) == ROOT else set())
-
-    shutil.copytree(ROOT, ct, ignore=ignore)
+    copy_clone(ROOT, ct)
     proj = tmp_path / "proj"
     (proj / "Documentation" / "Prompts" / "Ops" / "Pending").mkdir(parents=True)
     _git(tmp_path, "init", "-q", "-b", "main", str(proj))

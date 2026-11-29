@@ -237,3 +237,18 @@ def test_a_killed_waiter_is_not_listed_and_its_file_goes(env):
         a.__exit__(None, None, None)
         if p.poll() is None:
             p.kill()
+
+
+def test_cc80_sandbox_stops_disk_full_below_1_5_gb_free(env, monkeypatch, capsys):
+    """CC80: /var/tmp at 99% (11-29) made every sandbox die in initdb; the slot now stops with a clear "disk full"."""
+    monkeypatch.setattr(slots, "scratch_free_bytes", lambda: int(1.2e9))
+    ran = []
+    monkeypatch.setattr(slots.subprocess, "call", lambda *a, **k: ran.append(a) or 0)
+    assert slots.main(["run", "--class", "sandbox", "--", "true"]) == slots.DISK_FULL_RC
+    out = capsys.readouterr().out
+    assert "disk full" in out and "/var/tmp" in out and "test_scratch_janitor.py --apply" in out
+    assert ran == []
+    # a test slot does not need the scratch disk's room: it is not stopped
+    assert slots.main(["run", "--class", "test", "--", "true"]) == 0
+    monkeypatch.setattr(slots, "scratch_free_bytes", lambda: int(3e9))
+    assert slots.main(["run", "--class", "sandbox", "--", "true"]) == 0

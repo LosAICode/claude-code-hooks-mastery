@@ -1098,7 +1098,7 @@ def owed_rows(view: View) -> list[dict[str, Any]]:
 
 
 PARKED_DISK_DAYS = 7
-DISK_WARN = {"/": 85, "/tmp": 90}
+DISK_WARN = {"/": 85, "/var/tmp": 80}  # CC80: /var/tmp = /tmp, one 12 GB loop disk (99% on 11-29)
 
 
 def disk_report(view: View) -> dict[str, Any] | None:
@@ -5350,8 +5350,9 @@ def morning_report(view: View) -> str | None:
 def render_terminal(view: View, mode: str = "landing") -> str:
     """``landing`` (the bare /cc: one screen), ``work`` (session work) or ``full`` (every pre-CC39 section)."""
     s = view_sections(view)
-    if mode == "work":
-        return "\n".join(cc_render.work(s))
+    if mode == "work":  # CC80: the disk line first (/var/tmp ⚠ at 80%)
+        disk = cc_render.disk_line(s, view.now, warn_only=False)
+        return "\n".join(([disk] if disk else []) + cc_render.work(s))
     if mode == "full":
         return cc_render.full(s, view.now, col_widths(view), not view.modules)
     morning = bool(s["header"].get("morning_report")) and cc_render.morning_first_today(view.now)
