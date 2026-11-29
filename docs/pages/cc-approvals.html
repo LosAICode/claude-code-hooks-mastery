@@ -522,6 +522,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
     $("queue-text").textContent = !board ? "Waiting for the first sync."
       : b.queue_closed ? "Closed: nothing starts. Start one below to queue it."
       : q && q.length ? "Queued: " + q.join(", ") + ". Only these start, in cc next order, one at a time up to the cap."
+      : (b.conduct || {}).mode === "auto" ? "Open, auto: anything in cc next starts, one more each tick while memory allows. A prompt that costs credits starts only when you press Start."
       : "Open: anything in cc next starts. Start one below to start only the ones you pick.";
     const acts = $("queue-acts"); acts.replaceChildren();
     if (board && owner) {

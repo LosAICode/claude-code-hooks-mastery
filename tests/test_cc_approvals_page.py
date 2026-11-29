@@ -265,3 +265,8 @@ def test_ready_rows_get_the_badge_and_the_heading_counts_them():
     assert '" could run now if you answer"' in SCRIPT
     assert "const k = readyCount();" in SCRIPT
     assert re.search(r"\(k \? .*could run now if you answer", SCRIPT)  # no clause when 0
+
+
+def test_the_open_auto_queue_says_a_start_oks_a_paid_prompt():
+    assert '(b.conduct || {}).mode === "auto"' in SCRIPT
+    assert "A prompt that costs credits starts only when you press Start." in SCRIPT
