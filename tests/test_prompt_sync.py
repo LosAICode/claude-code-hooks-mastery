@@ -669,7 +669,7 @@ def test_needs_carries_kind_ref_title_why_at_blocks_and_the_line_to_type():
     assert held["title"] == "Held one" and held["blocks"] == 2 and held["held_refs"] == ["ops/CC95", "ops/CC96"] and held["do"] == 'cc unhold ops/CC91 --owner "<your words>"'
     assert "not yet" in held["why"] and held["at"] == iso((T - 7200) // 60 * 60)
     assert blocked["blocks"] == 1 and blocked["why"] == "which provider?"
-    assert blocked["do"] == "cc run /opt/h/docs/Prompts/ops/Ops-CC92-X.md"
+    assert blocked["do"] == "run /opt/h/docs/Prompts/ops/Ops-CC92-X.md"  # pasted into a Claude Code session
     assert by["decision"]["do"] == "" and by["decision"]["at"] == "" and by["decision"]["blocks"] == 0  # its session
     assert by["memory"]["do"] == ""
     assert "waiting" not in by and total == 5  # the hand card has that session: no duplicate
@@ -769,3 +769,21 @@ def test_an_unchanged_board_hashes_the_same_an_hour_later_for_every_needs_kind()
                                       "decision", "held", "blocked", "owner-todo", "memory"}
     assert [i["why"] for i in a] == [i["why"] for i in b]
     assert ps.board_hash({"cards": [], "needs": a}) == ps.board_hash({"cards": [], "needs": b})
+
+
+def test_a_blocked_row_says_run_and_the_real_prompt_path_in_the_prompts_repo(sbox, tmp_path, capsys, monkeypatch):
+    """Round 5: the owner pastes `run <abs path>` into a Claude Code session; `cc run` in a shell claims for the
+    shell. The path is the prompt's own file in the repo the view reads, not the hooks clone."""
+    from pathlib import Path
+
+    import command_center as cc
+
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    write_prompt(sbox, "ops/Ops-CC96-Y.md", {"id": "CC96", "status": "blocked", "needs_owner": '"which db?"'})
+    assert run("conduct") == 0
+    row = next(i for i in payload(tmp_path, 1)["board"]["needs"] if i["ref"] == "ops/CC96")
+    want = sbox / "docs/Prompts/ops/Ops-CC96-Y.md"
+    assert row["do"] == "run " + str(want)
+    path = Path(row["do"].removeprefix("run "))
+    assert path.is_absolute() and path.is_file() and path.resolve() == want.resolve()
+    assert not str(path.resolve()).startswith(str(Path(cc.__file__).resolve().parent.parent) + os.sep)
