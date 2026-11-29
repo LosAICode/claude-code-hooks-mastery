@@ -166,6 +166,7 @@ def test_one_ranked_list_blocks_before_age_and_no_group_headings():
     """Owner 11-28: a session holding 7 prompts sat in a last "In a terminal" group. One list: deploy window, then what
     it holds back, then the oldest; any kind (a hand card too)."""
     rank = re.search(r"const rank = \(x\) => \[(.*?)\];", SCRIPT).group(1)
+    assert rank.index("x.ready") < rank.index("blocks_window")  # CC68: ready, waits on you comes first of all
     assert rank.index("blocks_window") < rank.index("x.blocks)") < rank.index("x.at")
     assert "In a terminal" not in SCRIPT and "GROUPS" not in SCRIPT
     body = SCRIPT.split("function drawCards()", 1)[1].split("\n  }\n", 1)[0]
@@ -250,3 +251,17 @@ def test_round_4_css():
     assert ".card-head .age" not in STYLE
     code = re.search(r"\.resume code \{([^}]*)\}", STYLE).group(1)
     assert code.count("overflow-wrap") == 1 and "max-height" not in code
+
+
+# --- CC68: Enhanced Auto Mode ----------------------------------------------------------------------------------------
+
+def test_the_pill_reads_auto_n_of_max_m_and_fixed_stays_running_cap_n():
+    assert '"Auto · " + (c.cap ?? "?") + " of max " + (c.cap_max ?? "?")' in SCRIPT
+    assert '"Running · cap " + (c.cap ?? "?")' in SCRIPT and 'c.mode === "auto"' in SCRIPT
+
+
+def test_ready_rows_get_the_badge_and_the_heading_counts_them():
+    assert '"ready, waits on you"' in SCRIPT
+    assert '" could run now if you answer"' in SCRIPT
+    assert "const k = readyCount();" in SCRIPT
+    assert re.search(r"\(k \? .*could run now if you answer", SCRIPT)  # no clause when 0

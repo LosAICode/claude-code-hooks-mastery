@@ -17,6 +17,12 @@ Starts: while working < ``cap``, memory is OK (``slots.guard_reason``) and the w
 (``usage_cache.summary``; no data = no start), in ``cc next --parallel`` order (``prompt_plan.next_prompts``: deps,
 holds, run-last, overlaps, live holders), skipping ``needs_owner`` prompts and any the conductor already tracks
 (and, when ``only`` lists refs, every other one: CC61's cap-1 proof).
+CC68 Enhanced Auto Mode (``cap_mode: auto``): the cap follows memory. A tick starts at most ONE more session, while
+MemAvailable >= ``mem_floor_gb`` (2.5 GB), up to ``cap_max`` (4), and never stops a running one. A prompt whose
+``cost`` says it spends credits or runs a build (``paid_reason``) waits for the owner's Start (``only`` or
+``owner_starts``). Each prompt skipped only for the owner while there is room is in ``ready_waits``: the Approval
+Desk ranks those first. A closed queue (``only == ["none"]``) and the kill switch still win. ``cap_mode: fixed``
+(the default) is the CC60-CC67 behaviour with ``cap``.
 Launch = ``claude --bg -n cc-<module>-<ID> --model <plan model> --permission-mode plan --settings
 <conductor-settings.json> "run <full path>"`` with ``CC_CONDUCTOR=1``: the session claims itself, plans, and stops at
 its plan dialog.
@@ -31,6 +37,7 @@ import copy
 import fcntl
 import json
 import os
+import re
 import secrets
 from contextlib import contextmanager
 from datetime import datetime
@@ -43,7 +50,13 @@ FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "cap": 4,
-    "pace_stop_pct": 80,
+    "pace_stop_pct": 90,  # CC68 (owner 11-28): was 80
+    # CC68 Enhanced Auto Mode: "auto" starts one more session per tick while MemAvailable >= mem_floor_gb, up to
+    # cap_max; "fixed" uses ``cap``. Auto also skips a paid prompt until the owner Starts it (``owner_starts``).
+    "cap_mode": "fixed",
+    "mem_floor_gb": 2.5,
+    "cap_max": 4,
+    "owner_starts": [],
     "stage_minutes": {"plan": 45, "build": 180},
     "launch_grace_s": 300,  # a launch (or a resume's copy) not yet in `claude agents` is still starting
     "plan_model": "claude-fable-5-2",
@@ -68,6 +81,23 @@ def config(spec: dict[str, Any] | None) -> dict[str, Any]:
 
 def session_name(ref: str) -> str:
     return "cc-" + ref.replace("/", "-")
+
+
+# CC68: what a prompt's ``cost`` line says the session itself spends. Free phrases go first ("0 credits", "no build",
+# "only to build", "rides the next owner-approved … build", "a paid live proof goes to the owner first"), then any
+# dollar amount, credit, cents or build left over is paid. ``prompt_plan.cost_rank`` is too coarse here: it reads
+# "session tokens only to build; 0 credits" as paid.
+_COST_FREE = re.compile(r"\b(?:no|0|zero)[\s-]+(?:AI\s+)?(?:credits?|cr)\b|\bno\b[^;,.()]*\bbuilds?\b"
+                        r"|\bto build\b|\brides the next\b[^;()]*\bbuild\b|[^;()]*\bgoes to the owner first\b",
+                        re.IGNORECASE)
+_COST_PAID = re.compile(r"\$\s?\d|\bcredits?\b|\d\s*cr\b|\bcents?\b|\bbuilds?\b", re.IGNORECASE)
+
+
+def paid_reason(cost: Any) -> str:
+    """The words in a ``cost`` line that make the prompt paid ("" = free): such a prompt never auto-starts (owner
+    11-28: prompts that need credits wait on the owner's Start)."""
+    m = _COST_PAID.search(_COST_FREE.sub(" ", str(cost or "")))
+    return m.group(0) if m else ""
 
 
 # --- state ----------------------------------------------------------------------------------------------------------
@@ -202,7 +232,8 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     ``inp``: now, cfg (``config()``), agents (``claude agents --json --all``), asks (``prompt_asks.load()``),
     status/holder ({ref: prompt status / session_id}), live (live session ids), candidates ([{ref, path,
     needs_owner}] in ``cc next --parallel`` order), guard (``slots.guard_reason()``), pace (week %, None = no data),
-    plan_files ({sid: plan path}).
+    plan_files ({sid: plan path}), mem_gb (MemAvailable in GB, None = unread; CC68 auto mode only). Candidates may
+    carry ``cost`` (the prompt's cost line). ``out`` also has mode, cap (effective) and ready_waits [{ref, why}].
     """
     c, now = inp["cfg"], inp["now"]
     st = copy.deepcopy(state) if state else {}
@@ -303,21 +334,41 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         stop = "no usage data: the week's pace is unknown"
     elif inp["pace"] >= c["pace_stop_pct"]:
         stop = f"pace {inp['pace']:.0f}% of the week >= {c['pace_stop_pct']}%: running sessions finish, none start"
+    auto = c.get("cap_mode") == "auto"
+    mem = inp.get("mem_gb")
+    if auto and not stop:  # CC68: the next start needs room for a session and its builder
+        if mem is None:
+            stop = "memory unknown: MemAvailable could not be read"
+        elif mem < c["mem_floor_gb"]:
+            stop = f"memory below floor: {mem:.1f} GB < {float(c['mem_floor_gb']):.1f} GB"
     if stop:
         out["stops"].append(stop)
+    # CC68: auto ramps by one per tick (MemAvailable lags a launch, so the next tick re-reads it) and never stops a
+    # running session; ``cap`` = the effective cap, ``room`` = what is free whatever memory says (``ready_waits``)
+    cap = min(c["cap_max"], working + 1) if auto else c["cap"]
+    out.update(mode="auto" if auto else "fixed", cap=cap if auto and not stop else (working if auto else cap),
+               ready_waits=[])
+    room = (c["cap_max"] if auto else c["cap"]) - working
+    queued = set(c.get("only") or []) | set(c.get("owner_starts") or [])
     for cand in inp["candidates"]:
         ref = cand["ref"]
         holder = inp["holder"].get(ref)
+        paid = paid_reason(cand.get("cost")) if auto and ref not in queued and ref not in sessions else ""
         why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
                "not in `only`" if c.get("only") and ref not in c["only"] and ref not in sessions else
+               "costs credits: waits on your Start" if paid else
                f"tracked ({sessions[ref]['state']})" if ref in sessions else
                f"held by live session {holder[:8]}" if holder and holder in inp["live"] else
                stop if stop else
-               f"cap {c['cap']} reached ({working} working)" if working >= c["cap"] else "")
+               f"auto cap {cap} of max {c['cap_max']} reached ({working} working)" if auto and working >= cap else
+               f"cap {c['cap']} reached ({working} working)" if not auto and working >= c["cap"] else "")
         if ref in sessions and sessions[ref]["state"] == "parked":
             why = "parked"
         if why:
             out["next"].append({**cand, "verdict": "skip", "why": why})
+            owner = why in ("parked", "not in `only`") or why.startswith(("needs owner", "costs credits"))
+            if owner and len(out["ready_waits"]) < room:  # it would start now but for the owner
+                out["ready_waits"].append({"ref": ref, "why": why})
             continue
         name = session_name(ref)
         acts.append({"do": "launch", "ref": ref, "path": cand["path"], "name": name,
@@ -325,7 +376,8 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         sessions[ref] = {"ref": ref, "name": name, "sid": None, "stage": "plan", "state": "working",
                          "launched_at": now, "stage_at": now, "retired": [], "path": cand["path"]}
         working += 1
-        out["next"].append({**cand, "verdict": "start", "why": f"next in `cc next` order ({working}/{c['cap']})"})
+        out["next"].append({**cand, "verdict": "start", "why": f"next in `cc next` order ({working}/{cap}"
+                                                                + (f" of max {c['cap_max']})" if auto else ")")})
     return out
 
 

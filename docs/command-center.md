@@ -1433,7 +1433,7 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   - **Finished** (on-main, deployed, done, skipped, superseded, blocked) with no ask left → `claude stop`, entry
     dropped (one task per session). An ask comes first: a review asked at on-main is answered into the session.
   - **Starts** while working < `cap` (default 4), `slots.guard_reason()` is None and the week's pace
-    (`usage_cache.summary`'s `pct`) is under `pace_stop_pct` (80; no usage data = no start). Order and rules are
+    (`usage_cache.summary`'s `pct`) is under `pace_stop_pct` (90 since CC68, was 80; no usage data = no start). Order and rules are
     `prompt_plan.next_prompts(view, umap, parallel=True)`, the `cc next --parallel` list (deps, project holds,
     run-last, overlaps, live holders); it also skips `needs_owner` prompts and any it already tracks (parked ones
     too). Launch: `CC_CONDUCTOR=1 claude --bg -n cc-<module>-<ID> --model claude-fable-5-2 --permission-mode plan
@@ -1454,7 +1454,29 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   finished ref is marked "never starts"), and each tick's head line names it. Or press **Start** on the Approval
   Desk (below). A queued prompt still waits for the cap and the week's pace, files its plan card and waits for
   Approve, and files its cost ask when it needs credits.
-- **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (80), `stage_minutes`,
+- **Enhanced Auto Mode (CC68, owner 11-28).** `cap_mode: "auto"` makes the cap follow memory instead of `cap`:
+  - a tick starts at most ONE more session (MemAvailable lags a launch; the next tick re-reads it), only while
+    MemAvailable >= `mem_floor_gb` (2.5 GB, 1 GB above the slots guard) and the pace is under `pace_stop_pct`, up to
+    `cap_max` (4). Effective cap = `min(cap_max, working + 1)`, else `working`: it never stops a running session.
+    Below the floor the tick says "memory below floor: X GB < 2.5 GB".
+  - **Paid prompts wait on the owner.** A candidate whose `cost` line names a dollar amount, credits, cents or a
+    build (`prompt_conduct.paid_reason`; "0 credits", "no build", "only to build", "rides the next owner-approved
+    … build" and "a paid live proof goes to the owner first" are free) is skipped as "costs credits: waits on your
+    Start". A Start (page or `conduct add`) on the open queue writes `owner_starts` (the queue stays open) and lets
+    it through. `needs_owner` prompts never auto-start, Start or not. This is also what keeps a NeuroGen AI build
+    from auto-starting.
+  - **Ready, waits on you.** Each candidate skipped only for the owner (needs owner, costs credits, parked, not in
+    a closed/limited queue), at most `cap_max - working` of them and never by memory, is in the board's
+    `ready_waits`. Its card or Needs-you row (a `ready` row when it has none) carries `ready: true`, as does every
+    conductor session's plan card. The page ranks ready rows first and heads the list "Needs you · N · K could
+    run now if you answer" (no clause at 0).
+  - **What still wins:** Pause all / `conduct off`, and a closed queue (`only: ["none"]`) start nothing in auto too.
+  - **Back to fixed:** `cap_mode: "fixed"` (the default) is the CC60-CC67 behaviour with `cap`.
+  - The board's `conduct` gains `mode`, `cap_max`, `mem_gb` (and `cap` is the effective cap); `board_hash` leaves
+    out `mem_gb`, and `cap` in auto, so memory never relaunches a billed sync.
+  - `cc conduct --dry-run --mem-floor GB` decides as if the floor were GB (refused without `--dry-run`).
+- **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (90), `cap_mode`
+  (fixed), `mem_floor_gb` (2.5), `cap_max` (4), `owner_starts` ([]), `stage_minutes`,
   `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
   `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
   set it for cron, whose PATH is short).

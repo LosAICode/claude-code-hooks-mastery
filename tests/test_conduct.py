@@ -26,8 +26,9 @@ REPO = Path(__file__).resolve().parents[1]
 
 # --- decide(): pure ----------------------------------------------------------------------------------------------
 
-def cand(n, needs_owner=""):
-    return {"ref": f"ops/CC{n}", "path": f"/r/docs/Prompts/ops/Ops-CC{n}-X.md", "needs_owner": needs_owner}
+def cand(n, needs_owner="", cost=""):
+    return {"ref": f"ops/CC{n}", "path": f"/r/docs/Prompts/ops/Ops-CC{n}-X.md", "needs_owner": needs_owner,
+            "cost": cost}
 
 
 def entry(ref, sid, state="working", stage="plan", at=T - 60, **kw):
@@ -81,9 +82,9 @@ def test_sessions_waiting_on_the_owner_do_not_count():
     assert {r["ref"]: r["state"] for r in out["rows"]} == {"ops/CC8": "waiting_owner", "ops/CC9": "waiting_owner"}
 
 
-@pytest.mark.parametrize("pace,why", [(80.0, "pace 80% of the week"), (91.5, "pace 92% of the week"),
+@pytest.mark.parametrize("pace,why", [(90.0, "pace 90% of the week"), (91.5, "pace 92% of the week"),
                                       (None, "no usage data")])
-def test_pace_at_80_percent_or_unknown_stops_new_starts(pace, why):
+def test_pace_at_90_percent_or_unknown_stops_new_starts(pace, why):  # CC68: was 80
     out = pcd.decide({}, inp(pace=pace, candidates=[cand(1)]))
     assert launched(out) == [] and any(why in s for s in out["stops"])
 
@@ -581,3 +582,148 @@ def test_the_tick_names_the_queue(cbox, tmp_path, capsys):
 
 def test_add_and_remove_need_a_ref(cbox, capsys):
     assert run("conduct", "add") == 1 and "needs a prompt" in capsys.readouterr().err
+
+
+# --- CC68: Enhanced Auto Mode (a memory-driven cap, the open queue, paid prompts wait on a Start) -----------------
+
+def auto(**over):
+    return pcd.config({"conduct": {"enabled": True, "cap_mode": "auto", **over}})
+
+
+def auto_tick(state, cands, mem_gb=4.0, **over):
+    return pcd.decide(state, inp(cfg=auto(), candidates=cands, mem_gb=mem_gb, **over))
+
+
+def working_entries(refs):
+    return {"sessions": {r: entry(r, "s" + r[-1]) for r in refs}}
+
+
+def test_auto_mode_starts_one_per_tick_while_memory_is_above_the_floor_up_to_cap_max():
+    cands = [cand(n) for n in range(1, 7)]
+    st, started = {}, []
+    for _ in range(6):
+        out = auto_tick(st, cands)
+        started += launched(out)
+        assert len(launched(out)) <= 1  # MemAvailable lags a launch: one start per tick
+        st = out["state"]
+        for e in st["sessions"].values():  # each launched session shows as busy next tick
+            e["sid"] = e["sid"] or "x" + e["ref"][-1]
+    assert started == ["ops/CC1", "ops/CC2", "ops/CC3", "ops/CC4"]  # cap_max 4 by default
+    assert pcd.DEFAULTS["cap_max"] == 4 and pcd.DEFAULTS["mem_floor_gb"] == 2.5
+
+
+def test_auto_mode_starts_none_below_the_memory_floor_and_says_so():
+    out = auto_tick({}, [cand(1)], mem_gb=2.1)
+    assert launched(out) == []
+    assert "memory below floor: 2.1 GB < 2.5 GB" in out["stops"]
+    assert any(r["why"] == "memory below floor: 2.1 GB < 2.5 GB" for r in out["next"])
+    out = auto_tick({}, [cand(1)], mem_gb=None)
+    assert launched(out) == [] and any("memory unknown" in s for s in out["stops"])
+
+
+def test_auto_mode_never_stops_a_running_session_when_memory_drops():
+    st = working_entries(["ops/CC8", "ops/CC9"])
+    out = auto_tick(st, [cand(1)], mem_gb=1.9, agents=[agent("cc-ops-CC8", "s8"), agent("cc-ops-CC9", "s9")],
+                    status={"ops/CC8": "running", "ops/CC9": "running"})
+    assert out["actions"] == [] and set(out["state"]["sessions"]) == {"ops/CC8", "ops/CC9"}
+
+
+@pytest.mark.parametrize("pace,starts", [(89.0, True), (90.0, False), (95.0, False)])
+def test_the_pace_stop_is_90_percent(pace, starts):
+    assert pcd.DEFAULTS["pace_stop_pct"] == 90
+    out = auto_tick({}, [cand(1)], pace=pace)
+    assert bool(launched(out)) is starts
+    out = pcd.decide({}, inp(pace=pace, candidates=[cand(1)]))  # fixed mode too
+    assert bool(launched(out)) is starts
+
+
+def test_fixed_mode_is_the_default_and_unchanged():
+    assert pcd.DEFAULTS["cap_mode"] == "fixed"
+    out = pcd.decide({}, inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 2}}), mem_gb=0.1,
+                             candidates=[cand(1), cand(2), cand(3, cost="~575 credits")]))
+    assert launched(out) == ["ops/CC1", "ops/CC2"]  # two in one tick, memory floor and paid skip are auto-only
+
+
+def test_a_closed_queue_starts_nothing_in_auto_mode():
+    out = pcd.decide({}, inp(cfg=auto(only=["none"]), mem_gb=6.0, candidates=[cand(1), cand(2)]))
+    assert launched(out) == [] and all(r["why"] == "not in `only`" for r in out["next"])
+
+
+def test_auto_mode_skips_needs_owner_and_takes_the_open_queue_in_order():
+    out = auto_tick({}, [cand(1, needs_owner="yes: pick a tier"), cand(2), cand(3)])
+    assert launched(out) == ["ops/CC2"]
+    assert out["next"][0]["why"].startswith("needs owner") and "cap 1" in out["next"][2]["why"]
+
+
+@pytest.mark.parametrize("cost", ["session tokens; then at most 1 owner-approved build (~575 credits)",
+                                  "session tokens; proof costs real provider minutes (< $0.05)",
+                                  "session tokens; the live proof is one real Premium voice call (~15-30 credits)",
+                                  "starts one NeuroGen AI build",
+                                  "session tokens; pure and sandbox tests free; proof = 1 owner-approved build"])
+def test_a_paid_prompt_waits_on_the_owners_start_in_auto_mode(cost):
+    assert pcd.paid_reason(cost)
+    out = auto_tick({}, [cand(1, cost=cost), cand(2)])
+    assert launched(out) == ["ops/CC2"]
+    assert out["next"][0]["why"] == "costs credits: waits on your Start"
+    out = pcd.decide({}, inp(cfg=auto(owner_starts=["ops/CC1"]), mem_gb=4.0, candidates=[cand(1, cost=cost)]))
+    assert launched(out) == ["ops/CC1"]  # the owner's Start lets it through
+
+
+@pytest.mark.parametrize("cost", ["session tokens only; 0 credits", "session tokens only to build; 0 credits",
+                                  "session tokens only; no build", "session tokens only; 0 AI credits",
+                                  "session tokens only; proof rides the next owner-approved funnel build",
+                                  "session tokens only; 0 credits for the fixes and probes (a paid live proof goes "
+                                  "to the owner first)", "session tokens only; no build, no AI credits",
+                                  "session tokens only; proof 0 cr on a probe project (no build)", "", None])
+def test_free_cost_lines_are_not_paid(cost):
+    assert pcd.paid_reason(cost) == ""
+
+
+def test_ready_waits_are_owner_reason_skips_with_free_capacity_and_ignore_memory():
+    cands = [cand(1, needs_owner="yes: pick a tier"), cand(2, cost="~575 credits"), cand(3)]
+    hi, lo = auto_tick({}, cands, mem_gb=6.0), auto_tick({}, cands, mem_gb=1.0)
+    assert hi["ready_waits"] == lo["ready_waits"] == [
+        {"ref": "ops/CC1", "why": "needs owner: yes: pick a tier"},
+        {"ref": "ops/CC2", "why": "costs credits: waits on your Start"}]
+    st = working_entries(["ops/CC6", "ops/CC7", "ops/CC8", "ops/CC9"])  # cap_max reached: nothing is free
+    full = auto_tick(st, cands, agents=[agent(f"cc-ops-CC{n}", f"s{n}") for n in (6, 7, 8, 9)],
+                     status={f"ops/CC{n}": "running" for n in (6, 7, 8, 9)})
+    assert full["ready_waits"] == []
+    closed = pcd.decide({}, inp(cfg=auto(only=["none"]), mem_gb=4.0, candidates=[cand(3)]))
+    assert closed["ready_waits"] == [{"ref": "ops/CC3", "why": "not in `only`"}]
+
+
+def test_the_slots_guard_still_wins_in_auto_mode():
+    out = auto_tick({}, [cand(1)], mem_gb=6.0, guard="MemAvailable 1.20 GB < 1.5 GB")
+    assert launched(out) == [] and any("MemAvailable 1.20" in s for s in out["stops"])
+
+
+def test_conduct_dry_run_shows_the_auto_line_and_a_floor_override(cbox, tmp_path, capsys, monkeypatch):
+    import slots
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"]["cap_mode"] = "auto"
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    real = slots.memory()
+    monkeypatch.setattr(slots, "memory", lambda: {**real, "available_kb": int(3.1 * 1048576)})
+    assert run("conduct", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "auto · cap 1 of max 4 · memory 3.1 GB (floor 2.5)" in out.splitlines()[0]
+    assert re.search(r"start\s+ops/CC99\s+run ", out) and argv_lines(tmp_path) == []
+    assert run("conduct", "--dry-run", "--mem-floor", "99") == 0
+    out = capsys.readouterr().out
+    assert "memory below floor: 3.1 GB < 99.0 GB" in out and argv_lines(tmp_path) == []
+    assert run("conduct", "--mem-floor", "99") == 1  # never on a live tick
+    assert "--dry-run" in capsys.readouterr().err
+
+
+def test_in_auto_mode_add_on_an_open_queue_keeps_it_open(cbox, tmp_path, capsys):
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"].update(cap_mode="auto", only=[])
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    assert run("conduct", "add", "ops/CC99") == 0
+    got = conduct_cfg(tmp_path)
+    assert got["only"] == [] and got["owner_starts"] == ["ops/CC99"]
+    assert "queued ops/CC99" in capsys.readouterr().out
+    assert run("conduct", "remove", "ops/CC99") == 0
+    got = conduct_cfg(tmp_path)
+    assert got["only"] == [] and got["owner_starts"] == []  # still open: nothing closes it but `close`
