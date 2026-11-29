@@ -167,3 +167,21 @@ def test_one_ranked_list_blocks_before_age_and_no_group_headings():
     assert "In a terminal" not in SCRIPT and "GROUPS" not in SCRIPT
     body = SCRIPT.split("function renderCards()", 1)[1].split("\n  }\n", 1)[0]
     assert 'el("h2"' not in body and "openCards()" in body and "needItems()" in body
+
+
+def test_rows_are_compact_a_two_line_preview_and_one_row_copy_lines():
+    """CC67 add-on: the owner sees what waits without scrolling: a card's preview is 2 lines (CSS, not a JS cut), a line
+    to copy sits beside its Copy button, the answer buttons fit one row at phone width."""
+    assert re.search(r"\.preview \{[^}]*-webkit-line-clamp: 2;", STYLE)
+    assert re.search(r"\.resume \{[^}]*flex-wrap: nowrap", STYLE)
+    assert re.search(r"\.resume code \{[^}]*flex: 1 1 auto;[^}]*overflow: auto", STYLE)
+    assert re.search(r"\.actions button \{[^}]*padding: 0 12px", STYLE)
+
+
+def test_a_hand_row_keeps_its_details_folded():
+    body = SCRIPT.split("function handCard(c)", 1)[1].split("\n  function ", 1)[0]
+    assert 'el("details", "more")' in body
+    for what in ('"Last message"', '"Started in "', "c.sid", '"Its terminal hung up and the session stopped."'):
+        assert all("more.append(" in x for x in body.splitlines() if what in x), what
+    assert "art.append(copyRow(c.resume" in body  # the /resume line stays visible
+    assert 'head.append(el("span", "ref", c.name' not in body  # no separate sid chip
