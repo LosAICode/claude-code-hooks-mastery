@@ -57,9 +57,9 @@ def test_the_heading_count_and_the_gauge_are_one_number():
 
 
 def test_one_primary_approve_per_card_render_path():
-    assert SCRIPT.count('el("button", "approve"') == 2  # the answer row, and Send in the change box
+    assert SCRIPT.count('btn("approve"') == 2  # the answer row, and Send in the change box
     body = SCRIPT.split("function card(c)", 1)[1].split("\n  function ", 1)[0]
-    assert body.count('el("button", "approve"') == 2
+    assert body.count('btn("approve"') == 2
 
 
 def test_every_button_has_visible_text_or_an_aria_label():
@@ -165,7 +165,7 @@ def test_one_ranked_list_blocks_before_age_and_no_group_headings():
     rank = re.search(r"const rank = \(x\) => \[(.*?)\];", SCRIPT).group(1)
     assert rank.index("blocks_window") < rank.index("x.blocks)") < rank.index("x.at")
     assert "In a terminal" not in SCRIPT and "GROUPS" not in SCRIPT
-    body = SCRIPT.split("function renderCards()", 1)[1].split("\n  }\n", 1)[0]
+    body = SCRIPT.split("function drawCards()", 1)[1].split("\n  }\n", 1)[0]
     assert 'el("h2"' not in body and "openCards()" in body and "needItems()" in body
 
 
@@ -180,7 +180,7 @@ def test_rows_are_compact_a_two_line_preview_and_one_row_copy_lines():
 
 def test_a_hand_row_keeps_its_details_folded():
     body = SCRIPT.split("function handCard(c)", 1)[1].split("\n  function ", 1)[0]
-    assert 'el("details", "more")' in body
+    assert "showMe(c.id" in body
     for what in ('"Last message"', '"Started in "', '"Session "', '"Its terminal hung up and the session stopped."'):
         assert all("more.append(" in x for x in body.splitlines() if what in x), what
     assert "art.append(copyRow(c.resume" in body  # the /resume line stays visible
