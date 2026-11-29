@@ -3515,6 +3515,11 @@ def queue_add(view: View, ref: str) -> str:
     if p.status in pcd.FINISHED:
         raise ValueError(f"{ref_of(p)} is {p.status}: it would never start, not queued")
     r, was = ref_of(p), []
+    if _auto_open():  # CC68: a Start on the open auto queue OKs this prompt (a paid one too); the queue stays open
+        starts = _set_conduct_key("owner_starts", lambda cur: (
+            was.append(r in (cur or [])) or (list(cur or []) if r in (cur or []) else [*(cur or []), r])))[1]
+        return f"{'already queued' if was[0] else 'queued'} {r} · {queue_line(view, [])} · owner Starts: " \
+               + ", ".join(starts)
 
     def edit(cur: list[str]) -> list[str]:
         cur = [x for x in cur if x != CLOSED]  # CC66: a real ref replaces the closed sentinel
@@ -3525,6 +3530,14 @@ def queue_add(view: View, ref: str) -> str:
     return f"{'already queued' if was[0] else 'queued'} {r} · {queue_line(view, only)}"
 
 
+def _auto_open() -> bool:
+    """CC68: auto mode with an open queue (``only == []``), where a Start or Remove edits ``owner_starts``."""
+    import prompt_conduct as pcd
+
+    c = pcd.config(pc.prompts_cfg(load_config()))
+    return c.get("cap_mode") == "auto" and not c.get("only")
+
+
 def queue_remove(view: View, ref: str, open_: bool) -> str:
     """CC64 ``conduct remove``: take a ref out. CC66: taking out the last one CLOSES the queue (``["none"]``,
     nothing starts); only ``open_`` (``--open``) empties it (= anything in ``cc next``)."""
@@ -3532,6 +3545,15 @@ def queue_remove(view: View, ref: str, open_: bool) -> str:
         r = ref_of(find_prompt(view, ref))
     except LookupError:
         r = ref.strip()
+    if _auto_open():  # CC68: take back an owner Start; the open queue stays open
+        def drop(cur: Any) -> list[str]:
+            cur = list(cur or [])
+            if r not in cur:
+                raise ValueError(f"{r} is not queued ({queue_line(view, [])})")
+            return [x for x in cur if x != r]
+
+        _set_conduct_key("owner_starts", drop)
+        return f"removed {r} · {queue_line(view, [])}"
 
     def edit(cur: list[str]) -> list[str]:
         if r not in cur:
@@ -3597,8 +3619,11 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
         ask = owner_ask(p)
         return "" if ANSWERED.match(ask) else ask  # "answered: <words>" asks nothing (the inbox's rule)
 
-    cands = [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": needs(by_rel[row["rel"]])}
+    cands = [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": needs(by_rel[row["rel"]]),
+              "cost": meta_str(by_rel[row["rel"]], "cost")}  # CC68: a paid prompt waits on the owner's Start
              for row in pp.next_prompts(view, umap, True)["start"] if row["rel"] in by_rel]
+    kb = slots.memory().get("available_kb")  # CC68: auto mode's cap follows MemAvailable (slots' own reader)
+    mem_gb = None if kb is None else kb / 1048576
     ucfg = (view.spec or {}).get("usage")
     pace = uc.summary(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg, view.now)["pct"] \
         if isinstance(ucfg, dict) else None
@@ -3616,7 +3641,7 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
             "status": {ref_of(p): p.status for p in view.prompts},
             "holder": {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")},
             "live": set(view.live), "candidates": cands, "guard": slots.guard_reason(), "pace": pace,
-            "plan_files": plan_files}, None
+            "plan_files": plan_files, "mem_gb": mem_gb}, None
 
 
 def cmd_conduct(view: View, args: argparse.Namespace) -> int:
@@ -3650,6 +3675,12 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     import prompt_sync as ps
 
     c = pcd.config(view.spec)
+    if args.mem_floor is not None:  # CC68: the proof's "floor above MemAvailable" check, never on a live tick
+        if not args.dry_run:
+            print("conduct: --mem-floor needs --dry-run (the live floor is prompts.conduct.mem_floor_gb)",
+                  file=sys.stderr)
+            return 1
+        c["mem_floor_gb"] = args.mem_floor
     c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
     scfg = ps.config((view.spec or {}).get("conduct"))
     syncing = bool(scfg.get("enabled") and scfg.get("page_url"))
@@ -3683,7 +3714,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                     line = queue_open()
                 else:
                     raise ValueError(f"unknown op {op!r}")
-                c["only"] = pcd.config(pc.prompts_cfg(load_config())).get("only") or []
+                now_cfg = pcd.config(pc.prompts_cfg(load_config()))
+                c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
                 return line
 
             sync["msgs"] = ps.ingest(scfg, sst, view.now, lambda i, t, k: pa.answer(i, t, k, now=view.now),
@@ -3814,8 +3846,11 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     rows = [{"ref": r, "stage": e.get("stage"), "state": e.get("state")}  # after this tick's launches
             for r, e in sorted(out["state"].get("sessions", {}).items())]
     board = {
-        "conduct": {"on": on, "cap": c["cap"], "working": sum(1 for r in rows if r["state"] == "working"),
-                    "waiting": sum(1 for r in rows if r["state"] == "waiting_owner")},
+        "conduct": {"on": on, "cap": out.get("cap", c["cap"]),  # CC68: the effective cap (auto: follows memory)
+                    "working": sum(1 for r in rows if r["state"] == "working"),
+                    "waiting": sum(1 for r in rows if r["state"] == "waiting_owner"),
+                    "mode": out.get("mode", "fixed"), "cap_max": c["cap_max"],
+                    "mem_gb": None if inp.get("mem_gb") is None else round(inp["mem_gb"], 1)},
         "pace": {"pct": summ.get("pct"), "stop": c["pace_stop_pct"], "week_gone": summ.get("week_gone_pct")},
         "working": [item(r["ref"], stage=r["stage"], state=r["state"]) for r in rows],
         "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
@@ -3828,7 +3863,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "queue_closed": c.get("only") == [CLOSED],  # CC66: nothing starts
         "start": [item(x["ref"], cost=ps.redact(meta_str(by_ref[x["ref"]], "cost"))[:120],
                        needs_owner=ps.redact(x.get("needs_owner") or "")[:160],
-                       queued=x["ref"] in (c.get("only") or []))
+                       queued=x["ref"] in (c.get("only") or []) or x["ref"] in (c.get("owner_starts") or []))
                   for x in inp["candidates"] if x["ref"] in by_ref][:8],
         "start_applied_at": sst.get("start_applied_at"),
         "cards": cards + list(hand or []),
@@ -3842,7 +3877,54 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         needs_you_rows(view), view.now, held, {str(h.get("sid") or "") for h in hand or []},
         str((view.spec or {}).get("repo") or "."), titles,
         {str(h["ref"]).lower() for h in hand or [] if h.get("ref")})
+    mark_ready(board, out, held, titles)
     return ps.fit(board), uploads
+
+
+READY_DO = {"needs owner": "answer its needs_owner (cc set <ref> --needs-owner \"answered: …\"); the conductor starts it",
+            "costs credits": "press Start in Start next (it spends credits): the conductor starts it next tick",
+            "not in `only`": "the queue is closed: open it, or press Start on it",
+            "parked": "Retry it from its card, or `cc conduct add` it again"}
+
+
+def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[str]], titles: dict[str, str]) -> None:
+    """CC68 (owner 11-28: "I don't create bottlenecks"): every prompt the conductor would start now but for the owner
+    (``out["ready_waits"]``) and every conductor session's plan card is ``ready``. A ready prompt with no card or
+    Needs-you row gets a row of kind ``ready``. Ready rows go first, before the cap; ``ready_total`` counts them."""
+    import prompt_sync as ps
+
+    waits = list(out.get("ready_waits") or [])
+    board["ready_waits"] = [{"ref": w["ref"], "why": ps.redact(w["why"])[:160]} for w in waits]
+    refs = {w["ref"].lower() for w in waits}
+    mine = {r.lower() for r in (out.get("state") or {}).get("sessions", {})}
+    ready = set()
+    for card in board["cards"]:
+        ref = str(card.get("ref") or "").lower()
+        if ref and (ref in refs or (card.get("kind") == "plan" and ref in mine)):
+            card["ready"] = True
+            ready.add(ref)
+    for it in board["needs"]:
+        if it["ref"].lower() in refs:
+            it["ready"] = True
+            ready.add(it["ref"].lower())
+    extra = []
+    for w in waits:
+        if w["ref"].lower() in ready:
+            continue
+        hr = held.get(w["ref"].lower(), [])
+        why = ps.redact(w["why"])[:200]
+        extra.append({"kind": "ready", "ref": w["ref"], "title": titles.get(w["ref"], ""), "why": why, "at": "",
+                      "blocks": len(hr), "held_refs": hr[:HELD_REFS_CAP],
+                      "do": next((d for k, d in READY_DO.items() if why.startswith(k)), "").replace("<ref>", w["ref"]),
+                      "ready": True})
+        ready.add(w["ref"].lower())
+    if extra:
+        rows = sorted(board["needs"], key=lambda i: not i.get("ready"))  # stable: ready first, then CC67's rank
+        board["needs"] = (extra + rows)[:NEEDS_CAP]
+        board["needs_total"] += len(extra)
+    else:
+        board["needs"] = sorted(board["needs"], key=lambda i: not i.get("ready"))
+    board["ready_total"] = len(ready)
 
 
 def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
@@ -3903,8 +3985,12 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
     for r in out["rows"]:
         counts[r["state"]] = counts.get(r["state"], 0) + 1
     pace = f"{inp['pace']:.0f}%" if inp["pace"] is not None else "unknown"
+    mem = inp.get("mem_gb")
+    cap = (f"auto · cap {out.get('cap', 0)} of max {c['cap_max']} · memory "  # CC68
+           + (f"{mem:.1f} GB" if mem is not None else "unknown") + f" (floor {float(c['mem_floor_gb']):g})"
+           if out.get("mode") == "auto" else f"cap {c['cap']}")
     head = (f"Conduct · {'ON' if on else 'OFF'}" + (" · dry run: nothing is run" if dry else "")
-            + f" · cap {c['cap']} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
+            + f" · {cap} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
             + f" · parked {counts.get('parked', 0)} · pace {pace} (stop at {c['pace_stop_pct']}%)"
             + f" · memory {'OK' if not inp['guard'] else inp['guard']} · {queue_line(view, c.get('only'))}")
     lines = [head]
@@ -5403,6 +5489,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
     cnd.add_argument("--dry-run", action="store_true", help="print every action, run none")
+    cnd.add_argument("--mem-floor", dest="mem_floor", type=float, metavar="GB",
+                     help="CC68, with --dry-run only: decide as if prompts.conduct.mem_floor_gb were GB")
     cnd.add_argument("--json", action="store_true")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")

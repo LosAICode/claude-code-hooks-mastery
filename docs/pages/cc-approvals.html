@@ -97,6 +97,7 @@ article.card:has(> details.more) > .card-head { padding-right: 84px; }
 .badge.blocks { background: var(--stop); color: var(--go-ink); }
 .badge.cost { color: var(--cost); }
 .badge.perm { background: var(--stop); color: var(--go-ink); }
+.badge.ready { background: var(--go); color: var(--go-ink); } /* CC68: it would start now but for you */
 .where { font-weight: 700; }
 .resume { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; min-width: 0; }
 .resume code { flex: 1 1 auto; min-width: 0; padding: 4px 10px; background: var(--bg); border-radius: 8px; font: 0.8rem/1.5 var(--f-mono); user-select: all; overflow: auto; white-space: nowrap; overflow-wrap: normal; }
@@ -247,8 +248,10 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const answeredCards = () => ((board && board.cards) || []).filter((x) => answers[x.id] || x.sent);
   const needItems = () => { const b = board || {}; return b.needs || []; };
   const waitingCount = () => openCards().length + needItems().length;
-  const rank = (x) => [x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
-  const byRank = (x, y) => { const a = rank(x), b = rank(y); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; };
+  // CC68: "ready, waits on you" (it would start now but for the owner) comes before every other rule
+  const readyCount = () => [...openCards(), ...needItems()].filter((x) => x.ready).length;
+  const rank = (x) => [x.ready ? 0 : 1, x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
+  const byRank = (x, y) => { const a = rank(x), b = rank(y); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]; };
 
   // the oldest press the sync has not picked up past STALE_MS: an answer still on its card, a Start, a Pause
   function staleSince() {
@@ -264,7 +267,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
   function renderStrip() {
     const b = board || {}, c = b.conduct || {};
     const pill = $("conduct");
-    setText($("conduct"), !board ? "no sync yet" : c.on ? "Running · cap " + (c.cap ?? "?") : "Paused");
+    setText($("conduct"), !board ? "no sync yet" : !c.on ? "Paused" : c.mode === "auto"
+      ? "Auto · " + (c.cap ?? "?") + " of max " + (c.cap_max ?? "?") : "Running · cap " + (c.cap ?? "?"));
     pill.className = !board ? "pill" : c.on ? "pill on" : "pill off";
     $("pause").hidden = !owner || !board || !c.on || pausePending();
     $("g-working").textContent = (b.working || []).length;
@@ -376,11 +380,16 @@ footer { color: var(--muted); font-size: 0.8rem; }
     return d;
   }
 
+  // CC68: the conductor would start this now but for the owner
+  const readyBadge = (head, x) => { if (x.ready) head.append(el("span", "badge ready", "ready, waits on you")); };
+
   // CC67: a terminal item (cc's Needs you). It cannot be answered here: it shows the line to type, or why it waits.
   function needCard(n) {
     const art = el("article", "card"); art.dataset.kind = "need"; art.dataset.id = "need:" + n.kind + ":" + n.ref;
     const head = el("div", "card-head");
-    head.append(el("span", "badge", n.kind || "item"), el("span", "ref", n.ref || ""));
+    head.append(el("span", "badge", n.kind || "item"));
+    readyBadge(head, n);
+    head.append(el("span", "ref", n.ref || ""));
     art.append(head);
     if (n.title) art.append(el("h3", "title", n.title));
     const m = meta(n); if (m) art.append(m);
@@ -421,7 +430,9 @@ footer { color: var(--muted); font-size: 0.8rem; }
     const a = answers[c.id];
     const art = el("article", "card"); art.dataset.kind = KNOWN.has(c.kind) ? c.kind : "other"; art.dataset.id = c.id;
     const head = el("div", "card-head");
-    head.append(el("span", "badge", stalled(c) ? "stalled" : (c.kind || "card")), el("span", "ref", c.ref));
+    head.append(el("span", "badge", stalled(c) ? "stalled" : (c.kind || "card")));
+    readyBadge(head, c);
+    head.append(el("span", "ref", c.ref));
     if (typeof c.cost === "number") head.append(el("span", "badge cost", c.cost + " credits"));
     art.append(head);
     if (c.title) art.append(el("h3", "title", c.title));
@@ -472,7 +483,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const renderCards = () => keepFocus(drawCards);
   function drawCards() {
     const root = $("groups"); root.replaceChildren();
-    $("needs-h").textContent = board ? "Needs you · " + waitingCount() : "Needs you";
+    const k = readyCount();  // CC68: the capacity that sits idle because of the owner; no clause at 0
+    $("needs-h").textContent = board ? "Needs you · " + waitingCount() + (readyCount() ? " · " + k + " could run now if you answer" : "") : "Needs you";
     const rows = [...openCards().map((c) => ({ ...c, _card: true })), ...needItems()].sort(byRank);
     if (!rows.length) {
       const n = ((board && board.working) || []).length;
