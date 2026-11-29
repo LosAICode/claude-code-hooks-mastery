@@ -4976,6 +4976,27 @@ def proofs_legacy(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_priority(view: View, args: argparse.Namespace) -> int:
+    """Owner 11-29: ``priority`` shows, ``priority set <pattern>...`` replaces and ``priority clear`` empties
+    ``prompts.conduct.priority``: ``cc next`` (and so the desk) starts matching prompts first, in that order."""
+    import prompt_plan as pp
+
+    if args.action == "set" and not args.patterns:
+        print("priority set: name at least one pattern (module/ID glob such as ops/CC*, or a module)", file=sys.stderr)
+        return 2
+    if args.action in ("set", "clear"):
+        pats = [x.strip() for x in args.patterns if x.strip()] if args.action == "set" else []
+        _set_conduct_key("priority", lambda _: pats)
+    else:
+        pats = pp.priority_of(view.spec)
+    open_ = [p for p in view.prompts if p.status not in pc.CLOSED and not p.legacy]
+    for pat in pats:
+        if not any(pp.priority_rank([pat], p.module, p.id) == 0 for p in open_):
+            print(f"warning: {pat} matches no open prompt (kept)")
+    print("priority: " + (", ".join(pats) + " · then the rest by module" if pats else "none (module order)"))
+    return 0
+
+
 def cmd_next(view: View, args: argparse.Namespace) -> int:
     import prompt_plan as pp
 
@@ -6026,6 +6047,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     mo.add_argument("--summary", action="store_true", help="the session-start text instead")
     mo.add_argument("--dry-run", dest="dry_run", action="store_true",
                     help="CC46: what --write would close (night-proven fixes, issues of closed prompts); writes nothing")
+    pr = sub.add_parser("priority", help="the desk's start order: `set <pattern>...` (ops/CC*, crm), `clear`, or show")
+    pr.add_argument("action", nargs="?", choices=["show", "set", "clear"], default="show")
+    pr.add_argument("patterns", nargs="*", help="set: module/ID globs or module names, first = starts first")
     ho = sub.add_parser("hold", help="the owner holds a prompt: deploy-ready WAITs on it, deploy-run refuses it")
     ho.add_argument("ref", help="module/ID, ID or file name")
     ho.add_argument("--owner", required=True, metavar="QUOTE", help="the owner's words, quoted from this session")
@@ -6198,6 +6222,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_proofs(view, args)
     if args.cmd == "flow":
         return cmd_flow(view, args)
+    if args.cmd == "priority":
+        return cmd_priority(view, args)
     if args.cmd == "next":
         return cmd_next(view, args)
     if args.cmd == "top":

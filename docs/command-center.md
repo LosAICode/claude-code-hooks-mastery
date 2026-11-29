@@ -115,6 +115,7 @@ python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # at
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
 python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct close | conduct --queue | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1444,6 +1445,11 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   state not written; the only command it runs is `claude agents --json`. It ignores the switch and says so when off.
 - **`conduct on|off`**: writes `prompts.conduct.enabled` in the tracker config, the only key it changes (locked,
   tmp + replace). Off: a tick reports and does nothing.
+- **Start priority (owner 11-29).** `cc priority set <pattern>...` writes `prompts.conduct.priority` (the only key
+  it changes): `cc next` sorts matching prompts first, in pattern order (a case-insensitive `module/ID` glob such
+  as `ops/CC*`, or a module name such as `crm`), then the rest by module and order. The conductor walks `cc next`
+  in that order, so it starts them first, and a listed prompt wins a "listed to start" file overlap. `cc priority`
+  shows it; `cc priority clear` empties it. It ranks; it never holds (holds are `project_order`).
 - **Queue a prompt (CC64).** `cc conduct add <module/ID|file|path>` puts it in `prompts.conduct.only` (the only key
   it writes, under the same lock; stored as module/ID; an unknown ref or a finished one, `on-main` and later, is
   refused; adding twice is a no-op). `cc conduct remove <ref>` takes it out. CC66: removing the LAST one CLOSES
