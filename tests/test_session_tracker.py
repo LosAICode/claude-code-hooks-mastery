@@ -264,3 +264,16 @@ def test_hooks_exit_0_when_the_tracker_cannot_write(tmp_path):
                        ("user_prompt_submit.py", ("--log-only",))]:
         r = _run_hook(name, payload(tool_name="Read", tool_input={}, prompt="hi"), env, tmp_path, *args)
         assert r.returncode == 0, (name, r.stderr)
+
+
+def test_a_tool_call_is_recorded_only_for_its_own_session(tracker_env):
+    """CC71 item 5: UX18's row (2db387df) read "on: Record the cap_max change in memory". Traced 11-29: 2db387df ran
+    that Bash call itself (its transcript, 05:38Z, after the owner's cap_max ask in that session), so the tracker was
+    right. This pins it: an event changes only the file of the session its payload names."""
+    other = "ffff9999-0000-0000-0000-000000000000"
+    st.track("UserPromptSubmit", payload(prompt="hi"))
+    st.track("UserPromptSubmit", {"session_id": other, "cwd": "/tmp", "prompt": "hi"})
+    st.track("PostToolUse", {"session_id": other, "cwd": "/tmp", "tool_name": "Bash",
+                             "tool_input": {"command": "true", "description": "Record the cap_max change in memory"}})
+    assert st.load_session(other)["last_tool"] == "Bash: Record the cap_max change in memory"
+    assert state()["last_tool"] is None
