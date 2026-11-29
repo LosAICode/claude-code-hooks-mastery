@@ -45,7 +45,8 @@ def test_the_sticky_header_is_the_title_row_only():
 
 def test_the_script_reads_needs_blocks_and_at_and_words_the_meta_and_the_empty_line():
     assert "b.needs" in SCRIPT and ".blocks" in SCRIPT and ".at" in SCRIPT
-    assert '"blocks "' in SCRIPT and '"waited "' in SCRIPT
+    assert '"holds "' in SCRIPT and '" prompt"' in SCRIPT and '" prompts"' in SCRIPT and '"waited "' in SCRIPT
+    assert "held_refs" in SCRIPT and '" more"' in SCRIPT
     assert "Nothing needs you. " in SCRIPT and '" session working."' in SCRIPT and '" sessions working."' in SCRIPT
     assert "Needs you · " in SCRIPT
 
@@ -156,3 +157,13 @@ def test_cost_and_warn_text_reach_4_5_and_button_borders_3(theme):
     assert ratio(t["cost"], t["chip"]) >= 4.5 and ratio(t["cost"], t["panel"]) >= 4.5
     assert ratio(t["warn"], t["panel"]) >= 4.5
     assert ratio(t["line"], t["panel"]) >= 3 and ratio(t["line"], t["bg"]) >= 3
+
+
+def test_one_ranked_list_blocks_before_age_and_no_group_headings():
+    """Owner 11-28: a session holding 7 prompts sat in a last "In a terminal" group. One list: deploy window, then what
+    it holds back, then the oldest; any kind (a hand card too)."""
+    rank = re.search(r"const rank = \(x\) => \[(.*?)\];", SCRIPT).group(1)
+    assert rank.index("blocks_window") < rank.index("x.blocks)") < rank.index("x.at")
+    assert "In a terminal" not in SCRIPT and "GROUPS" not in SCRIPT
+    body = SCRIPT.split("function renderCards()", 1)[1].split("\n  }\n", 1)[0]
+    assert 'el("h2"' not in body and "openCards()" in body and "needItems()" in body

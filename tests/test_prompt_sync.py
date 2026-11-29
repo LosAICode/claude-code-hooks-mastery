@@ -653,7 +653,8 @@ def needs_rows(now):
 def needs(now, rows=None, **kw):
     import command_center as cc
 
-    args = {"blocks": {"ops/cc91": 2, "ops/cc92": 1}, "hand_sids": {"abab1212-0000-4000-8000-000000000008"},
+    args = {"held": {"ops/cc91": ["ops/CC95", "ops/CC96"], "ops/cc92": ["ops/CC97"]},
+            "hand_sids": {"abab1212-0000-4000-8000-000000000008"},
             "repo": "/opt/h", **kw}
     return cc.needs_items(rows if rows is not None else needs_rows(now), now, **args)
 
@@ -661,11 +662,11 @@ def needs(now, rows=None, **kw):
 def test_needs_carries_kind_ref_title_why_at_blocks_and_the_line_to_type():
     items, total = needs(T, titles={"ops/CC91": "Held one"})
     by = {i["kind"]: i for i in items}
-    assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "do"} for i in items)
+    assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do"} for i in items)
     plan, held, blocked = by["restart plan"], by["held"], by["blocked"]
-    assert plan["blocks"] == 2 and plan["do"] == 'cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
+    assert plan["blocks"] == 2 and plan["held_refs"] == ["ops/CC90", "crm/CRM3"] and plan["do"] == 'cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
     assert plan["at"] == iso((T - 3600) // 60 * 60)
-    assert held["title"] == "Held one" and held["blocks"] == 2 and held["do"] == 'cc unhold ops/CC91 --owner "<your words>"'
+    assert held["title"] == "Held one" and held["blocks"] == 2 and held["held_refs"] == ["ops/CC95", "ops/CC96"] and held["do"] == 'cc unhold ops/CC91 --owner "<your words>"'
     assert "not yet" in held["why"] and held["at"] == iso((T - 7200) // 60 * 60)
     assert blocked["blocks"] == 1 and blocked["why"] == "which provider?"
     assert blocked["do"] == "cc run /opt/h/docs/Prompts/ops/Ops-CC92-X.md"
@@ -701,9 +702,36 @@ def test_a_tick_puts_needs_and_card_blocks_on_the_board(sbox, tmp_path, capsys, 
     assert run("conduct") == 0
     b = payload(tmp_path, 1)["board"]
     (card,) = [c for c in b["cards"] if c["kind"] == "question"]
-    assert card["blocks"] == 1 and card["at"]
+    assert card["blocks"] == 1 and card["held_refs"] == ["ops/CC97"] and card["at"]
     assert b["needs_total"] == len(b["needs"]) >= 1
     row = next(i for i in b["needs"] if i["ref"] == "ops/CC96")
     assert row["kind"] == "blocked" and row["why"] == "which db?" and row["blocks"] == 0
-    assert set(row) == {"kind", "ref", "title", "why", "at", "blocks", "do"}
+    assert set(row) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do"}
     assert sync_state(tmp_path)["hash"] == ps.board_hash(b)
+
+
+def test_held_counts_follow_overlaps_and_waits_transitively(tmp_path, monkeypatch):
+    """Owner 11-28 (M22W4 held 7 BI prompts unseen): X on a branch overlaps pending Y, Z waits on Y: X holds Y and Z;
+    Y holds Z. Each held prompt counts once per holder."""
+    import command_center as cc
+    from conftest import commit_file, git
+
+    r = tmp_path / "proj"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    commit_file(r, "README.md", "x", "init", when="2026-10-30T08:00:00")
+    sha = commit_file(r, "modules/shared.py", "s", "x work", when="2026-10-30T09:00:00")
+    write_prompt(r, "sec/Sec-X1-A.md", {"id": "X1", "status": "on-branch", "commit": f'"{sha[:9]}"'})
+    write_prompt(r, "bi/Bi-Y1-A.md", {"id": "Y1", "status": "pending"}, "# Y1\nEdits `modules/shared.py`.\n")
+    write_prompt(r, "bi/Bi-Z1-A.md", {"id": "Z1", "status": "pending", "depends_on": "[Y1]"}, "# Z1\n")
+    write_prompt(r, "bi/Bi-W1-A.md", {"id": "W1", "status": "pending", "depends_on": "[Y1, Z1]"}, "# W1\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-q", "-m", "prompts", env={"GIT_AUTHOR_DATE": "2026-10-30T10:00:00",
+                                                  "GIT_COMMITTER_DATE": "2026-10-30T10:00:00"})
+    (tmp_path / "config.json").write_text(json.dumps({"prompts": {"repo": str(r), "root": "docs/Prompts"}}))
+    monkeypatch.setenv("SESSION_TRACKER_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("SESSION_TRACKER_DIR", str(tmp_path / "tracker"))
+    view = cc.View(cc.load_config(), T)
+    got = cc.held_counts(view, {})
+    assert got["sec/X1"] == 3 and got["bi/Y1"] == 2 and got["bi/Z1"] == 1 and "bi/W1" not in got
+    assert cc.held_refs(view, {})["sec/X1"] == ["bi/Y1", "bi/W1", "bi/Z1"]  # nearest first, W1 once
