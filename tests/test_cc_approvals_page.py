@@ -191,6 +191,7 @@ def test_a_hand_row_keeps_its_details_folded():
     for what in ('"Last message"', '"Started in "', '"Session "', '"Its terminal hung up and the session stopped."'):
         assert all("more.append(" in x for x in body.splitlines() if what in x), what
     assert "art.append(copyRow(c.resume" in body  # the /resume line stays visible
+    assert "copyRow(c.adopt" in body and 'c.id + ":adopt"' in body  # CC65: the adopt line, its own key
     assert 'head.append(el("span", "ref", c.name' not in body  # no separate sid chip
 
 

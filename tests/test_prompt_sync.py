@@ -373,6 +373,15 @@ def test_a_gone_process_gets_the_resume_line():
     assert (c["resume"], c["cwd"]) == (f"/resume {sid}", "")
 
 
+def test_a_gone_process_also_gets_the_adopt_line_and_a_running_one_does_not():
+    """CC65: beside /resume, the line that hands it to the conductor instead (it goes on in the background)."""
+    sid = "abcd1234-0000-0000-0000-000000000002"
+    (c,) = hands([hand(sid)])
+    assert c["adopt"] == "cc adopt abcd1234"
+    (c,) = hands([hand(sid)], {sid: {"tty": "pts/5", "name": "x"}})
+    assert c["adopt"] is None
+
+
 def test_a_hung_up_session_that_still_holds_an_open_prompt_gets_a_lost_card():
     got = hands([hand("input"), lost("hung"), hand("perm", PERMISSION, waited_min=0)], holders={"hung"})
     assert [(c["sid"], c["wait"]) for c in got] == [("perm", "permission"), ("hung", "lost"), ("input", "input")]

@@ -510,3 +510,24 @@ def test_sync_folder_must_be_outside_dot_claude_and_writable(tmp_path):
     assert got["approval page"].status == "WARN"
     got, _, _ = _coord(tmp_path / "e", {"sync": {"page_url": "http://x/y"}})
     assert got["approval page"].status == "WARN"
+
+
+# CC65: hand sessions outside tmux (a fake process tree: {pid: (ppid, comm)})
+TREE = {1: (0, "systemd"), 1173: (1, "sshd"), 10: (1173, "sshd-session"), 11: (10, "sshd-session"), 12: (11, "bash"),
+        13: (12, "claude"), 20: (1, "tmux: server"), 21: (20, "bash"), 22: (21, "claude"), 30: (1, "claude"),
+        31: (30, "2.1.332"), 32: (31, "2.1.332")}
+
+
+def test_a_hand_session_over_ssh_outside_tmux_warns_with_the_tmux_fix():
+    (c,) = cd.check_hand_sessions(TREE, which=lambda n: "/usr/bin/tmux")
+    assert (c.section, c.name, c.status) == ("Sessions", "hand session pid 13", "WARN")  # not 22 (tmux), 30, 32 (bg)
+    assert c.fix == ("start hand sessions in tmux: `tmux new -s <name>`, then `claude`; after a disconnect, "
+                     "`tmux attach -t <name>`")
+    (c,) = cd.check_hand_sessions(TREE, which=lambda n: None)
+    assert c.fix.startswith("install tmux first (`dnf install -y tmux`), then start hand sessions in tmux")
+
+
+def test_no_hand_session_outside_tmux_passes():
+    tree = {k: v for k, v in TREE.items() if k != 13}
+    (c,) = cd.check_hand_sessions(tree, which=lambda n: None)
+    assert (c.status, c.name) == ("PASS", "hand sessions")

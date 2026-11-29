@@ -727,3 +727,219 @@ def test_in_auto_mode_add_on_an_open_queue_keeps_it_open(cbox, tmp_path, capsys)
     assert run("conduct", "remove", "ops/CC99") == 0
     got = conduct_cfg(tmp_path)
     assert got["only"] == [] and got["owner_starts"] == []  # still open: nothing closes it but `close`
+
+
+# --- CC65: adopt a hand session whose terminal is gone ----------------------------------------------------------------
+
+H = "abcd1234-0000-4000-8000-000000000065"
+
+
+def hs(**kw):
+    """A hand session holding ops/CC99, started where the conductor resumes from (the hooks repo)."""
+    return {"sid": H, "ref": "ops/CC99", "path": "/r/docs/Prompts/ops/Ops-CC99-X.md", "status": "running",
+            "has_plan": False, "cwd": str(pcd.REPO), "kind": "interactive", **kw}
+
+
+RUNNING = {"pid": 4242, "count": 1}
+ANSWERS, DEAD, GONE = {"state": "answers", "lastack_s": 5.0}, {"state": "dead", "lastack_s": 300.0}, {"state": "gone"}
+
+
+def adopt(session=None, proc=None, peer=GONE, state=None, force=False):
+    return pcd.adopt_plan(session or hs(), proc, peer, state or {"sessions": {}}, force, pcd.config(None), T)
+
+
+def test_adopt_refuses_a_running_session_whose_peer_answers_unless_forced():
+    out = adopt(proc=RUNNING, peer=ANSWERS)
+    assert set(out) == {"refuse"} and "SSH link still answers" in out["refuse"] and "--force" in out["refuse"]
+    assert "last ACK 5 s ago" in out["refuse"]
+    out = adopt(proc=RUNNING, peer=ANSWERS, force=True)
+    assert [a["do"] for a in out["actions"]] == ["stop", "resume"] and out["actions"][0]["pid"] == 4242
+
+
+def test_adopt_stops_the_pid_then_resumes_when_the_peer_is_dead():
+    out = adopt(proc=RUNNING, peer=DEAD)
+    stop, resume = out["actions"]
+    assert stop == {"do": "stop", "pid": 4242, "sid": H}
+    assert resume["argv"][1:8] == ["--bg", "--resume", H, "-n", "cc-ops-CC99", "--model", "claude-fable-5-2"]
+    assert resume["argv"][-1] == pcd.ADOPTED and "the conductor adopted you (CC65)" in pcd.ADOPTED
+    assert resume["env"] == {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC99"}
+
+
+def test_adopt_of_a_gone_process_only_resumes():
+    out = adopt(proc=None, peer=GONE)
+    assert [a["do"] for a in out["actions"]] == ["resume"]
+
+
+def test_the_adopted_entry_retires_the_old_id_and_takes_its_stage_from_the_prompt():
+    e = adopt()["entry"]
+    assert e == {"ref": "ops/CC99", "name": "cc-ops-CC99", "sid": None, "stage": "plan", "state": "working",
+                 "launched_at": T, "stage_at": T, "retired": [H], "path": "/r/docs/Prompts/ops/Ops-CC99-X.md",
+                 "adopted": True}
+    assert adopt(hs(status="pending", has_plan=True))["entry"]["stage"] == "plan"
+    out = adopt(hs(has_plan=True))
+    assert out["entry"]["stage"] == "build"
+    assert out["actions"][0]["argv"][6:10] == ["--model", "claude-opus-5-5", "--permission-mode", "dontAsk"]
+
+
+def test_a_session_with_no_open_prompt_becomes_a_question_entry_that_only_resumes():
+    for s in (hs(ref=None, path=None, status=None), hs(status="on-main")):
+        out = adopt(s)
+        assert out["ref"] == "adopt/abcd1234" and out["entry"]["stage"] == "question"
+        assert [a["do"] for a in out["actions"]] == ["resume"]
+        assert out["actions"][0]["env"]["CC_CONDUCTOR_PROMPT"] == "adopt/abcd1234"
+
+
+def test_adopt_refuses_what_is_not_a_lost_hand_session():
+    mine = {"sessions": {"ops/CC1": entry("ops/CC1", None, retired=[H])}}
+    assert "conductor's session already" in adopt(state=mine)["refuse"]
+    assert "background session" in adopt(hs(kind="bg"))["refuse"]
+    tracked = {"sessions": {"ops/CC99": entry("ops/CC99", "other-sid")}}
+    assert "tracks ops/CC99 already" in adopt(state=tracked)["refuse"]
+    out = adopt(hs(cwd="/opt/neurogenserver"))
+    assert "started in /opt/neurogenserver" in out["refuse"] and f"/resume {H}" in out["refuse"]
+    assert "2 processes" in adopt(proc={"pid": 1, "count": 2}, peer=DEAD)["refuse"]
+    assert "does not run under SSH" in adopt(proc=RUNNING, peer={"state": "none"})["refuse"]  # tmux: attach to it
+
+
+def test_a_tick_over_an_adopted_entry_counts_it_and_asks_when_it_stops():
+    st = {"sessions": {"adopt/abcd1234": {**adopt(hs(ref=None, status=None))["entry"], "launched_at": T - 600,
+                                          "stage_at": T - 600}}}
+    out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 1}}), candidates=[cand(1)],
+                             agents=[agent("cc-adopt-abcd1234", "copy-1", "idle")]))
+    assert launched(out) == []  # the adopted session holds the one slot
+    (a,) = [a for a in out["actions"] if a["do"] == "ask"]
+    assert (a["ref"], a["kind"], a["sid"]) == ("adopt/abcd1234", "question", "copy-1")
+
+
+TREE = {1: (0, "systemd"), 1173: (1, "sshd"), 10: (1173, "sshd-session"), 11: (10, "sshd-session"), 12: (11, "bash"),
+        13: (12, "claude"), 20: (1, "tmux: server"), 21: (20, "bash"), 22: (21, "claude"), 30: (1, "claude"),
+        31: (30, "2.1.332"), 32: (31, "2.1.332")}
+
+
+def test_ssh_tmux_walks_the_ancestors():
+    assert pcd.ssh_tmux(TREE, 13) == ([11, 10], False)
+    assert pcd.ssh_tmux(TREE, 22) == ([], True)
+    assert pcd.ssh_tmux(TREE, 32) == ([], False)
+    assert pcd.ssh_tmux({5: (5, "claude")}, 5) == ([], False)  # a loop ends
+
+
+SS = ('0 0 10.0.0.1:22 10.0.0.9:56142 users:(("sshd-session",pid=11,fd=4),("sshd-session",pid=10,fd=4)) '
+      'timer:(keepalive,87min,0)\n'
+      '\t sack cubic rtt:132.5/22.0 lastsnd:15315 lastrcv:17718 lastack:15177 busy:582794ms\n'
+      '0 36 10.0.0.1:22 10.0.0.8:63242 users:(("sshd-session",pid=41,fd=4),("sshd-session",pid=40,fd=4)) '
+      'timer:(on,25sec,6)\n'
+      '\t sack cubic backoff:6 rtt:200/100 lastsnd:900 lastrcv:793089 lastack:793000\n')
+
+
+def test_peer_state_reads_ss():
+    assert pcd.peer_state(SS, [11, 10]) == {"state": "answers", "lastack_s": 15.177}
+    assert pcd.peer_state(SS, [41, 40]) == {"state": "dead", "lastack_s": 793.0}
+    assert pcd.peer_state(SS, [77])["state"] == "gone"
+    assert pcd.peer_state(SS, [])["state"] == "none"
+    assert pcd.peer_state(None, [11])["state"] == "answers"  # unreadable: never a reason to stop a process
+
+
+@pytest.fixture
+def abox(cbox, tmp_path, monkeypatch):
+    """The conductor box plus a hand session H that hung up holding ops/CC99, started in the conductor's cwd."""
+    files = tmp_path / "claude-sessions"
+    files.mkdir()
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(files))
+    write_prompt(cbox, "ops/Ops-CC99-X.md", {"id": "CC99", "status": "running", "session_id": H})
+    write_sessions(tmp_path / "tracker", [session(H, "ended", seen=30, end_reason="other", cwd=str(tmp_path))])
+    return files
+
+
+def test_adopt_dry_run_prints_the_plan_and_changes_nothing(abox, tmp_path, capsys):
+    assert run("adopt", H[:8], "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert f"dry run: adopt {H[:8]} as ops/CC99 (plan); peer gone" in out
+    assert f"--bg --resume {H} -n cc-ops-CC99" in out and "CC_CONDUCTOR_PROMPT=ops/CC99" in out
+    assert "nothing stopped, resumed or written" in out
+    assert argv_lines(tmp_path) == [] and conductor_state(tmp_path) is None
+
+
+def test_adopt_resumes_it_under_the_conductor_and_tracks_it(abox, tmp_path, capsys):
+    assert run("adopt", H[:8]) == 0
+    (line,) = argv_lines(tmp_path)
+    assert re.match(rf"--bg --resume {H} -n cc-ops-CC99 --model claude-fable-5-2 --permission-mode plan "
+                    r"--settings \S+ Your terminal is gone; the conductor adopted you \(CC65\)\.", line)
+    assert "CC_CONDUCTOR=1" in (tmp_path / "state" / "claude-env").read_text()
+    e = conductor_state(tmp_path)["sessions"]["ops/CC99"]
+    assert (e["retired"], e["sid"], e["adopted"], e["state"]) == ([H], None, True, "working")
+    assert "runs in the background as cc-ops-CC99" in capsys.readouterr().out
+    assert run("adopt", H[:8]) == 1  # twice: the conductor has it
+    assert "conductor's session already" in capsys.readouterr().err
+
+
+def test_adopt_keeps_the_id_when_the_copy_kept_it(abox, tmp_path):
+    set_agents(tmp_path, [agent("cc-ops-CC99", H, "busy")])
+    assert run("adopt", H[:8]) == 0
+    e = conductor_state(tmp_path)["sessions"]["ops/CC99"]
+    assert (e["sid"], e["retired"]) == (H, [])
+
+
+def test_a_failed_adopt_resume_writes_nothing(abox, tmp_path, fakebin, capsys):
+    (fakebin / "claude").write_text(FAKE_CLAUDE.replace('*) echo "started in the background" ;;',
+                                                        '*) echo "No conversation found" >&2; exit 1 ;;'))
+    assert run("adopt", H[:8]) == 1
+    assert "resume failed (exit 1): No conversation found" in capsys.readouterr().err
+    assert conductor_state(tmp_path) is None
+
+
+def test_adopt_refuses_an_unknown_or_short_prefix(abox, capsys):
+    assert run("adopt", "zzzz") == 2 and "matches no session" in capsys.readouterr().err
+    assert run("adopt", "abc") == 2
+
+
+def test_adopt_refuses_a_running_session_it_cannot_judge_dead(abox, tmp_path, capsys):
+    import subprocess as sp
+
+    import prompt_center as pc
+
+    child = sp.Popen(["sleep", "30"])
+    try:
+        (abox / f"{child.pid}.json").write_text(json.dumps({"pid": child.pid, "sessionId": H, "kind": "interactive",
+                                                            "cwd": str(tmp_path),
+                                                            "procStart": pc.proc_start(child.pid)}))
+        assert run("adopt", H[:8]) == 1
+        assert "--force" in capsys.readouterr().err and child.poll() is None  # not under a dead SSH link: kept
+        assert argv_lines(tmp_path) == [] and conductor_state(tmp_path) is None
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_adopt_stop_signals_exactly_the_recorded_process(abox):
+    import signal
+    import subprocess as sp
+    import threading
+    import time
+
+    import command_center as cc
+    import prompt_center as pc
+
+    child = sp.Popen(["sleep", "30"])
+    threading.Thread(target=child.wait, daemon=True).start()  # its parent reaps it, as bash does a hand session
+    rec = {"pid": child.pid, "sessionId": H, "procStart": pc.proc_start(child.pid)}
+    (abox / f"{child.pid}.json").write_text(json.dumps({**rec, "sessionId": "someone-else"}))
+    assert cc._adopt_stop(child.pid, H, signal.SIGTERM) is True and child.poll() is None  # another session's pid
+    (abox / f"{child.pid}.json").write_text(json.dumps(rec))
+    assert cc._adopt_stop(child.pid, H, signal.SIGTERM) is True
+    for _ in range(50):
+        if child.poll() is not None:
+            break
+        time.sleep(0.1)
+    assert child.returncode == -signal.SIGTERM
+
+
+def test_an_adopted_session_with_no_prompt_can_ask(abox, tmp_path, monkeypatch, capsys):
+    st = {"sessions": {"adopt/abcd1234": {"ref": "adopt/abcd1234", "adopted": True}}}
+    (tmp_path / "tracker" / "conductor.json").write_text(json.dumps(st))
+    monkeypatch.setenv("CC_CONDUCTOR", "1")
+    monkeypatch.setenv("CC_CONDUCTOR_PROMPT", "adopt/abcd1234")
+    assert run("ask", "question", "--text", "which branch?") == 0
+    (a,) = pa.open_asks()
+    assert (a["prompt"], a["kind"], a["text"]) == ("adopt/abcd1234", "question", "which branch?")
+    monkeypatch.setenv("CC_CONDUCTOR_PROMPT", "adopt/ffffffff")
+    assert run("ask", "question", "--text", "x") == 2 and "does not track it" in capsys.readouterr().err
