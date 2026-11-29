@@ -689,6 +689,8 @@ def test_needs_at_is_stable_between_ticks_so_an_unchanged_board_hashes_the_same(
         assert a == b
         assert ps.board_hash({"cards": [], "needs": a, "needs_total": 5}) == ps.board_hash(
             {"cards": [], "needs": b, "needs_total": 5})
+    moved = [{**i, "at": "2026-01-01T00:00:00+00:00"} for i in a]  # and an `at` alone never relaunches a sync
+    assert ps.board_hash({"cards": [], "needs": a}) == ps.board_hash({"cards": [], "needs": moved})
 
 
 def test_a_tick_puts_needs_and_card_blocks_on_the_board(sbox, tmp_path, capsys, monkeypatch):

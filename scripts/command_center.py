@@ -542,6 +542,43 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
     return items
 
 
+NEEDS_CAP = 20  # CC67: Needs-you items on the approval page's board
+
+
+def _needs_do(row: dict[str, Any], repo: str) -> str:
+    """CC67: the line the owner types for a Needs-you row, as ``cc_render.needs_you_block`` words it; "" when the row is
+    answered elsewhere (in its session, by doing the item)."""
+    k, it = row["kind"], cc_render.legacy_item(row)
+    if k == "verify":
+        return cc_render.VERIFY_ACTION
+    if k in ("restart plan", "deploy request", "stale request", "held") or (k == "decision" and not row.get("session")):
+        return "cc " + it["action"]
+    if k == "blocked" and row.get("rel") and not row.get("session"):
+        return "cc " + cc_render.run_line({"repo": repo}, row["rel"]).strip().removeprefix("→ ")
+    return ""
+
+
+def needs_items(rows: list[dict[str, Any]], now: float, blocks: dict[str, int], hand_sids: set[str], repo: str,
+                titles: dict[str, str] | None = None) -> tuple[list[dict[str, Any]], int]:
+    """CC67: ``needs_you_rows`` as the page's ``board.needs``: {kind, ref, title, why, at, blocks, do}, at most
+    ``NEEDS_CAP``, and the uncapped count. A waiting row whose session has a hand card is left out (the card is it).
+    ``at`` is the minute the wait began (the rows carry only ``age_s``): the same on every tick, so an unchanged board
+    hashes the same. ``blocks``: {ref lower: prompts that depend on it}; a restart plan blocks the requests it ships."""
+    import prompt_sync as ps
+
+    out = []
+    for r in rows:
+        if r["kind"] == "waiting" and any(s.startswith(str(r.get("session") or "-")) for s in hand_sids):
+            continue
+        age = r.get("age_s")
+        at = _iso(float((now - age) // 60 * 60)) if age is not None else ""
+        n = int(r.get("n") or 0) if r["kind"] == "restart plan" else blocks.get(str(r["ref"]).lower(), 0)
+        out.append({"kind": r["kind"], "ref": str(r["ref"]), "title": (titles or {}).get(str(r["ref"]), ""),
+                    "why": ps.redact(cc_render.legacy_item(r)["detail"])[:200], "at": at, "blocks": n,
+                    "do": ps.redact(_needs_do(r, repo))})
+    return out[:NEEDS_CAP], len(out)
+
+
 def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """``needs_you_rows`` with each row's ``detail`` and ``action`` texts (what ``inbox``, the morning and ``--json``
     have always read)."""
@@ -3740,6 +3777,13 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "start_applied_at": sst.get("start_applied_at"),
         "cards": cards + list(hand or []),
     }
+    # CC67: what depends on each prompt (the `top` count) on every card, and the terminal's Needs you as items
+    deps = {f"{r['module']}/{r['id'] or r['name']}".lower(): r["blocks"] for r in _top_rows(view)["top"]}
+    for card in board["cards"]:
+        card["blocks"] = deps.get(str(card.get("ref") or "").lower(), 0)
+    board["needs"], board["needs_total"] = needs_items(
+        needs_you_rows(view), view.now, deps, {str(h.get("sid") or "") for h in hand or []},
+        str((view.spec or {}).get("repo") or "."), titles)
     return ps.fit(board), uploads
 
 
