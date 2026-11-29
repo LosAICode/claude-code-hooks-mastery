@@ -1622,3 +1622,58 @@ terminals, then turn-end waits.
 
 Tests: `tests/test_prompt_sync.py` (pure tests of `hand_cards`, including lost terminals, `last_text`, `due` and
 `fit`; CLI tests: the dry run lists running, lost and gone sessions, and a tick puts hand cards after the ask cards).
+
+## Desk files: board.json and the inbox (CC72, 2026-11-29)
+
+The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admin/cc` (owner, 11-29; plan:
+`Documentation/Command-Center-Desk-Plan-2026-11-29.md`, pages CC73-CC75). The page and the conductor tick exchange
+**files only**, with no model session in between. A press reaches the conductor at the next tick (2 minutes at most).
+`scripts/prompt_desk.py` holds the file side. The page imports nothing from this repo.
+
+- **The switch.** `prompts.conduct.desk = {"enabled": true, "dir": "/opt/neurogenserver/var/cc-desk"}` in the tracker
+  config. If it is unset or `enabled` is false, nothing is written or read. `dir` defaults to that path:
+  NeuroGenServer's `var/` is the web units' writable data dir, and git ignores it.
+- **`board.json`, out.** Every tick that got its inputs writes it last, with the Artifact sync on or off. A tick that
+  exits early writes nothing: another tick holds the lock, or `claude agents` failed. The page shows the board's age.
+  Shape: `{v: 1, written_at, board, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  - `board` is the same board the Artifact gets (`sync_board`, built once per tick).
+  - `modules` is `project_summaries`, the `cc status` lines.
+  - `proofs_owed` is `proofs_owed()`, which reads `owed_rows`.
+  - `last_deploy` is `prompt_run.last_deploy_record()`.
+  - `deploy_ready` is `deploy_ready_cheap()`: `{ok, waits, line}` from the cheap checks only, the line `/cc` prints.
+  - `results` holds the last 50 presses.
+
+  The file is written to a temp file in the same folder, then `os.replace`d, with mode 0600. Every string passes
+  `prompt_sync.redact`. A part that fails is `null` and is named on the `desk:` line; it never stops the write.
+- **`inbox/<id>.json`, in.** The page writes one file per press, at most 16 KB:
+  `{v: 1, id, kind, ref | ask_id, answer_kind, text, at, by}`. `id` (`[A-Za-z0-9_-]{1,64}`) must match the file
+  name. Write it as `<id>.json.tmp` and rename it: a `.tmp` name is never read. Kinds:
+  - `answer`: `ask_id`, `answer_kind` approve, change or hold, and `text`;
+  - `start`, `cancel`, `remove`: `ref`, a prompt;
+  - `queue`: `text` close or open;
+  - `pause`: the conductor goes off.
+
+  No kind restarts a unit, runs a command or spends credits. CC75 adds the rest.
+- **Taken in once.** Each tick takes in the inbox before `decide`, so an answer resumes its session in the same tick,
+  as an Artifact answer does. The Artifact's out file is taken in first. Files are applied oldest `at` first, through
+  the same functions as `prompt_sync.ingest`: `apply_answers`, `apply_pause`, `apply_queue_op`. Then:
+  - **Applied** → renamed `<id>.done`. An `id` that already has a `.done` file is `.bad` and is never applied again.
+  - **Malformed** → `<id>.bad`, never applied. That covers a file that is not JSON or not an object, a wrong `v`, an
+    id that does not match the file name, an unknown kind, a missing field, a file over 16 KB, a bad `at`, or a ref
+    that names no prompt.
+  - **Refused** → `.done` with `ok: false`. That is an answer to an ask that is no longer open (the first answer wins:
+    the Artifact's, or an earlier press), or a queue press the queue refuses (a finished prompt, one never queued).
+  - **Failed** (the apply raised, for example the config could not be written) → the file stays in `inbox/`. Its
+    result row names the reason, and the next tick tries again. Presses after it in the same tick still apply.
+
+  Inbox presses never read or move the Artifact's `start_applied_at` mark. They are ordered by their own `at` and are
+  once-only by rename, so an Artifact press older than an inbox press is never dropped. `.done` and `.bad` files
+  older than 14 days are removed, and at most 500 are kept.
+- **`results.json`** keeps the last 50 presses: `{id, kind, at, applied_at, ok, text}`, texts redacted. The board
+  carries them, so the page can show "applied", "no longer open" or "not applied, kept: …".
+- **The tick's line.** `cc conduct` prints one `desk:` line: `off`, `dry run: nothing written, nothing taken in`, or
+  `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
+  nothing and takes nothing in.
+
+Tests: `tests/test_prompt_desk.py`, plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+`tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
