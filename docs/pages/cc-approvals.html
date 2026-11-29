@@ -6,7 +6,8 @@
 /* Layout: a signal-box desk. A slim sticky title row, then "Needs you" (CC67): ONE list of every lever (card) and
    every terminal item that waits on the owner, what holds a deploy window first, then what blocks the most, then
    the oldest. Kind is a coloured edge tab, state is a pill. Hand sessions (CC63: started in a terminal, so they
-   ask there) are read-only: each says where to answer it. Below: a compact stats line, Start next, the Pipeline. */
+   ask there) are read-only: each says where to answer it. The compact stats line rides in the sticky title (owner
+   11-28: it must stay at the very top). Below Needs you: Start next, the Pipeline. */
 :root {
   color-scheme: light;
   --bg: #eef1f4; --panel: #ffffff; --ink: #17202b; --muted: #5a6674; --line: #7e8996;
@@ -48,8 +49,8 @@ header .wrap { padding-block: 8px; }
 .pill.on::before, .pill.off::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--go); }
 .pill.off::before { background: var(--stop); }
 #pause { border-color: var(--stop); color: var(--stop); font-weight: 700; }
-/* CC67: one compact stats line under Needs you, not sticky */
-.stats { display: grid; gap: 6px; }
+/* CC67 + owner 11-28: the compact stats line is part of the sticky title, under the title row */
+header .wrap.stats { display: grid; gap: 4px; padding-block: 0 8px; }
 .gauges { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; color: var(--muted); font-size: 0.85rem; }
 .gauge b { font-family: var(--f-display); font-size: 1.05rem; color: var(--ink); font-variant-numeric: tabular-nums; }
 .pace { display: grid; gap: 4px; }
@@ -136,7 +137,8 @@ details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px s
 footer { color: var(--muted); font-size: 0.8rem; }
 @media (min-width: 600px) { .actions .approve { flex: 0 0 auto; min-width: 10rem; } }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
-@media (max-width: 420px) { .top { gap: 8px; flex-wrap: nowrap; } .top h1 { font-size: 1.1rem; white-space: nowrap; } .top .pill { font-size: 0.75rem; } #pause { padding: 0 10px; } }
+@media (max-width: 420px) { .top { gap: 8px; flex-wrap: nowrap; } .top h1 { font-size: 1.1rem; white-space: nowrap; } .top .pill { font-size: 0.75rem; } #pause { padding: 0 10px; }
+  .gauges { gap: 2px 10px; font-size: 0.78rem; } .gauge b { font-size: 0.95rem; } .pace small { font-size: 0.72rem; } }
 @media (prefers-reduced-motion: no-preference) { article.card { transition: opacity .2s; } }
 </style>
 
@@ -145,6 +147,18 @@ footer { color: var(--muted); font-size: 0.8rem; }
     <h1>Approval Desk</h1>
     <span id="conduct" class="pill" aria-live="polite">connecting…</span>
     <button id="pause" type="button" hidden>Pause all</button>
+  </div>
+  <div class="wrap stats">
+    <p class="gauges">
+      <span class="gauge"><b id="g-working">–</b> working</span>
+      <span class="gauge"><b id="g-waiting">–</b> need you</span>
+      <span class="gauge"><b id="g-blocked">–</b> blocked</span>
+      <span class="gauge"><b id="g-done">–</b> done today</span>
+    </p>
+    <div class="pace">
+      <div class="pace-bar" aria-hidden="true"><i id="pace-fill" style="width:0"></i><u id="pace-gone" style="left:0"></u><em id="pace-stop" style="left:80%"></em></div>
+      <small id="pace-text">Week pace: waiting for the first sync</small>
+    </div>
   </div>
 </header>
 
@@ -162,18 +176,6 @@ footer { color: var(--muted); font-size: 0.8rem; }
     <div id="notice" class="notice" aria-live="polite" hidden></div>
     <p id="last-sync" class="notice" hidden></p>
     <div id="say" class="sr-only" aria-live="polite"></div>
-    <div class="stats">
-      <p class="gauges">
-        <span class="gauge"><b id="g-working">–</b> working</span>
-        <span class="gauge"><b id="g-waiting">–</b> need you</span>
-        <span class="gauge"><b id="g-blocked">–</b> blocked</span>
-        <span class="gauge"><b id="g-done">–</b> done today</span>
-      </p>
-      <div class="pace">
-        <div class="pace-bar" aria-hidden="true"><i id="pace-fill" style="width:0"></i><u id="pace-gone" style="left:0"></u><em id="pace-stop" style="left:80%"></em></div>
-        <small id="pace-text">Week pace: waiting for the first sync</small>
-      </div>
-    </div>
     <section class="group" id="start-sec">
       <h2>Start next</h2>
       <div class="queue"><p id="queue-text">Waiting for the first sync.</p><span id="queue-acts"></span></div>
