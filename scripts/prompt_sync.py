@@ -67,6 +67,7 @@ TAIL_BYTES = 262_144  # CC63: a transcript is read from its last 256 KB only
 INPUT_WAIT = re.compile(r"waiting for your input", re.IGNORECASE)  # the Notification a turn end sends
 HUNG_UP = "other"  # SessionEnd's reason when the terminal went away (each SSH drop of 11-27 19:33-19:52 ended so)
 ORDER = {"permission": 0, "lost": 1, "input": 2}
+WORKING_MOVES = ("state", "tty", "since", "what")  # CC69: a Working-now row's fields that move every turn
 
 
 def config(conduct: dict[str, Any] | None) -> dict[str, Any]:
@@ -187,8 +188,8 @@ def last_text(path: str | None, tail: int = TAIL_BYTES) -> str:
 
 def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], conductor_sids: set[str],
                read_tail: Callable[[str | None], str], now: float, cfg: dict[str, Any],
-               refs: dict[str, tuple[str, str]] | None = None, holders: dict[str, tuple[str, str]] | None = None
-               ) -> list[dict[str, Any]]:
+               refs: dict[str, tuple[str, str]] | None = None, holders: dict[str, tuple[str, str]] | None = None,
+               background: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """One read-only card per hand session waiting on the owner: dialog waits, then lost ones, then turn-end waits,
     each oldest first. A tracker ``waiting_on_owner`` session with a dialog wait (a permission prompt, a question)
     shows at once; a turn-end wait ("waiting for your input") only past ``hand_wait_min``. A **lost** session ended
@@ -200,7 +201,8 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
     session they are in (owner 11-28), with ``cwd``, the folder it started in. ``refs``: {prompt file name: (ref,
     title)}. The text is the session's last assistant text, redacted and capped at ``text_cap`` from its end. No
     field changes while the wait lasts (the page computes the age), so a waiting card does not push the board again
-    each tick."""
+    each tick. CC69: a turn end while the session's own background work runs (``background``: {sid: what}) waits on
+    that work, not on the owner: no card until it ends."""
     out = []
     for s in sessions:
         sid, run = str(s.get("session_id") or ""), live.get(str(s.get("session_id") or ""))
@@ -210,7 +212,8 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
             continue
         reason = "The terminal hung up" if hung else " ".join(str(s.get("waiting_reason") or "").split())
         wait = "lost" if hung else "input" if not reason or INPUT_WAIT.search(reason) else "permission"
-        if wait == "input" and now - _epoch(s.get("waiting_since")) < cfg["hand_wait_min"] * 60:
+        if wait == "input" and (now - _epoch(s.get("waiting_since")) < cfg["hand_wait_min"] * 60
+                                or sid in (background or {})):
             continue
         text = redact(read_tail(s.get("transcript_path")) or "")  # redacted before the cut: no half secret survives
         cut = len(text) > cfg["text_cap"]
@@ -242,13 +245,17 @@ def fit(board: dict[str, Any]) -> dict[str, Any]:
 def board_hash(board: dict[str, Any]) -> str:
     """The board without its push time and pace; CC67: without each Needs-you item's ``at`` too (derived from an age, it
     must never relaunch a billed sync by itself). CC68: without auto mode's memory-derived ``conduct.cap`` and
-    ``conduct.mem_gb`` (they move with MemAvailable; a real start still changes ``working``)."""
+    ``conduct.mem_gb`` (they move with MemAvailable; a real start still changes ``working``). CC69: without each
+    Working-now row's ``state``, ``tty``, ``since`` and ``what`` (a hand session flips working/waiting every turn; a
+    session start or end, or a stage change, still pushes)."""
     b = {k: v for k, v in board.items() if k not in ("pushed_at", "pace")}
     if isinstance(b.get("conduct"), dict):  # mem_gb in every mode; cap only in auto (fixed: the config's number)
         drop = ("cap", "mem_gb") if b["conduct"].get("mode") == "auto" else ("mem_gb",)
         b["conduct"] = {k: v for k, v in b["conduct"].items() if k not in drop}
     if "needs" in b:
         b["needs"] = [{k: v for k, v in it.items() if k != "at"} for it in b["needs"]]
+    if "working" in b:
+        b["working"] = [{k: v for k, v in it.items() if k not in WORKING_MOVES} for it in b["working"]]
     return hashlib.sha256(json.dumps(b, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 

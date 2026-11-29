@@ -121,6 +121,7 @@ details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px s
 .lists ul { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; }
 .lists li { font-size: 0.9rem; min-width: 0; overflow-wrap: anywhere; }
 .lists li .why { color: var(--muted); }
+.lists li .wait { color: var(--warn); font-weight: 700; }
 /* CC64: Start next, the prompts the owner can queue for the conductor */
 .starts { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
 .starts li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
@@ -246,6 +247,27 @@ footer { color: var(--muted); font-size: 0.8rem; }
   }
   const item = (r, extra) => { const li = el("li"); li.append(el("span", "mono", r.ref + " "), document.createTextNode(r.title || "")); if (extra) li.append(el("span", "why", " · " + extra)); return li; };
 
+  // CC69: one live session, the conductor's or one started in a terminal: prompt (or its task), stage, state, where
+  // it runs and the time in stage (from `since`, so the 60 s re-render moves it and the board never does)
+  const WAIT_WORDS = { waiting_owner: "waiting on you", permission: "needs permission" };
+  function workingRow(r) {
+    const li = el("li");
+    if (r.ref) li.append(el("span", "mono", r.ref + " "));
+    li.append(document.createTextNode(r.ref ? r.title || "" : r.task || "a session with no prompt"));
+    const wait = WAIT_WORDS[r.state];
+    const state = wait ? "" : r.state === "background" ? "waiting on " + (r.what || "a background task")
+      : r.state && r.state !== "working" ? r.state : "";
+    const t = span(r.since);
+    const meta = [r.stage, state].filter(Boolean);
+    if (meta.length) li.append(el("span", "why", " · " + meta.join(" · ")));
+    if (wait) li.append(el("span", "why", " · "), el("span", "wait", wait));
+    // a hand session says so: the owner started it in a terminal; the conductor's run in the background
+    const where = [r.origin === "hand" ? "started by you" : "", r.tty ? "on " + r.tty : "background session",
+      t ? t + " in stage" : ""].filter(Boolean);
+    li.append(el("span", "why", " · " + where.join(" · ")));
+    return li;
+  }
+
   // CC67: everything that waits on the owner, as one list: unanswered cards (hand cards too) and the terminal's items
   const openCards = () => ((board && board.cards) || []).filter((x) => !answers[x.id] && !x.sent);
   const answeredCards = () => ((board && board.cards) || []).filter((x) => answers[x.id] || x.sent);
@@ -299,7 +321,9 @@ footer { color: var(--muted); font-size: 0.8rem; }
     }
     const ls = $("last-sync");  // not live: it changes every minute
     ls.hidden = !(board && b.pushed_at); setText(ls, board && b.pushed_at ? "Last sync " + ago(b.pushed_at) + "." : "");
-    list("l-working", b.working, (r) => item(r, r.stage + (r.state && r.state !== "working" ? ", " + r.state : "")));
+    list("l-working", b.working, workingRow);
+    const more = (b.working_total ?? 0) - (b.working || []).length;
+    if (more > 0) $("l-working").append(el("li", "why", "+" + more + " more: /sessions"));
     list("l-next", b.next, (r) => item(r));
     list("l-blocked", b.blocked, (r) => item(r, r.why));
     list("l-done", b.done_today, (r) => item(r, r.status));
