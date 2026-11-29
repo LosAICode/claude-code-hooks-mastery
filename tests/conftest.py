@@ -29,8 +29,11 @@ def no_auto_comment(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_real_claude(monkeypatch):
     """CC72: a conductor session's env names the real ``claude`` (``CC_CLAUDE_BIN``, from the cron line), and
-    ``conduct`` prefers it over PATH; no test launches the real one, so the tests' fake ``claude`` on PATH wins."""
-    monkeypatch.delenv("CC_CLAUDE_BIN", raising=False)
+    ``conduct`` prefers it over PATH; no test launches the real one, so the tests' fake ``claude`` on PATH wins.
+    CC65: the session also inherits ``CC_CONDUCTOR``/``CC_CONDUCTOR_PROMPT`` (``cc ask`` reads them) and adopt's
+    ``CC_SS_BIN``; no test sees them unless it sets them."""
+    for k in ("CC_CLAUDE_BIN", "CC_CONDUCTOR", "CC_CONDUCTOR_PROMPT", "CC_SS_BIN"):
+        monkeypatch.delenv(k, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -45,6 +48,7 @@ def no_real_transcripts(tmp_path_factory, monkeypatch):
     session would otherwise read that session's real transcript (its pid is an ancestor); no test does unless it
     points CLAUDE_PROJECTS_DIR at its own."""
     monkeypatch.setenv("CLAUDE_PROJECTS_DIR", str(tmp_path_factory.mktemp("no-projects")))
+
 
 
 @pytest.fixture(autouse=True)

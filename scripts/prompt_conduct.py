@@ -39,6 +39,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import subprocess
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -534,6 +536,145 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
 
 def _bin(c: dict[str, Any]) -> str:
     return c.get("claude_bin") or "claude"
+
+
+# --- adopt (CC65) ---------------------------------------------------------------------------------------------------
+
+ADOPTED = ("Your terminal is gone; the conductor adopted you (CC65). Carry on; anything you need from the owner goes "
+           "through `cc ask` now.")
+
+
+def proc_tree() -> dict[int, tuple[int, str]]:
+    """CC65: {pid: (ppid, comm)} for every process, from one ``ps`` ({} when ``ps`` fails)."""
+    try:
+        r = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out: dict[int, tuple[int, str]] = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            out[int(parts[0])] = (int(parts[1]), parts[2].strip())
+    return out
+
+
+def ss_text() -> str | None:
+    """CC65: ``ss -tnpoi`` over the established sockets (``/usr/sbin`` is not on every PATH); None when unreadable."""
+    exe = os.environ.get("CC_SS_BIN") or ("/usr/sbin/ss" if os.path.exists("/usr/sbin/ss") else shutil.which("ss"))
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-H", "-tnpoi", "state", "established"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def ssh_tmux(tree: dict[int, tuple[int, str]], pid: int) -> tuple[list[int], bool]:
+    """``(sshd-session pids, under tmux)`` among ``pid``'s ancestors. ``tree``: {pid: (ppid, comm)} from one ``ps``.
+    A hand session runs ``sshd → sshd-session (priv) → sshd-session (user) → bash → claude``; inside tmux its
+    ancestors are ``tmux: server`` and pid 1 instead (the tmux server is daemonised)."""
+    sshd, tmux, seen, p = [], False, set(), tree.get(pid, (0, ""))[0]
+    while p and p not in seen and p in tree:
+        seen.add(p)
+        ppid, comm = tree[p]
+        if comm == "sshd-session":
+            sshd.append(p)
+        elif comm.startswith("tmux"):
+            tmux = True
+        p = ppid
+    return sshd, tmux
+
+
+def _ss_entries(text: str) -> list[str]:
+    """``ss -tnpoi`` output joined into one string per socket (its detail lines start with whitespace)."""
+    out: list[str] = []
+    for line in text.splitlines():
+        if line[:1].isspace() and out:
+            out[-1] += " " + line.strip()
+        elif line.strip():
+            out.append(line.strip())
+    return out
+
+
+def peer_state(ss_text: str | None, sshd_pids: list[int]) -> dict[str, Any]:
+    """Whether a hand session's SSH peer still answers: ``none`` (not under SSH), ``gone`` (its sshd-session holds no
+    established socket), ``dead`` (the socket is retransmitting, 3+ times, and nothing was ACKed for 60 s+) or
+    ``answers``. An idle link ACKs nothing because nothing is sent, so a dead laptop behind an idle session reads as
+    ``answers`` until the 2 h TCP keepalive notices: only ``--force`` adopts it. Unreadable ``ss`` = ``answers``."""
+    if not sshd_pids:
+        return {"state": "none", "lastack_s": None}
+    if ss_text is None:
+        return {"state": "answers", "lastack_s": None, "why": "ss could not be read"}
+    pids = {f"pid={p}," for p in sshd_pids}
+    for e in _ss_entries(ss_text):
+        if not any(p in e for p in pids):
+            continue
+        m = re.search(r"\blastack:(\d+)", e)
+        ack = int(m.group(1)) / 1000 if m else None
+        t = re.search(r"timer:\(on,[^,]*,(\d+)\)", e)
+        b = re.search(r"\bbackoff:(\d+)", e)
+        tries = max(int(t.group(1)) if t else 0, int(b.group(1)) if b else 0)
+        dead = tries >= 3 and ack is not None and ack >= 60
+        return {"state": "dead" if dead else "answers", "lastack_s": ack}
+    return {"state": "gone", "lastack_s": None}
+
+
+def adopt_plan(session: dict[str, Any], proc: dict[str, Any] | None, peer: dict[str, Any],
+               conduct_state: dict[str, Any], force: bool, cfg: dict[str, Any] | None = None,
+               now: float = 0.0) -> dict[str, Any]:
+    """CC65: what ``cc adopt`` does for one hand session, or ``{"refuse": why}``. Pure.
+
+    ``session``: sid, ref/path/status of the open prompt it holds (None: no prompt), has_plan (a plan file names the
+    sid), cwd (where it started), kind (``interactive`` | ``bg``). ``proc``: None when no process runs it, else
+    {pid, count} (count: live processes holding the sid). ``peer``: ``peer_state()``. ``force``: the owner's words
+    were checked. Returns {ref, actions: [{do: stop, pid}?, {do: resume, argv, env}], entry}: the entry is the
+    ``sessions[ref]`` row ``decide`` writes for a launch, with ``retired: [old sid]`` so the next tick finds the
+    resumed copy by name, ``sid: None`` and ``adopted: True``; it counts toward the cap like any working session."""
+    c = cfg or config(None)
+    st = conduct_state or {}
+    sid = str(session.get("sid") or "")
+    sessions = st.get("sessions") or {}
+    own = {str(x) for e in sessions.values() for x in [e.get("sid"), *(e.get("retired") or [])] if x}
+    ref = session.get("ref") if session.get("status") not in (None, *FINISHED) else None
+    if not sid:
+        return {"refuse": "no session id"}
+    if sid in own:
+        return {"refuse": f"{short_id(sid)} is the conductor's session already: nothing to adopt"}
+    if session.get("kind") == "bg":
+        return {"refuse": f"{short_id(sid)} is a background session (`claude agents` runs it): nothing to adopt"}
+    if ref and ref in sessions:
+        return {"refuse": f"the conductor tracks {ref} already ({sessions[ref].get('state')}): "
+                          f"`conduct remove {ref}` or let it finish first"}
+    cwd = str(session.get("cwd") or "")
+    if cwd and os.path.realpath(cwd) != os.path.realpath(str(c["cwd"])):
+        return {"refuse": f"it started in {cwd}, the conductor resumes from {c['cwd']} (transcripts are per folder): "
+                          f"resume it by hand from a Claude Code session opened in {cwd} (`/resume {sid}`)"}
+    if proc and int(proc.get("count") or 1) > 1:
+        return {"refuse": f"{proc['count']} processes hold {short_id(sid)}: stop the extra ones by hand first"}
+    alive = proc is not None
+    state = peer.get("state")
+    if alive and not force and state in ("answers", "none"):
+        where = ("its SSH link still answers" if state == "answers" else
+                 "it does not run under SSH (tmux, or a local terminal: attach to it instead)")
+        ack = peer.get("lastack_s")
+        return {"refuse": f"{short_id(sid)} is running and {where}"
+                          + (f" (last ACK {ack:.0f} s ago)" if ack is not None and state == "answers" else "")
+                          + ". An idle link to a dead laptop looks alive for up to 2 h: if the owner says its "
+                            "terminal is gone, `--force \"<the owner's words>\"`"}
+    if ref:
+        stage = "plan" if session.get("status") == "pending" or not session.get("has_plan") else "build"
+        text = ADOPTED
+    else:
+        ref, stage, text = f"adopt/{short_id(sid)}", "question", ADOPTED  # `cc ask` files under this ref
+    name = session_name(ref)
+    acts: list[dict[str, Any]] = []
+    if alive:
+        acts.append({"do": "stop", "pid": int(proc["pid"]), "sid": sid})
+    acts.append({"do": "resume", "argv": _argv_resume(c, sid, name, stage, text), "env": session_env(ref)})
+    entry = {"ref": ref, "name": name, "sid": None, "stage": stage, "state": "working", "launched_at": now,
+             "stage_at": now, "retired": [sid], "path": session.get("path"), "adopted": True}
+    return {"ref": ref, "actions": acts, "entry": entry}
 
 
 def command_line(a: dict[str, Any]) -> str:
