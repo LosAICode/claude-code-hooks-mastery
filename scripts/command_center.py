@@ -1141,6 +1141,13 @@ def parked_disk(rep: dict[str, Any]) -> tuple[list[tuple[str | None, list[dict[s
 def deploy_line(view: View) -> str | None:
     """``Deploy: OK | WAIT (<first reason>) · last deploy <age>`` from the cheap checks only (freeze file, locks,
     merge state, memory): the view runs no psql and no systemctl. None without a unit map."""
+    got = deploy_ready_cheap(view)
+    return got["line"] if got else None
+
+
+def deploy_ready_cheap(view: View) -> dict[str, Any] | None:
+    """``{ok, waits, line}``: the deploy-ready verdict from the cheap checks only (``deploy_line``'s; CC72: the desk's
+    ``deploy_ready``). None without a unit map."""
     import prompt_ready as pr
     import prompt_run as prun
 
@@ -1156,8 +1163,33 @@ def deploy_line(view: View) -> str | None:
     q = next((c for c in checks if c["name"] == "sandbox lock" and c.get("path")), None)
     queue = (f" · sandbox lock held by {(q.get('holder') or {}).get('prompt') or 'another process'}, "
              f"{len(q.get('waiters') or [])} queued" if q else "")
-    return ("Deploy: OK" if ok else f"Deploy: WAIT ({waits[0]})") + queue + (
+    line = ("Deploy: OK" if ok else f"Deploy: WAIT ({waits[0]})") + queue + (
         f" · last deploy {age(view.now - last)} ago" if last else " · last deploy never")
+    return {"ok": ok, "waits": list(waits), "line": line}
+
+
+def proofs_owed(view: View) -> list[dict[str, Any]]:
+    """CC72 (CC71 reuses it): each deployed prompt that owes its proof, oldest first (``owed_rows``), by ref."""
+    return [{"ref": f"{r['module']}/{r['prompt']}", "days": r["days"], "proof": r["proof"]} for r in owed_rows(view)]
+
+
+def desk_extras(view: View) -> tuple[dict[str, Any], list[str]]:
+    """CC72: what ``board.json`` carries beside the board: status per module, proofs owed, the last deploy and the
+    deploy-ready verdict (cheap checks). A part that fails is None and named; it never stops the write."""
+    import prompt_run as prun
+
+    parts: dict[str, Callable[[], Any]] = {
+        "modules": lambda: project_summaries(view), "proofs_owed": lambda: proofs_owed(view),
+        "last_deploy": prun.last_deploy_record, "deploy_ready": lambda: deploy_ready_cheap(view)}
+    out: dict[str, Any] = {}
+    errs = []
+    for k, f in parts.items():
+        try:
+            out[k] = f()
+        except Exception as e:  # noqa: BLE001 - one part never stops the board
+            out[k] = None
+            errs.append(f"{k} unreadable ({type(e).__name__})")
+    return out, errs
 
 
 def owner_ask(p: pc.Prompt) -> str:
@@ -3672,6 +3704,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         print(queue_line(view, pcd.config(view.spec).get("only")))
         return 0
     import prompt_asks as pa
+    import prompt_desk as pdesk
     import prompt_sync as ps
 
     c = pcd.config(view.spec)
@@ -3694,34 +3727,57 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             print(f"conduct: {why}: nothing done", file=sys.stderr)
             return 1
         sst = ps.load_state(scfg) if syncing else {}
+
+        def pause_off() -> None:
+            set_conduct_enabled(False)
+            c["enabled"] = False
+
+        def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
+            if op == "start":
+                line = queue_add(view, ref)
+            elif op in ("cancel", "remove"):
+                try:
+                    line = queue_remove(view, ref, False)
+                except ValueError:
+                    line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
+                           f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
+            elif op == "close":
+                line = queue_close()
+            elif op == "open":
+                line = queue_open()
+            else:
+                raise ValueError(f"unknown op {op!r}")
+            now_cfg = pcd.config(pc.prompts_cfg(load_config()))
+            c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
+            return line
+
+        def answer(i: str, t: str, k: str) -> Any:
+            return pa.answer(i, t, k, now=view.now)
+
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
-            def pause_off() -> None:
-                set_conduct_enabled(False)
-                c["enabled"] = False
-
-            def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
-                if op == "start":
-                    line = queue_add(view, ref)
-                elif op in ("cancel", "remove"):
-                    try:
-                        line = queue_remove(view, ref, False)
-                    except ValueError:
-                        line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
-                               f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
-                elif op == "close":
-                    line = queue_close()
-                elif op == "open":
-                    line = queue_open()
-                else:
-                    raise ValueError(f"unknown op {op!r}")
-                now_cfg = pcd.config(pc.prompts_cfg(load_config()))
-                c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
-                return line
-
-            sync["msgs"] = ps.ingest(scfg, sst, view.now, lambda i, t, k: pa.answer(i, t, k, now=view.now),
+            sync["msgs"] = ps.ingest(scfg, sst, view.now, answer,
                                      {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
                                      queue_op)
             if sync["msgs"]:
+                inp["asks"] = pa.load()
+            inp["cfg"] = c
+        dcfg = pdesk.config((view.spec or {}).get("conduct"))
+        desk: dict[str, Any] = {"enabled": dcfg["enabled"], "dir": dcfg["dir"], "dry_run": bool(args.dry_run)}
+        if dcfg["enabled"] and not args.dry_run:  # CC72: the desk's presses too, before decide (after the Artifact's:
+            def known_ref(ref: str) -> bool:     # an ask the Artifact answered first is "no longer open" here)
+                try:
+                    find_prompt(view, ref)
+                except LookupError:
+                    return False
+                return True
+
+            try:
+                desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
+                                               {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
+                                               answer, pause_off, queue_op, known_ref)
+            except OSError as e:
+                desk["error"] = f"inbox not read: {type(e).__name__}"
+            if (desk.get("counts") or {}).get("taken"):
                 inp["asks"] = pa.load()
             inp["cfg"] = c
         on = bool(c.get("enabled"))
@@ -3745,16 +3801,26 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             pcd.save_state(out["state"])
         live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
         hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
+        writing = dcfg["enabled"] and not args.dry_run
+        built = sync_board(view, c, scfg, sst, inp, out, on, hand, live, bg) if syncing or writing else None
         if syncing:
-            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand, live, bg)
+            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand, live, bg, built)
+        if writing and built:  # CC72: last, every tick that got its inputs, sync on or off
+            extras, desk["part_errors"] = desk_extras(view)
+            try:
+                pdesk.write_board(dcfg["dir"], pdesk.doc(view.now, built[0], extras, pdesk.load_results(dcfg["dir"])))
+                desk["written_at"] = view.now
+            except OSError as e:
+                errors.append(f"desk: board.json not written: {type(e).__name__}")
     if args.json:
         print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
                           **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors,
-                          "sync": {k: v for k, v in sync.items() if k != "board"}, "hand": hand},
+                          "sync": {k: v for k, v in sync.items() if k != "board"}, "hand": hand, "desk": desk},
                          indent=1, default=str))
         return 1 if errors else 0
     print(conduct_report(view, c, inp, out, on, bool(args.dry_run)))
     print("\n" + sync_line(sync))
+    print(desk_line(desk))
     print("\n" + hand_lines(view.now, hand))
     for e in errors:
         print(f"conduct: {e}", file=sys.stderr)
@@ -4075,12 +4141,14 @@ def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[
 def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
                  out: dict[str, Any], on: bool, dry: bool, sync: dict[str, Any],
                  hand: list[dict[str, Any]] | None = None, live: dict[str, dict[str, Any]] | None = None,
-                 background: dict[str, str] | None = None) -> list[str]:
-    """CC61 step 3: rebuild the board, then push/poll when due (``prompt_sync.due``); failures in words."""
+                 background: dict[str, str] | None = None,
+                 built: tuple[dict[str, Any], list[str]] | None = None) -> list[str]:
+    """CC61 step 3: rebuild the board, then push/poll when due (``prompt_sync.due``); failures in words. CC72:
+    ``built`` is this tick's ``sync_board`` when the tick already built it (the desk's board.json is the same one)."""
     import prompt_conduct as pcd
     import prompt_sync as ps
 
-    board, uploads = sync_board(view, c, scfg, sst, inp, out, on, hand, live, background)
+    board, uploads = built or sync_board(view, c, scfg, sst, inp, out, on, hand, live, background)
     h = ps.board_hash(board)
     what, why = ps.due(sst, h, board, view.now, scfg)
     sync.update(what=what, why=why, cards=len(board["cards"]), uploads=len(uploads), n=sst.get("n"))
@@ -4112,6 +4180,21 @@ def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[
             sync["started"] = sst["n"]
     ps.save_state(scfg, sst)
     return errors
+
+
+def desk_line(desk: dict[str, Any]) -> str:
+    """CC72: the tick's one ``desk:`` line: off, a dry run, or when board.json was written and the inbox's counts."""
+    if not desk.get("enabled"):
+        return "desk: off (prompts.conduct.desk.enabled)"
+    if desk.get("dry_run"):
+        return "desk: dry run: nothing written, nothing taken in"
+    k = desk.get("counts") or {}
+    head = (f"desk: board.json written {datetime.fromtimestamp(desk['written_at']).strftime('%H:%M:%S')}"
+            if desk.get("written_at") else "desk: board.json NOT written")
+    tail = [desk["error"]] if desk.get("error") else [
+        f"{k.get('taken', 0)} taken in, {k.get('bad', 0)} bad, {k.get('failed', 0)} failed, {k.get('left', 0)} left"]
+    tail += [f"{e}" for e in desk.get("part_errors") or []]
+    return " · ".join([head, *tail])
 
 
 def sync_line(sync: dict[str, Any]) -> str:

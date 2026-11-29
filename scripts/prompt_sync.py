@@ -295,6 +295,45 @@ def payload_path(cfg: dict[str, Any], n: int) -> Path:
 
 QUEUE_OPS = ("start", "cancel", "remove", "close", "open")  # CC66: what a starts/<id> doc may ask
 QUEUE_DOC = "_queue"  # CC66: the starts/_queue doc closes or opens the whole queue
+ANSWER_KINDS = ("approve", "change", "hold")
+
+
+# CC72: the applying half of ``ingest``, shared with the desk's inbox (``prompt_desk.take_in``); never copied.
+
+def apply_answers(answers: Any, open_ids: set[str], answer: Callable[[str, str, str], Any]) -> list[tuple[str, str, bool]]:
+    """Answer each open ask; ``(ask_id, kind, applied)`` per answer of a known kind (an ask no longer open is not
+    applied). Bodies of an unknown kind are left out."""
+    out = []
+    for ask_id, body in (answers or {}).items():
+        body = body if isinstance(body, dict) else {}
+        kind, text = str(body.get("kind") or ""), str(body.get("text") or "")
+        if kind not in ANSWER_KINDS:
+            continue
+        if ask_id not in open_ids:
+            out.append((ask_id, kind, False))
+            continue
+        answer(ask_id, text, kind)
+        out.append((ask_id, kind, True))
+    return out
+
+
+def apply_pause(pause_off: Callable[[], Any]) -> str:
+    """Pause all: the conductor's switch goes off."""
+    pause_off()
+    return "conduct OFF"
+
+
+def queue_op_ok(op: str, ref: str) -> bool:
+    """A known op, and close/open name the whole queue while the others name a prompt."""
+    return op in QUEUE_OPS and (ref == QUEUE_DOC) == (op in ("close", "open"))
+
+
+def apply_queue_op(op: str, ref: str, queue_op: Callable[[str, str], str]) -> tuple[bool, str]:
+    """One queue press through ``queue_op``; ``(applied, line)``. A refusal (unknown or closed prompt) is a line."""
+    try:
+        return True, queue_op(op, ref)
+    except (LookupError, ValueError) as e:
+        return False, f"{redact(ref)[:80]} not applied: {e}"
 
 
 def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable[[str, str, str], Any],
@@ -316,19 +355,15 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
         path.replace(path.with_suffix(".bad"))
         st["running"] = None
         return [f"sync {run['n']}: out file unreadable ({type(e).__name__}), kept as {path.with_suffix('.bad').name}"]
-    for ask_id, body in (got.get("answers") or {}).items():
-        body = body if isinstance(body, dict) else {}
-        kind, text = str(body.get("kind") or ""), str(body.get("text") or "")
-        if ask_id not in open_ids or kind not in ("approve", "change", "hold"):
-            continue
-        answer(ask_id, text, kind)
-        st["last_answer_at"] = now
-        msgs.append(f"answer {ask_id}: {kind}")
+    for ask_id, kind, applied in apply_answers(got.get("answers"), open_ids, answer):
+        if applied:
+            st["last_answer_at"] = now
+            msgs.append(f"answer {ask_id}: {kind}")
     pause = got.get("pause")
     if isinstance(pause, dict) and pause.get("paused") and str(pause.get("at") or "") > str(st.get("pause_applied_at") or ""):
-        pause_off()
+        line = apply_pause(pause_off)
         st["pause_applied_at"] = str(pause.get("at"))
-        msgs.append(f"pause from the page ({pause.get('at')}): conduct OFF")
+        msgs.append(f"pause from the page ({pause.get('at')}): {line}")
     starts = got.get("starts") if isinstance(got.get("starts"), dict) else {}
     done = str(st.get("start_applied_at") or "")
     newest: dict[str, tuple[str, str]] = {}  # CC66: ref -> (at, op), the newest press wins
@@ -336,15 +371,12 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
         if not (isinstance(b, dict) and isinstance(b.get("ref"), str) and b.get("at")):
             continue
         op = str(b.get("op") or "start")
-        if op not in QUEUE_OPS or (b["ref"] == QUEUE_DOC) != (op in ("close", "open")):
+        if not queue_op_ok(op, b["ref"]):
             continue
         if str(b["at"]) > newest.get(b["ref"], ("", ""))[0]:
             newest[b["ref"]] = (str(b["at"]), op)
     for at, op, ref in sorted((at, op, ref) for ref, (at, op) in newest.items() if at > done) if queue_op else []:
-        try:
-            msgs.append(f"{op} from the page ({at}): {queue_op(op, ref)}")
-        except (LookupError, ValueError) as e:
-            msgs.append(f"{op} from the page ({at}): {redact(ref)[:80]} not applied: {e}")
+        msgs.append(f"{op} from the page ({at}): {apply_queue_op(op, ref, queue_op)[1]}")
         st["start_applied_at"] = at
     for p, a in (got.get("assets") or {}).items():
         if isinstance(a, dict) and str(a.get("url") or "").startswith("/_blob/"):

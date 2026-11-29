@@ -281,6 +281,38 @@ def test_ingest_folds_each_ref_to_its_newest_press(tmp_path):
     assert ops[3:] == [("open", "_queue")] and s["start_applied_at"] == "2026-10-30T16:02:00-04:00"
 
 
+def test_ingest_uses_shared_apply_functions(tmp_path, monkeypatch):
+    """CC72: ``ingest`` applies through ``apply_answers``, ``apply_pause`` and ``apply_queue_op`` (the desk's inbox
+    uses the same ones), with the same result as before the extract."""
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 3, "at": T - 60})
+    used = []
+    for name in ("apply_answers", "apply_pause", "apply_queue_op"):
+        real = getattr(ps, name)
+        monkeypatch.setattr(ps, name, lambda *a, _n=name, _r=real: used.append(_n) or _r(*a))
+    got, paused, ops = [], [], []
+
+    def queue_op(op, ref):
+        if ref == "ops/CC404":
+            raise LookupError("no prompt matches 'ops/CC404'")
+        ops.append((op, ref))
+        return f"queued {ref}"
+
+    ps.out_path(c, 3).write_text(json.dumps({
+        "answers": {"a1": {"kind": "approve", "text": "ok"}, "gone": {"kind": "hold"}},
+        "pause": {"paused": True, "at": "2026-10-30T15:59:00-04:00"},
+        "starts": {"x": {"ref": "ops/CC1", "at": "2026-10-30T15:57:00-04:00"},
+                   "y": {"ref": "ops/CC404", "at": "2026-10-30T15:58:00-04:00"}}}))
+    msgs = ps.ingest(c, s, T, lambda *a: got.append(a), {"a1"}, lambda: paused.append(1), queue_op)
+    assert set(used) == {"apply_answers", "apply_pause", "apply_queue_op"}
+    assert got == [("a1", "ok", "approve")] and paused == [1] and ops == [("start", "ops/CC1")]
+    assert msgs == ["answer a1: approve", "pause from the page (2026-10-30T15:59:00-04:00): conduct OFF",
+                    "start from the page (2026-10-30T15:57:00-04:00): queued ops/CC1",
+                    "start from the page (2026-10-30T15:58:00-04:00): ops/CC404 not applied: no prompt matches 'ops/CC404'"]
+    assert s["last_answer_at"] == T and s["start_applied_at"] == "2026-10-30T15:58:00-04:00"
+
+
 def test_load_state_has_no_start_applied_yet(tmp_path):
     assert ps.load_state(cfg(tmp_path))["start_applied_at"] is None
 
