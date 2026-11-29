@@ -239,6 +239,9 @@ def fit(board: dict[str, Any]) -> dict[str, Any]:
         for c in b["cards"]:
             if len(c["text"]) > cap:  # a hand card keeps its end: the question is there
                 c["text"], c["truncated"] = (c["text"][-cap:] if c.get("kind") == "hand" else c["text"][:cap]), True
+        for p in b.get("plans_approved") or []:  # CC77: 20 kept plans shrink like the cards
+            if len(p.get("text") or "") > cap:
+                p["text"], p["truncated"] = p["text"][:cap], True
     return b
 
 

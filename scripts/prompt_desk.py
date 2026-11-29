@@ -36,7 +36,7 @@ RESULTS_CAP = 50
 KEEP_DAYS = 14
 KEEP_CAP = 500
 TEXT_CAP = 4000
-KINDS = ("answer", "start", "cancel", "remove", "queue", "pause")
+KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "auto_approve")  # CC77: auto_approve on|off
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -127,6 +127,8 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
             return "ref names no prompt"
     elif kind == "queue" and got.get("text") not in ("close", "open"):
         return "queue text must be close or open"
+    elif kind == "auto_approve" and got.get("text") not in ("on", "off"):
+        return "auto_approve text must be on or off"
     return None
 
 
@@ -141,9 +143,16 @@ def _park(path: Path, suffix: str, now: float) -> None:
 
 
 def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, str], Any],
-          pause_off: Callable[[], Any], queue_op: Callable[[str, str], str]) -> tuple[bool, str]:
-    """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates."""
+          pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
+          auto_approve: Callable[[bool], Any] | None = None) -> tuple[bool, str]:
+    """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates.
+    CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls."""
     kind = got["kind"]
+    if kind == "auto_approve":
+        if auto_approve is None:
+            return False, "auto-approve: not available here"
+        auto_approve(got["text"] == "on")
+        return True, f"auto-approve plans: {got['text'].upper()}"
     if kind == "answer":
         ((aid, akind, applied),) = ps.apply_answers({got["ask_id"]: {"kind": got["answer_kind"], "text": got.get("text")}},
                                                     open_ids, answer)
@@ -157,7 +166,7 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
 
 def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Callable[[str, str, str], Any],
             pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
-            known_ref: Callable[[str], bool]) -> dict[str, int]:
+            known_ref: Callable[[str], bool], auto_approve: Callable[[bool], Any] | None = None) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
     ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick)."""
     d = Path(directory)
@@ -193,7 +202,7 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
         good.append((ps._epoch(got["at"]), got["id"], path, got))
     for _, fid, path, got in sorted(good, key=lambda g: (g[0], g[1])):
         try:
-            ok, text = apply(got, open_ids, answer, pause_off, queue_op)
+            ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve)
         except Exception as e:  # noqa: BLE001 - the file stays; the next tick tries again
             rows = [r for r in rows if r.get("id") != fid]  # one row per waiting press, not one per tick
             rows.append(_row(fid, got["kind"], got["at"], now, False, f"not applied, kept: {type(e).__name__}: {e}"))

@@ -67,6 +67,7 @@ DEFAULTS: dict[str, Any] = {
     "plans_dir": "~/.claude/plans",
     "claude_bin": None,
     "only": [],  # CC61: when set, only these refs start (the cap-1 proof run)
+    "auto_approve_plans": False,  # CC77 (owner 11-29): the tick approves a waiting plan inside the rails
 }
 
 
@@ -98,6 +99,112 @@ def paid_reason(cost: Any) -> str:
     11-28: prompts that need credits wait on the owner's Start)."""
     m = _COST_PAID.search(_COST_FREE.sub(" ", str(cost or "")))
     return m.group(0) if m else ""
+
+
+# --- CC77: auto-approve plans -----------------------------------------------------------------------------------------
+
+AUTO_APPROVED = "answered: auto-approved (owner toggle)"
+PLANS_KEPT = 20
+# What a plan must not mention to be approved without the owner, by group; a card names the group, never the word
+# (the words include the internal codename). Matched case-insensitive from a word start, with -s/-ed/-ing/-ment
+# endings ("migrations", "restarted", "deployment"), so "redeployment" does not match ``deploy``.
+RISKY: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("a database migration", ("migration", "alembic")),
+    ("a restart or deploy", ("restart", "deploy")),
+    ("deleting data", ("drop table", "delete from", "truncate", "rm -rf", "delete user")),
+    ("a site build", ("magnus build", "start a build")),
+)
+_RISKY_RX = [(group, re.compile("|".join(r"\b" + r"\s+".join(map(re.escape, w.split())) + r"(?:s|d|ed|ing|ment)?\b"
+                                         for w in words), re.IGNORECASE)) for group, words in RISKY]
+
+
+def risky_group(text: str) -> str:
+    """The first ``RISKY`` group ``text`` mentions, or ""."""
+    return next((group for group, rx in _RISKY_RX if rx.search(text or "")), "")
+
+
+def auto_approvable(ask: dict[str, Any], cost: Any, needs_owner: str, plan_text: str | None, whole: bool,
+                    entry: dict[str, Any] | None) -> tuple[bool, str]:
+    """CC77: (True, "") when the tick may approve ``ask`` for the owner, else (False, why in plain words). Every rail
+    must hold: a plan ask, unanswered, of a tracked session at its plan, a free prompt that needs nothing from the
+    owner, a plan file read whole that mentions nothing in ``RISKY``, and no earlier auto-approval in this session."""
+    if ask.get("kind") != "plan":
+        return False, f"a {ask.get('kind')} ask always waits for you"
+    if ask.get("answer_kind"):
+        return False, "already answered"
+    if not entry or entry.get("state") == "parked" or entry.get("stage") != "plan":
+        return False, "the session is not at its plan"
+    paid = paid_reason(cost)
+    if paid:
+        return False, f"the prompt costs credits ({paid})"
+    if needs_owner:
+        return False, f"the prompt needs you: {needs_owner[:80]}"
+    if plan_text is None:
+        return False, "the plan file cannot be read"
+    if not whole:
+        return False, "the plan is too long to show whole"
+    group = risky_group(str(ask.get("text") or "") + "\n" + plan_text)
+    if group:
+        return False, f"the plan mentions {group}"
+    if entry.get("auto_approved"):
+        return False, "this session already had one auto-approval (a changed plan waits for you)"
+    return True, ""
+
+
+def keep_approved(state: dict[str, Any], row: dict[str, Any]) -> list[dict[str, Any]]:
+    """Append ``row`` to ``state["plans_approved"]``, keeping the last ``PLANS_KEPT``; the list."""
+    kept = [*(state.get("plans_approved") or []), row][-PLANS_KEPT:]
+    state["plans_approved"] = kept
+    return kept
+
+
+def _plan_text(file: Any) -> str | None:
+    if not file:
+        return None
+    try:
+        return Path(os.path.expanduser(str(file))).read_text(errors="replace")
+    except OSError:
+        return None
+
+
+def auto_approve_pass(state: dict[str, Any], asks: list[dict[str, Any]], prompts: dict[str, dict[str, Any]],
+                      text_cap: int, dry: bool, answer: Callable[[str, str, str], Any], at: str) -> dict[str, Any]:
+    """CC77: one tick's auto-approvals, before ``decide``. For each unanswered plan ask of a tracked session (the
+    window ``decide`` uses), ``auto_approvable`` → ``answer(id, AUTO_APPROVED, "approve")``, the entry's
+    ``auto_approved`` and a ``plans_approved`` row; else the reason, kept for the card. ``prompts``: {ref: {cost,
+    needs_owner, title}}. ``dry``: nothing is written. Returns {lines, waits {ask id: why}, approved [ask id]}."""
+    import prompt_sync as ps
+
+    res: dict[str, Any] = {"lines": [], "waits": {}, "approved": []}
+    for ref, e in (state.get("sessions") or {}).items():
+        mine = [a for a in asks if a.get("prompt") == ref and _epoch(a.get("at")) >= e.get("launched_at", 0) - 1]
+        before = e.get("auto_approved") or next((a["id"] for a in mine if a.get("answer") == AUTO_APPROVED), None)
+        for a in mine:
+            if a.get("kind") != "plan" or a.get("answer_kind"):
+                continue  # other asks always wait; an answered one (the owner's, this tick too) is never touched
+            p = prompts.get(ref)
+            text = _plan_text(a.get("file"))
+            if p is None:
+                ok, why = False, "the prompt cannot be found"
+            else:
+                ok, why = auto_approvable(a, p.get("cost"), str(p.get("needs_owner") or ""), text,
+                                          text is not None and len(text) <= text_cap,
+                                          {**e, "auto_approved": before})
+            if not ok:
+                res["waits"][a["id"]] = why
+                res["lines"].append(f"auto-approve holds {ref} plan {a['id']}: {why}")
+                continue
+            if dry:
+                res["lines"].append(f"would auto-approve {ref} plan {a['id']}")
+                continue
+            answer(a["id"], AUTO_APPROVED, "approve")
+            a.update(answer=AUTO_APPROVED, answer_kind="approve")
+            e["auto_approved"] = before = a["id"]
+            keep_approved(state, {"ref": ref, "title": ps.redact(str(p.get("title") or ""))[:200], "at": at,
+                                  "ask_id": a["id"], "text": ps.redact(text or "")[:text_cap]})
+            res["approved"].append(a["id"])
+            res["lines"].append(f"auto-approved {ref} plan {a['id']}")
+    return res
 
 
 # --- state ----------------------------------------------------------------------------------------------------------

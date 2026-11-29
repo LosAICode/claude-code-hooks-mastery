@@ -3490,6 +3490,10 @@ def ask_line(r: dict[str, Any]) -> str:
     cost = f" {r['cost_credits']:g} cr" if isinstance(r.get("cost_credits"), (int, float)) else ""
     what = r.get("text") or r.get("file") or ""
     state = f"{r['answer_kind']}: {r.get('answer') or ''}".rstrip(": ") if r.get("answer_kind") else "open"
+    import prompt_conduct as pcd
+
+    if r.get("answer_kind") == "approve" and r.get("answer") == pcd.AUTO_APPROVED:
+        state = "auto-approved (owner toggle)"  # CC77
     return f"  {r['id']} {str(r.get('at') or '')[11:16]} {r.get('prompt')} {r.get('kind')}{cost} {what} · {state}"
 
 
@@ -3501,7 +3505,10 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"now": _iso(view.now), "asks": rows}, indent=1, default=str))
         return 0
-    print(f"Asks · {len(rows)} {'open' if args.open else 'in all'}, oldest first")
+    import prompt_conduct as pcd
+
+    auto = "ON" if pcd.config(view.spec).get("auto_approve_plans") else "OFF"
+    print(f"Asks · {len(rows)} {'open' if args.open else 'in all'}, oldest first · auto-approve plans {auto}")
     print("\n".join(ask_line(r) for r in rows) if rows else "  none")
     return 0
 
@@ -3528,6 +3535,12 @@ def _set_conduct_key(key: str, value: Callable[[Any], Any]) -> tuple[Path, Any]:
 def set_conduct_enabled(on: bool) -> Path:
     """CC60 ``conduct on|off``: write ``prompts.conduct.enabled``, the only key it changes."""
     return _set_conduct_key("enabled", lambda _: on)[0]
+
+
+def set_auto_approve_plans(on: bool) -> Path:
+    """CC77 ``conduct auto-approve on|off`` and the desk's ``auto_approve`` press: write
+    ``prompts.conduct.auto_approve_plans``, the only key it changes."""
+    return _set_conduct_key("auto_approve_plans", lambda _: on)[0]
 
 
 def set_conduct_only(edit: Callable[[list[str]], list[str]]) -> list[str]:
@@ -3622,6 +3635,13 @@ def queue_line(view: View, only: list[str] | None) -> str:
                                  for r in only)
 
 
+def open_needs(p: pc.Prompt) -> str:
+    """What the prompt still waits on the owner for: ``owner_ask``, but "answered: <words>" asks nothing (the inbox's
+    rule)."""
+    ask = owner_ask(p)
+    return "" if ANSWERED.match(ask) else ask
+
+
 def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read."""
     import glob
@@ -3647,11 +3667,7 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
     by_rel = {p.rel: p for p in view.prompts}
     repo = Path(os.path.expanduser(str(view.spec["repo"])))
 
-    def needs(p: pc.Prompt) -> str:
-        ask = owner_ask(p)
-        return "" if ANSWERED.match(ask) else ask  # "answered: <words>" asks nothing (the inbox's rule)
-
-    cands = [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": needs(by_rel[row["rel"]]),
+    cands = [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": open_needs(by_rel[row["rel"]]),
               "cost": meta_str(by_rel[row["rel"]], "cost")}  # CC68: a paid prompt waits on the owner's Start
              for row in pp.next_prompts(view, umap, True)["start"] if row["rel"] in by_rel]
     kb = slots.memory().get("available_kb")  # CC68: auto mode's cap follows MemAvailable (slots' own reader)
@@ -3686,6 +3702,14 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     if args.switch in ("on", "off"):
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
+        return 0
+    if args.switch == "auto-approve":  # CC77
+        if args.ref not in ("on", "off"):
+            print("conduct auto-approve needs on or off", file=sys.stderr)
+            return 1
+        path = set_auto_approve_plans(args.ref == "on")
+        print(f"auto-approve plans {args.ref.upper()}: prompts.conduct.auto_approve_plans = {args.ref == 'on'} "
+              f"in {path}")
         return 0
     if args.switch == "close":  # CC66: start nothing
         print(f"conduct close: {queue_close()}")
@@ -3754,6 +3778,10 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         def answer(i: str, t: str, k: str) -> Any:
             return pa.answer(i, t, k, now=view.now)
 
+        def auto_approve(on_: bool) -> None:  # CC77: the desk's press, for this tick too
+            set_auto_approve_plans(on_)
+            c["auto_approve_plans"] = on_
+
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
             sync["msgs"] = ps.ingest(scfg, sst, view.now, answer,
                                      {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
@@ -3774,7 +3802,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             try:
                 desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
                                                {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
-                                               answer, pause_off, queue_op, known_ref)
+                                               answer, pause_off, queue_op, known_ref, auto_approve=auto_approve)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -3783,7 +3811,17 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         on = bool(c.get("enabled"))
         if args.dry_run:
             inp["cfg"] = {**c, "enabled": True}  # what a tick would do if on
-        out = pcd.decide(pcd.load_state(), inp)
+        state = pcd.load_state()
+        auto: dict[str, Any] = {"on": bool(c.get("auto_approve_plans")), "lines": [], "waits": {}, "approved": []}
+        if auto["on"] and (on or args.dry_run):  # CC77: after every answer of this tick, before decide
+            auto.update(pcd.auto_approve_pass(
+                state, inp["asks"], {ref_of(p): {"cost": meta_str(p, "cost"), "needs_owner": open_needs(p),
+                                                 "title": p.title or p.name} for p in view.prompts},
+                int(scfg["text_cap"]), bool(args.dry_run), answer, _iso(view.now)))
+            if auto["approved"]:
+                inp["asks"] = pa.load()
+        out = pcd.decide(state, inp)
+        out["auto"] = auto
         errors: list[str] = []
         if not args.dry_run and on:
             def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
@@ -3815,7 +3853,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
                           **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors,
-                          "sync": {k: v for k, v in sync.items() if k != "board"}, "hand": hand, "desk": desk},
+                          "sync": {k: v for k, v in sync.items() if k != "board"}, "hand": hand, "desk": desk,
+                          "auto_approve": out["auto"]},
                          indent=1, default=str))
         return 1 if errors else 0
     print(conduct_report(view, c, inp, out, on, bool(args.dry_run)))
@@ -4051,7 +4090,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
                     "working": sum(1 for r in rows if r["state"] == "working"),
                     "waiting": sum(1 for r in rows if r["state"] == "waiting_owner"),
                     "mode": out.get("mode", "fixed"), "cap_max": c["cap_max"],
-                    "mem_gb": None if inp.get("mem_gb") is None else round(inp["mem_gb"], 1)},
+                    "mem_gb": None if inp.get("mem_gb") is None else round(inp["mem_gb"], 1),
+                    "auto_approve_plans": bool(c.get("auto_approve_plans"))},  # CC77
         "pace": {"pct": summ.get("pct"), "stop": c["pace_stop_pct"], "week_gone": summ.get("week_gone_pct")},
         **working_board(working),
         "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
@@ -4068,7 +4108,12 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
                   for x in inp["candidates"] if x["ref"] in by_ref and x["ref"] not in started][:8],
         "start_applied_at": sst.get("start_applied_at"),
         "cards": cards + list(hand or []),
+        "plans_approved": list(out["state"].get("plans_approved") or []),  # CC77: newest last, at most 20
     }
+    waits = (out.get("auto") or {}).get("waits") or {}
+    for card in cards:  # CC77: why the toggle left this plan for the owner
+        if c.get("auto_approve_plans") and card.get("kind") == "plan" and card["id"] in waits and not card.get("sent"):
+            card["auto_wait"] = ps.redact(waits[card["id"]])[:160]
     # CC67: what each item really holds back (owner 11-28: on every card, hand cards too) and the terminal's Needs you
     held = {k.lower(): v for k, v in held_refs(view).items()}
     for card in board["cards"]:
@@ -4221,8 +4266,9 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
     head = (f"Conduct · {'ON' if on else 'OFF'}" + (" · dry run: nothing is run" if dry else "")
             + f" · {cap} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
             + f" · parked {counts.get('parked', 0)} · pace {pace} (stop at {c['pace_stop_pct']}%)"
-            + f" · memory {'OK' if not inp['guard'] else inp['guard']} · {queue_line(view, c.get('only'))}")
-    lines = [head]
+            + f" · memory {'OK' if not inp['guard'] else inp['guard']} · {queue_line(view, c.get('only'))}"
+            + f" · auto-approve plans {'ON' if c.get('auto_approve_plans') else 'OFF'}")
+    lines = [head, *(f"  {x}" for x in (out.get("auto") or {}).get("lines", []))]
     if dry and not on:
         lines.append("  conduct is OFF: a real tick would do nothing (this shows what it would do if on)")
     lines += ["", f"Sessions ({len(out['rows'])})"]
@@ -5710,10 +5756,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks.add_argument("--json", action="store_true")
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
-    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close"],
+    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-approve"],
                      help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
-                          "close: start nothing (CC66)")
-    cnd.add_argument("ref", nargs="?", help="add|remove: the prompt (module/ID, file name or path)")
+                          "close: start nothing (CC66); auto-approve on|off: plans inside the rails (CC77)")
+    cnd.add_argument("ref", nargs="?", help="add|remove: the prompt (module/ID, file name or path); "
+                                            "auto-approve: on or off")
     cnd.add_argument("--open", action="store_true",
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")

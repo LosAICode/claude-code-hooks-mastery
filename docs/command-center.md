@@ -114,7 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct close | conduct --queue  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct close | conduct --queue | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1651,7 +1651,8 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   - `answer`: `ask_id`, `answer_kind` approve, change or hold, and `text`;
   - `start`, `cancel`, `remove`: `ref`, a prompt;
   - `queue`: `text` close or open;
-  - `pause`: the conductor goes off.
+  - `pause`: the conductor goes off;
+  - `auto_approve`: `text` on or off (CC77, the same setter as `cc conduct auto-approve`).
 
   No kind restarts a unit, runs a command or spends credits. CC75 adds the rest.
 - **Taken in once.** Each tick takes in the inbox before `decide`, so an answer resumes its session in the same tick,
@@ -1677,3 +1678,45 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
 
 Tests: `tests/test_prompt_desk.py`, plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
+
+## Auto-approve plans (CC77, 2026-11-29)
+
+The owner, 11-29: "build a toggle to auto-approve plans, more risky, but I rarely turn plans down". With the toggle on,
+the tick approves a waiting **plan** for the owner, as if they had pressed Approve, when every guard rail below holds.
+Everything else still waits for the owner.
+
+- **The key.** `prompts.conduct.auto_approve_plans`. It is off by default, and a missing key means off. Only
+  `set_auto_approve_plans(on)` writes it: `cc conduct auto-approve on|off`, or a desk press `{kind: "auto_approve",
+  text: "on"|"off"}`. **The off switch** is `cc conduct auto-approve off`. `cc conduct off` also stops it, because
+  auto-approve only runs while the conductor is on.
+- **When it runs.** In `cmd_conduct`, after the Artifact's answers and the desk inbox, before `decide`. It only writes
+  the answer: `prompt_asks.answer(id, "answered: auto-approved (owner toggle)", "approve")`. The resume is then the
+  usual path in the same tick: `_resume_for` gives `("build", APPROVED)`, and `apply` stops the session and resumes it
+  on Opus. An answer the owner gave in that tick wins, because only unanswered asks are looked at.
+- **The rails** (`prompt_conduct.auto_approvable`). An ask is approved only when all of these hold:
+  1. it is a `plan` ask, not answered, from a tracked session that is at its plan (`question`, `cost` and `review`
+     asks always wait);
+  2. the prompt is free (`paid_reason(cost)` is empty) and its `needs_owner` is "no" or absent;
+  3. the plan file can be read and fits whole in the sync's `text_cap` (20 000 characters);
+  4. the plan text (and the ask's text) mentions none of `prompt_conduct.RISKY`, matched case-insensitive from the
+     start of a word, with -s, -d, -ed, -ing or -ment endings. The groups are: a database migration (`migration`,
+     `alembic`); a restart or deploy (`restart`, `deploy`); deleting data (`drop table`, `delete from`, `truncate`,
+     `rm -rf`, `delete user`); a site build (the internal build words). "redeployment" does not match. Note that a
+     plan which only *says* "no restart" or "no migration" also waits: this list does not read negations;
+  5. this session has had no auto-approval yet. It is one per session, read from the session's `auto_approved` entry
+     and from any earlier ask of the session already answered this way. A changed plan, asked a second time, waits.
+  6. the conductor is on (`enabled`).
+
+  A plan the rails hold waits for the owner, as before. The tick prints `auto-approve holds <ref> plan <id>: <why>`.
+  With the toggle on, its card gets `auto_wait: "<why>"`. The why names the group in plain words, never the codename.
+- **Where approved plans are kept.** Each approval is a row `{ref, title, at, ask_id, text}` (title and text
+  redacted, text capped at `text_cap`). The last 20 rows are kept in the conductor's state file
+  (`<tracker>/conductor.json` › `plans_approved`). The board carries them as `plans_approved` (`board.json` and the
+  Artifact; `prompt_sync.fit` shrinks their texts like the cards'), with `conduct.auto_approve_plans`. `cc asks`
+  prints the toggle in its header and marks each such row `auto-approved (owner toggle)`.
+- **The tick's lines.** The `Conduct ·` header ends with `auto-approve plans ON|OFF`. Each approval prints
+  `auto-approved <ref> plan <id>`. `--dry-run` answers nothing and prints `would auto-approve …` or `auto-approve
+  holds …`. `--json` has an `auto_approve` key: `{on, lines, waits, approved}`.
+
+Tests: `tests/test_conduct_auto_approve.py`, plus
+`tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter`.
