@@ -263,4 +263,5 @@ def test_the_pill_reads_auto_n_of_max_m_and_fixed_stays_running_cap_n():
 def test_ready_rows_get_the_badge_and_the_heading_counts_them():
     assert '"ready, waits on you"' in SCRIPT
     assert '" could run now if you answer"' in SCRIPT
-    assert re.search(r"readyCount\(\) \? .*could run now if you answer", SCRIPT)  # no clause when 0
+    assert "const k = readyCount();" in SCRIPT
+    assert re.search(r"\(k \? .*could run now if you answer", SCRIPT)  # no clause when 0

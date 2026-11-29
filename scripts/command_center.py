@@ -3839,7 +3839,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     summ = uc.summary(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg, view.now) if isinstance(ucfg, dict) else {}
     today = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
     item = lambda r, **kw: {"ref": r, "title": titles.get(r, ""), **kw}  # noqa: E731
-    calm = lambda t: re.sub(r"pace \d+% of the week", "pace", ps.redact(t))  # noqa: E731  (the gauge has the number)
+    calm = lambda t: calm_words(ps.redact(t))  # noqa: E731
     blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in by_ref.items() if p.status == "blocked"]
     done = [item(r, status=p.status) for r, p in by_ref.items() if p.status in ("on-main", "deployed", "done")
             and str(p.meta.get("updated") or "").startswith(today)]
@@ -3881,9 +3881,18 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     return ps.fit(board), uploads
 
 
+def calm_words(text: str) -> str:
+    """A board text without the numbers that move every tick (the gauge has them; the terminal report keeps them):
+    the week's pace, and CC68: MemAvailable (the slots guard and auto mode's floor), so memory hovering below a
+    floor never changes the board's hash and relaunches a billed sync."""
+    text = re.sub(r"pace \d+% of the week", "pace", text)
+    text = re.sub(r"memory below floor: [\d.]+ GB < [\d.]+ GB", "memory below floor", text)
+    return re.sub(r"MemAvailable [\d.]+ GB < [\d.]+ GB", "MemAvailable low", text)
+
+
 READY_DO = {"needs owner": "answer its needs_owner (cc set <ref> --needs-owner \"answered: …\"); the conductor starts it",
             "costs credits": "press Start in Start next (it spends credits): the conductor starts it next tick",
-            "not in `only`": "the queue is closed: open it, or press Start on it",
+            "not in `only`": "not in the queue: press Start on it, or open the queue",
             "parked": "Retry it from its card, or `cc conduct add` it again"}
 
 

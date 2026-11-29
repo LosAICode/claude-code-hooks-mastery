@@ -881,3 +881,11 @@ def test_a_plan_card_from_a_conductor_session_is_ready(sbox, tmp_path, monkeypat
     b = payload(tmp_path, 1)["board"]
     (card,) = [c for c in b["cards"] if c["kind"] == "plan"]
     assert card["ready"] is True and b["ready_total"] >= 1
+
+
+def test_board_words_drop_the_memory_numbers_so_a_hovering_floor_never_pushes():
+    """CC68 verify: "memory below floor: 2.2 GB < 2.5 GB" in Next/stops changed the hash each tick (a billed sync)."""
+    import command_center as cc
+    assert cc.calm_words("memory below floor: 2.2 GB < 2.5 GB") == cc.calm_words("memory below floor: 2.4 GB < 2.5 GB")
+    assert cc.calm_words("MemAvailable 1.20 GB < 1.5 GB") == "MemAvailable low"
+    assert cc.calm_words("pace 91% of the week >= 90%: none start") == "pace >= 90%: none start"

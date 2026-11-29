@@ -486,7 +486,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
   function drawCards() {
     const root = $("groups"); root.replaceChildren();
     const k = readyCount();  // CC68: the capacity that sits idle because of the owner; no clause at 0
-    $("needs-h").textContent = board ? "Needs you · " + waitingCount() + (readyCount() ? " · " + k + " could run now if you answer" : "") : "Needs you";
+    $("needs-h").textContent = board ? "Needs you · " + waitingCount() + (k ? " · " + k + " could run now if you answer" : "") : "Needs you";
     const rows = [...openCards().map((c) => ({ ...c, _card: true })), ...needItems()].sort(byRank);
     if (!rows.length) {
       const n = ((board && board.working) || []).length;
