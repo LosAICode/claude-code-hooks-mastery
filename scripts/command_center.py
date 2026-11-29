@@ -595,7 +595,8 @@ def _needs_do(row: dict[str, Any], repo: str) -> str:
     if k in ("restart plan", "deploy request", "stale request", "held") or (k == "decision" and not row.get("session")):
         return "cc " + it["action"]
     if k == "blocked" and row.get("rel") and not row.get("session"):
-        return "cc " + cc_render.run_line({"repo": repo}, row["rel"]).strip().removeprefix("→ ")
+        # pasted into a Claude Code session (README "Start"); `cc run` in a shell would claim it for the shell
+        return cc_render.run_line({"repo": repo}, row["rel"]).strip().removeprefix("→ ")
     return ""
 
 
