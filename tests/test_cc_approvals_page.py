@@ -30,16 +30,19 @@ def test_the_change_box_keeps_its_id():
     assert 'ta.id = "change-" + c.id' in SCRIPT
 
 
-def test_needs_you_comes_right_after_the_title_and_before_the_gauges_starts_and_pipeline():
+def test_needs_you_comes_right_after_the_title_and_its_stats_before_starts_and_pipeline():
     needs = pos('<section id="needs"')
-    assert pos("<h1") < needs < pos('id="g-working"') < pos('id="start-sec"') < pos('id="l-working"') < pos('id="foot"')
+    assert pos("<h1") < pos('id="g-working"') < pos('id="pace-text"') < needs < pos('id="start-sec"') < pos('id="l-working"') < pos('id="foot"')
     assert needs < pos('id="stale"') < pos('id="groups"') < pos('id="notice"')
 
 
-def test_the_sticky_header_is_the_title_row_only():
+def test_the_sticky_header_is_the_title_row_and_the_stats_line():
+    # Owner 11-28: the gauges and the week pace sit in the title, so they stay at the very top above Needs you.
     header = MARKUP.split('<header class="strip">', 1)[1].split("</header>", 1)[0]
     assert "<h1>Approval Desk</h1>" in header and 'id="conduct"' in header and 'id="pause"' in header
-    assert "g-working" not in header and "pace-" not in header and 'id="notice"' not in header
+    for ident in ("g-working", "g-waiting", "g-blocked", "g-done", "pace-fill", "pace-gone", "pace-stop", "pace-text"):
+        assert f'id="{ident}"' in header, ident
+    assert 'id="notice"' not in header and 'id="groups"' not in header
     assert re.search(r"header\.strip \{[^}]*position: sticky; top: env\(safe-area-inset-top, 0px\)", STYLE)
 
 
