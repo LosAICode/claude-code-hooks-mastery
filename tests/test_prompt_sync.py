@@ -628,3 +628,213 @@ def test_cancel_and_remove_on_the_page_take_a_prompt_out_and_the_last_closes_the
     b = payload(tmp_path, sync_state(tmp_path)["running"]["n"])["board"]
     assert b["queue_closed"] is True and b["queue"] == [] and b["start_applied_at"] == later2
     assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC9" in x]
+
+
+# --- CC67: Needs you on the board -----------------------------------------------------------------------------------
+
+def needs_rows(now):
+    """Rows shaped as ``needs_you_rows`` returns them: a restart plan, a held, a blocked (no session: its run line), a
+    waiting session the board already has a hand card for, a decision answered in its session, and a memory row."""
+    return [
+        {"kind": "restart plan", "ref": "ops/CC90, crm/CRM3", "rel": None, "n": 2, "requests": ["r1", "r2"],
+         "units": ["u"], "unit_names": ["web x3"], "also_ships": [], "no_restart": [], "guards": [],
+         "proof_rows": [], "age_s": 3600},
+        {"kind": "held", "ref": "ops/CC91", "rel": "docs/Prompts/ops/Ops-CC91-X.md", "age_s": 7200, "quote": "not yet"},
+        {"kind": "blocked", "ref": "ops/CC92", "rel": "docs/Prompts/ops/Ops-CC92-X.md", "age_s": 600,
+         "reason": "which provider?", "session": None},
+        {"kind": "waiting", "ref": "ops/CC93", "rel": None, "age_s": 300, "session": "abab1212", "waiting_on": None,
+         "last_tool": None},
+        {"kind": "decision", "ref": "ops/CC94", "rel": "docs/Prompts/ops/Ops-CC94-X.md", "status": "pending",
+         "ask": "decision: A or B", "session": "cdcd3434", "age_s": None, "escalated": False},
+        {"kind": "memory", "ref": "MEMORY.md", "rel": None, "age_s": None, "kb": 30.0, "cap": 25.0},
+    ]
+
+
+def needs(now, rows=None, **kw):
+    import command_center as cc
+
+    args = {"held": {"ops/cc91": ["ops/CC95", "ops/CC96"], "ops/cc92": ["ops/CC97"]},
+            "hand_sids": {"abab1212-0000-4000-8000-000000000008"},
+            "repo": "/opt/h", **kw}
+    return cc.needs_items(rows if rows is not None else needs_rows(now), now, **args)
+
+
+def test_needs_carries_kind_ref_title_why_at_blocks_and_the_line_to_type():
+    items, total = needs(T, titles={"ops/CC91": "Held one"})
+    by = {i["kind"]: i for i in items}
+    assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do"} for i in items)
+    plan, held, blocked = by["restart plan"], by["held"], by["blocked"]
+    assert plan["blocks"] == 2 and plan["held_refs"] == ["ops/CC90", "crm/CRM3"] and plan["do"] == 'cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
+    assert plan["at"] == iso((T - 3600) // 60 * 60)
+    assert held["title"] == "Held one" and held["blocks"] == 2 and held["held_refs"] == ["ops/CC95", "ops/CC96"] and held["do"] == 'cc unhold ops/CC91 --owner "<your words>"'
+    assert "not yet" in held["why"] and held["at"] == iso((T - 7200) // 60 * 60)
+    assert blocked["blocks"] == 1 and blocked["why"] == "which provider?"
+    assert blocked["do"] == "run /opt/h/docs/Prompts/ops/Ops-CC92-X.md"  # pasted into a Claude Code session
+    assert by["decision"]["do"] == "" and by["decision"]["at"] == "" and by["decision"]["blocks"] == 0  # its session
+    assert by["memory"]["do"] == ""
+    assert "waiting" not in by and total == 5  # the hand card has that session: no duplicate
+
+
+def test_needs_is_capped_at_20_with_the_uncapped_total():
+    rows = [{"kind": "held", "ref": f"ops/CC{n}", "rel": f"docs/Prompts/ops/Ops-CC{n}-X.md", "age_s": 60,
+             "quote": "q"} for n in range(30)]
+    items, total = needs(T, rows)
+    assert len(items) == 20 and total == 30 and items[0]["ref"] == "ops/CC0"
+
+
+def test_needs_at_is_stable_between_ticks_so_an_unchanged_board_hashes_the_same():
+    a, _ = needs(T)
+    for later in (59, 125, 600):  # each row's age_s grows with the clock; the wait began at the same time
+        rows = [{**r, "age_s": r["age_s"] + later if r["age_s"] is not None else None} for r in needs_rows(T)]
+        b, _ = needs(T + later, rows)
+        assert a == b
+        assert ps.board_hash({"cards": [], "needs": a, "needs_total": 5}) == ps.board_hash(
+            {"cards": [], "needs": b, "needs_total": 5})
+    moved = [{**i, "at": "2026-01-01T00:00:00+00:00"} for i in a]  # and an `at` alone never relaunches a sync
+    assert ps.board_hash({"cards": [], "needs": a}) == ps.board_hash({"cards": [], "needs": moved})
+
+
+def test_a_tick_puts_needs_and_card_blocks_on_the_board(sbox, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    write_prompt(sbox, "ops/Ops-CC97-Y.md", {"id": "CC97", "status": "pending", "depends_on": "[CC99]"})
+    write_prompt(sbox, "ops/Ops-CC96-Y.md", {"id": "CC96", "status": "blocked", "needs_owner": '"which db?"'})
+    pa.add("ops/CC99", "s1", "question", text="which db?", now=T - 60)
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    (card,) = [c for c in b["cards"] if c["kind"] == "question"]
+    assert card["blocks"] == 1 and card["held_refs"] == ["ops/CC97"] and card["at"]
+    assert b["needs_total"] == len(b["needs"]) >= 1
+    row = next(i for i in b["needs"] if i["ref"] == "ops/CC96")
+    assert row["kind"] == "blocked" and row["why"] == "which db?" and row["blocks"] == 0
+    assert set(row) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do"}
+    assert sync_state(tmp_path)["hash"] == ps.board_hash(b)
+
+
+def test_held_counts_follow_overlaps_and_waits_transitively(tmp_path, monkeypatch):
+    """Owner 11-28 (M22W4 held 7 BI prompts unseen): X on a branch overlaps pending Y, Z waits on Y: X holds Y and Z;
+    Y holds Z. Each held prompt counts once per holder."""
+    import command_center as cc
+    from conftest import commit_file, git
+
+    r = tmp_path / "proj"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    commit_file(r, "README.md", "x", "init", when="2026-10-30T08:00:00")
+    sha = commit_file(r, "modules/shared.py", "s", "x work", when="2026-10-30T09:00:00")
+    write_prompt(r, "sec/Sec-X1-A.md", {"id": "X1", "status": "on-branch", "commit": f'"{sha[:9]}"'})
+    write_prompt(r, "bi/Bi-Y1-A.md", {"id": "Y1", "status": "pending"}, "# Y1\nEdits `modules/shared.py`.\n")
+    write_prompt(r, "bi/Bi-Z1-A.md", {"id": "Z1", "status": "pending", "depends_on": "[Y1]"}, "# Z1\n")
+    write_prompt(r, "bi/Bi-W1-A.md", {"id": "W1", "status": "pending", "depends_on": "[Y1, Z1]"}, "# W1\n")
+    git(r, "add", "-A")
+    git(r, "commit", "-q", "-m", "prompts", env={"GIT_AUTHOR_DATE": "2026-10-30T10:00:00",
+                                                  "GIT_COMMITTER_DATE": "2026-10-30T10:00:00"})
+    (tmp_path / "config.json").write_text(json.dumps({"prompts": {"repo": str(r), "root": "docs/Prompts"}}))
+    monkeypatch.setenv("SESSION_TRACKER_CONFIG", str(tmp_path / "config.json"))
+    monkeypatch.setenv("SESSION_TRACKER_DIR", str(tmp_path / "tracker"))
+    view = cc.View(cc.load_config(), T)
+    got = cc.held_counts(view, {})
+    assert got["sec/X1"] == 3 and got["bi/Y1"] == 2 and got["bi/Z1"] == 1 and "bi/W1" not in got
+    assert cc.held_refs(view, {})["sec/X1"] == ["bi/Y1", "bi/W1", "bi/Z1"]  # nearest first, W1 once
+
+
+def every_kind_rows():
+    """One row of every kind ``needs_you_rows`` makes (a decision with and without ``escalated``)."""
+    return [
+        {"kind": "verify", "ref": "main", "rel": None, "age_s": None, "summary": "3 modules changed since /verify"},
+        *needs_rows(T)[:1],
+        {"kind": "deploy request", "ref": "ops/CC80", "rel": None, "age_s": 1800, "id": "r80", "session": "aaaa1111",
+         "note": "web x3, 0 cr", "verify": "PASS", "proof_cost": 0},
+        {"kind": "stale request", "ref": "ops/CC81", "rel": None, "age_s": 200000, "id": "r81",
+         "stale": "stale: answered 2026-11-25, never run", "verify": None, "proof_cost": None},
+        {"kind": "waiting", "ref": "ops/CC82", "rel": None, "age_s": 900, "session": "bbbb2222",
+         "waiting_on": None, "last_tool": "Bash: pytest"},
+        {"kind": "decision", "ref": "ops/CC83", "rel": "docs/Prompts/ops/Ops-CC83-X.md", "status": "pending",
+         "ask": "decision: A or B", "session": None, "age_s": 3600, "escalated": False},
+        {"kind": "decision", "ref": "ops/CC84", "rel": "docs/Prompts/ops/Ops-CC84-X.md", "status": "on-main",
+         "ask": "decision: keep it?", "session": "cccc3333", "age_s": 700000, "escalated": True},
+        *needs_rows(T)[1:3],
+        {"kind": "owner-todo", "ref": "ops/OT-x", "rel": "docs/Prompts/ops/Ops-OT-x.md", "reason": "add a key",
+         "parent": "x/C9", "session": None, "age_s": 5000},
+        needs_rows(T)[5],
+    ]
+
+
+def test_an_unchanged_board_hashes_the_same_an_hour_later_for_every_needs_kind():
+    """Round 3: a `why` with an age in it ("… 30 min ago …") changed the hash each tick: a billed sync every */2."""
+    rows = every_kind_rows()
+    later = [{**r, "age_s": r["age_s"] + 3600 if r.get("age_s") is not None else None} for r in rows]
+    a, _ = needs(T, rows, hand_sids=set())
+    b, _ = needs(T + 3600, later, hand_sids=set())
+    assert {i["kind"] for i in a} == {"verify", "restart plan", "deploy request", "stale request", "waiting",
+                                      "decision", "held", "blocked", "owner-todo", "memory"}
+    assert [i["why"] for i in a] == [i["why"] for i in b]
+    assert ps.board_hash({"cards": [], "needs": a}) == ps.board_hash({"cards": [], "needs": b})
+
+
+def test_a_blocked_row_says_run_and_the_real_prompt_path_in_the_prompts_repo(sbox, tmp_path, capsys, monkeypatch):
+    """Round 5: the owner pastes `run <abs path>` into a Claude Code session; `cc run` in a shell claims for the
+    shell. The path is the prompt's own file in the repo the view reads, not the hooks clone."""
+    from pathlib import Path
+
+    import command_center as cc
+
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    write_prompt(sbox, "ops/Ops-CC96-Y.md", {"id": "CC96", "status": "blocked", "needs_owner": '"which db?"'})
+    assert run("conduct") == 0
+    row = next(i for i in payload(tmp_path, 1)["board"]["needs"] if i["ref"] == "ops/CC96")
+    want = sbox / "docs/Prompts/ops/Ops-CC96-Y.md"
+    assert row["do"] == "run " + str(want)
+    path = Path(row["do"].removeprefix("run "))
+    assert path.is_absolute() and path.is_file() and path.resolve() == want.resolve()
+    assert not str(path.resolve()).startswith(str(Path(cc.__file__).resolve().parent.parent) + os.sep)
+
+
+def test_needs_keeps_the_20_that_hold_back_the_most_before_the_cap():
+    """Round 6: the cap keeps the page's rank (blocks descending, oldest `at` first, unknown `at` last, stable ties),
+    not the first 20 in needs_you_rows' kind order; needs_total stays uncapped."""
+    import command_center as cc
+
+    rows = [{"kind": "held", "ref": f"ops/CC{n}", "rel": f"docs/Prompts/ops/Ops-CC{n}-X.md",
+             "age_s": None if n % 7 == 0 else 60 * (n + 1), "quote": "q"} for n in range(25)]
+    held = {f"ops/cc{n}": [f"ops/H{n}-{k}" for k in range(n // 5)] for n in range(25)}  # the late rows hold most
+    items, total = cc.needs_items(rows, T, held, set(), "/opt/h")
+    assert total == 25 and len(items) == 20
+
+    def key(i):
+        return -i["blocks"], i["at"] == "", i["at"]
+
+    # blocks n // 5 descending; then the oldest wait (the largest age, n + 1 minutes) first; an unknown age last
+    want = sorted(range(25), key=lambda n: (-(n // 5), n % 7 == 0, -(n + 1)))[:20]
+    assert [i["ref"] for i in items] == [f"ops/CC{n}" for n in want]
+    assert items == sorted(items, key=key)  # in rank order
+    assert items[0]["blocks"] == 4 and min(i["blocks"] for i in items) >= 1
+    later = [{**r, "age_s": r["age_s"] + 3600 if r["age_s"] is not None else None} for r in rows]
+    b, _ = cc.needs_items(later, T + 3600, held, set(), "/opt/h")
+    assert ps.board_hash({"cards": [], "needs": items}) == ps.board_hash({"cards": [], "needs": b})
+
+
+def test_a_hand_card_and_a_needs_row_for_the_same_ref_show_once_as_the_hand_card(sbox, tmp_path, capsys,
+                                                                                    monkeypatch):
+    """Round 7: the hand card's resume line leads to the session that asks it: a needs row with the same ref (any case,
+    any kind but a restart plan, whose ref is a list) is dropped; needs_total counts after the drop."""
+    import command_center as cc
+
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    sid = "cdcd3434-0000-4000-8000-000000000009"
+    hand = {"id": f"hand-{sid}", "kind": "hand", "wait": "turn", "ref": "engine/R20", "title": "R20", "sid": sid,
+            "running": False, "resume": f"/resume {sid}", "text": "", "at": iso(T - 600), "name": "cdcd3434",
+            "task": "", "reason": "", "truncated": False, "tty": None, "cwd": ""}
+    monkeypatch.setattr(cc, "hand_board", lambda *a, **k: [hand])
+    plan = {**needs_rows(T)[0], "ref": "engine/R20, ops/CC90"}  # its ref is a list: it stays
+    rows = [{"kind": "decision", "ref": "Engine/R20", "rel": "docs/Prompts/engine/Engine-R20-X.md",
+             "status": "pending", "ask": "decision: which way?", "session": "other-session", "age_s": 600,
+             "escalated": False},
+            plan,
+            {"kind": "owner-todo", "ref": "ops/OT-x", "rel": "docs/Prompts/ops/Ops-OT-x.md", "reason": "add a key",
+             "parent": None, "session": None, "age_s": 60}]
+    monkeypatch.setattr(cc, "needs_you_rows", lambda view, rows_=None: rows)
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    assert [c["ref"] for c in b["cards"] if c["kind"] == "hand"] == ["engine/R20"]
+    assert [i["kind"] for i in b["needs"] if i["ref"].lower() == "engine/r20"] == []
+    assert {i["kind"] for i in b["needs"]} == {"restart plan", "owner-todo"} and b["needs_total"] == 2

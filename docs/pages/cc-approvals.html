@@ -3,25 +3,27 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Atkinson+Hyperlegible:wght@400;700&family=JetBrains+Mono:wght@400;600&display=swap">
 <style>
-/* Layout: a signal-box desk. A sticky status strip on top, then one column of "levers" (cards) grouped by what they
-   ask, review cards that hold a deploy window first. Kind is a coloured edge tab, state is a pill. Hand sessions
-   (CC63: started in a terminal, so they ask there) come last, read-only: each says where to answer it. */
+/* Layout: a signal-box desk. A slim sticky title row, then "Needs you" (CC67): ONE list of every lever (card) and
+   every terminal item that waits on the owner, what holds a deploy window first, then what blocks the most, then
+   the oldest. Kind is a coloured edge tab, state is a pill. Hand sessions (CC63: started in a terminal, so they
+   ask there) are read-only: each says where to answer it. Below: a compact stats line, Start next, the Pipeline. */
 :root {
-  --bg: #eef1f4; --panel: #ffffff; --ink: #17202b; --muted: #5a6674; --line: #d5dbe2;
-  --go: #1d7a4f; --go-ink: #ffffff; --stop: #b3402a; --warn: #a86a00;
-  --plan: #2f5fa8; --question: #127a80; --cost: #a86a00; --review: #6b46a8; --hand: #4a5866;
+  color-scheme: light;
+  --bg: #eef1f4; --panel: #ffffff; --ink: #17202b; --muted: #5a6674; --line: #7e8996;
+  --go: #1d7a4f; --go-ink: #ffffff; --stop: #b3402a; --warn: #8a5600;
+  --plan: #2f5fa8; --question: #127a80; --cost: #8a5600; --review: #6b46a8; --hand: #4a5866;
   --chip: #e4e9ef; --focus: #2f5fa8;
   --f-display: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif;
   --f-body: "Atkinson Hyperlegible", "Segoe UI", system-ui, sans-serif;
   --f-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
-  --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #2b3645;
+  --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #647386;
   --go: #3aa873; --go-ink: #08130d; --stop: #e0735c; --warn: #e0a640;
   --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0; --hand: #a3b1c0;
   --chip: #232d3a; --focus: #6f9be0; color-scheme: dark } }
 :root[data-theme="dark"] {
-  --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #2b3645;
+  --bg: #11161d; --panel: #19212b; --ink: #e6ebf1; --muted: #9aa6b4; --line: #647386;
   --go: #3aa873; --go-ink: #08130d; --stop: #e0735c; --warn: #e0a640;
   --plan: #6f9be0; --question: #4fb8be; --cost: #e0a640; --review: #a88ae0; --hand: #a3b1c0;
   --chip: #232d3a; --focus: #6f9be0; color-scheme: dark }
@@ -39,17 +41,17 @@ button[disabled] { opacity: 0.5; cursor: default; }
 
 /* status strip */
 header.strip { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
-header .wrap { padding-block: 12px; display: grid; gap: 10px; }
+header .wrap { padding-block: 8px; }
 .top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .top h1 { flex: 1 1 auto; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; background: var(--chip); font-size: 0.8rem; font-weight: 700; white-space: nowrap; }
 .pill.on::before, .pill.off::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--go); }
 .pill.off::before { background: var(--stop); }
 #pause { border-color: var(--stop); color: var(--stop); font-weight: 700; }
-.gauges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.gauge { min-width: 0; }
-.gauge b { display: block; font-family: var(--f-display); font-size: 1.4rem; line-height: 1.1; font-variant-numeric: tabular-nums; }
-.gauge span { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+/* CC67: one compact stats line under Needs you, not sticky */
+.stats { display: grid; gap: 6px; }
+.gauges { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; color: var(--muted); font-size: 0.85rem; }
+.gauge b { font-family: var(--f-display); font-size: 1.05rem; color: var(--ink); font-variant-numeric: tabular-nums; }
 .pace { display: grid; gap: 4px; }
 .pace-bar { position: relative; height: 8px; border-radius: 4px; background: var(--chip); overflow: hidden; }
 .pace-bar i { position: absolute; inset: 0 auto 0 0; background: var(--go); border-radius: 4px; }
@@ -62,32 +64,50 @@ header .wrap { padding-block: 12px; display: grid; gap: 10px; }
 
 main .wrap { padding-block: 16px 48px; display: grid; gap: 24px; }
 section.group { display: grid; gap: 10px; }
+#needs h2 { font-size: 1.05rem; color: var(--ink); text-transform: none; letter-spacing: 0; }
+#groups { display: grid; gap: 10px; }
+.stale { padding: 10px 12px; border-radius: 10px; border: 2px solid var(--warn); color: var(--warn); background: var(--panel); font-weight: 700; }
+#answered { display: grid; gap: 10px; }
+#answered[hidden], .stale[hidden] { display: none; }
+#answered[open] > summary { margin-bottom: 10px; }
+#answered > div { display: grid; gap: 10px; }
 .empty { padding: 20px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); }
 
 /* cards */
-article.card { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 14px 14px 20px; display: grid; gap: 10px; overflow: hidden; }
+article.card { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px 8px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; overflow: hidden; min-width: 0; }
 article.card::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 6px; background: var(--k); }
 .card[data-kind="plan"] { --k: var(--plan); } .card[data-kind="question"] { --k: var(--question); }
 .card[data-kind="cost"] { --k: var(--cost); } .card[data-kind="review"] { --k: var(--review); }
 .card[data-kind="hand"] { --k: var(--hand); }
-.card-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-.card-head .ref { font-family: var(--f-mono); font-weight: 600; }
-.card-head .age { margin-left: auto; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
-.card .title { font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
+.card[data-kind="need"], .card[data-kind="other"] { --k: var(--muted); }
+/* CC67: one meta line: window · holds N · waited X · the held refs (cut with an ellipsis, "+N more" kept) */
+.card .meta { display: flex; flex-wrap: wrap; gap: 0 6px; align-items: baseline; min-width: 0; color: var(--muted); font-size: 0.8rem; line-height: 1.4; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.card .meta > span { flex: 0 0 auto; }
+.card .meta .bw { color: var(--stop); font-weight: 700; }
+.card .meta .held { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--f-mono); }
+.card-head { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; min-width: 0; min-height: 28px; }
+.card-head .badge { flex: 0 0 auto; }
+.card-head .ref { font-family: var(--f-mono); font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* a row's Show me sits at its top right; what it opens flows at the bottom */
+article.card > details.more > summary { position: absolute; top: 6px; right: 10px; }
+article.card:has(> details.more) > .card-head { padding-right: 84px; }
+.card .title { margin: 0; font: inherit; font-weight: 700; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.card .line1 { color: var(--muted); font-size: 0.85rem; min-width: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .badge { font-size: 0.75rem; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: var(--chip); }
 .badge.blocks { background: var(--stop); color: var(--go-ink); }
 .badge.cost { color: var(--cost); }
 .badge.perm { background: var(--stop); color: var(--go-ink); }
 .where { font-weight: 700; }
-.resume { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.resume code { flex: 1 1 16rem; min-width: 0; padding: 10px 12px; background: var(--bg); border-radius: 8px; font: 0.8rem/1.5 var(--f-mono); overflow-wrap: anywhere; user-select: all; }
+.resume { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; min-width: 0; }
+.resume code { flex: 1 1 auto; min-width: 0; padding: 4px 10px; background: var(--bg); border-radius: 8px; font: 0.8rem/1.5 var(--f-mono); user-select: all; overflow: auto; white-space: nowrap; overflow-wrap: normal; }
 .resume button { flex: 0 0 auto; }
-.preview { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
-details summary { cursor: pointer; font-weight: 700; color: var(--plan); min-height: 32px; display: flex; align-items: center; }
+.preview { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+details summary { cursor: pointer; font-weight: 700; color: var(--plan); min-height: 44px; display: flex; align-items: center; }
 details pre { margin: 8px 0 0; padding: 12px; background: var(--bg); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; font: 0.8rem/1.5 var(--f-mono); max-height: 60vh; overflow: auto; }
-details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px solid var(--line); }
+details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px solid var(--line); max-width: 100%; height: auto; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.actions .approve { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 1 1 8rem; }
+.actions button { padding: 0 12px; }
+.actions .approve { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 1 1 auto; }
 .actions .change, .actions .hold { flex: 0 1 auto; }
 .changebox { display: grid; gap: 8px; }
 .changebox textarea { font: inherit; min-height: 6rem; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); resize: vertical; }
@@ -104,7 +124,7 @@ details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px s
 .starts .what { flex: 1 1 14rem; min-width: 0; display: grid; gap: 2px; }
 .starts .what b { overflow-wrap: anywhere; }
 .starts .meta { display: flex; gap: 6px; flex-wrap: wrap; }
-.starts .go { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 0 0 auto; }
+.starts .go, #queue-acts .go { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 0 0 auto; }
 .starts .state { font-weight: 700; color: var(--go); white-space: nowrap; }
 #queue-text { color: var(--muted); font-size: 0.9rem; margin: 0; flex: 1 1 14rem; min-width: 0; }
 /* CC66: the queue line with Start nothing / Open, and a Remove per queued prompt */
@@ -113,43 +133,52 @@ details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px s
 #l-queue:empty { display: none; }
 #l-queue { margin-bottom: 8px; }
 footer { color: var(--muted); font-size: 0.8rem; }
-@media (max-width: 420px) { .gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 600px) { .actions .approve { flex: 0 0 auto; min-width: 10rem; } }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+@media (max-width: 420px) { .top { gap: 8px; flex-wrap: nowrap; } .top h1 { font-size: 1.1rem; white-space: nowrap; } .top .pill { font-size: 0.75rem; } #pause { padding: 0 10px; } }
 @media (prefers-reduced-motion: no-preference) { article.card { transition: opacity .2s; } }
 </style>
 
 <header class="strip">
-  <div class="wrap">
-    <div class="top">
-      <h1>Approval Desk</h1>
-      <span id="conduct" class="pill">connecting…</span>
-      <button id="pause" type="button" hidden>Pause all</button>
-    </div>
-    <div class="gauges">
-      <div class="gauge"><b id="g-working">–</b><span>Working</span></div>
-      <div class="gauge"><b id="g-waiting">–</b><span>Need you</span></div>
-      <div class="gauge"><b id="g-blocked">–</b><span>Blocked</span></div>
-      <div class="gauge"><b id="g-done">–</b><span>Done today</span></div>
-    </div>
-    <div class="pace">
-      <div class="pace-bar" aria-hidden="true"><i id="pace-fill" style="width:0"></i><u id="pace-gone" style="left:0"></u><em id="pace-stop" style="left:80%"></em></div>
-      <small id="pace-text">Week pace: waiting for the first sync</small>
-    </div>
-    <div id="notice" class="notice" hidden></div>
+  <div class="wrap top">
+    <h1>Approval Desk</h1>
+    <span id="conduct" class="pill" aria-live="polite">connecting…</span>
+    <button id="pause" type="button" hidden>Pause all</button>
   </div>
 </header>
 
 <main>
   <div class="wrap">
+    <section id="needs" class="group" aria-labelledby="needs-h">
+      <h2 id="needs-h">Needs you</h2>
+      <div id="stale" class="stale" role="status" hidden></div>
+      <div id="groups">
+        <div class="empty" id="empty">Waiting for the first sync from the command center. Cards show up here when a background
+          session needs you: a plan to approve, a question, a cost to OK, or finished work to sign off.</div>
+      </div>
+      <details id="answered" hidden><summary id="answered-sum">Answered, waiting for pickup · 0</summary><div id="answered-list"></div></details>
+    </section>
+    <div id="notice" class="notice" aria-live="polite" hidden></div>
+    <p id="last-sync" class="notice" hidden></p>
+    <div id="say" class="sr-only" aria-live="polite"></div>
+    <div class="stats">
+      <p class="gauges">
+        <span class="gauge"><b id="g-working">–</b> working</span>
+        <span class="gauge"><b id="g-waiting">–</b> need you</span>
+        <span class="gauge"><b id="g-blocked">–</b> blocked</span>
+        <span class="gauge"><b id="g-done">–</b> done today</span>
+      </p>
+      <div class="pace">
+        <div class="pace-bar" aria-hidden="true"><i id="pace-fill" style="width:0"></i><u id="pace-gone" style="left:0"></u><em id="pace-stop" style="left:80%"></em></div>
+        <small id="pace-text">Week pace: waiting for the first sync</small>
+      </div>
+    </div>
     <section class="group" id="start-sec">
       <h2>Start next</h2>
       <div class="queue"><p id="queue-text">Waiting for the first sync.</p><span id="queue-acts"></span></div>
       <ul class="starts" id="l-queue"></ul>
       <ul class="starts" id="l-start"></ul>
     </section>
-    <div id="groups">
-      <div class="empty" id="empty">Waiting for the first sync from the command center. Cards show up here when a background
-        session needs you: a plan to approve, a question, a cost to OK, or finished work to sign off.</div>
-    </div>
     <section class="group">
       <h2>Pipeline</h2>
       <div class="lists">
@@ -165,8 +194,9 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <script>
 (() => {
-  const GROUPS = [["review", "Reviews"], ["plan", "Plans"], ["question", "Questions"], ["cost", "Costs"], ["hand", "In a terminal"]];
+  const KNOWN = new Set(["review", "plan", "question", "cost", "hand"]);  // CC67: one list, no group headings
   const ANSWER_WORDS = { approve: "Approved", change: "Change sent", hold: "Held" };
+  const STALE_MS = 35 * 60000;  // CC67: an answer, Start or Pause older than this and not picked up: the sync may be down
   const $ = (id) => document.getElementById(id);
   let db = null, owner = false, board = null, answers = {}, pause = null, starts = {};
   const startId = (ref) => String(ref).replace(/[^A-Za-z0-9_-]/g, "_");
@@ -178,13 +208,29 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const startErr = {};
   const pausePending = () => !!(pause && pause.paused && String(pause.at || "") > String((board && board.pause_applied_at) || ""));
   const drafts = {}, open = {}, busy = {}, errs = {};
+  let answeredOpen = false;
 
+  const setText = (n, t) => { if (n.textContent !== t) n.textContent = t; };  // a live region speaks only on change
+  const say = (t) => { const n = $("say"); n.textContent = ""; setTimeout(() => { n.textContent = t; }, 50); };
+  const named = (text, ref) => [text, text + " " + ref];  // visible text first in the name (label-in-name)
+  // CC67 round 4: a re-render (each snapshot, every 60 s) keeps the focus on the control with the same data-k
+  let focusNext = null;
+  function keepFocus(fn) {
+    const act = document.activeElement, k = act && act.dataset ? act.dataset.k : null;
+    const sel = act && act.tagName === "TEXTAREA" ? [act.selectionStart, act.selectionEnd] : null;
+    fn();
+    const want = focusNext || k, moved = !!focusNext; focusNext = null;
+    const t = want && document.querySelector(`[data-k="${CSS.escape(want)}"]`);
+    if (t && t !== document.activeElement) { t.focus(); if (sel && !moved && t.setSelectionRange) t.setSelectionRange(sel[0], sel[1]); }
+  }
+  const keyed = (n, k) => { n.dataset.k = k; return n; };
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-  const ago = (iso) => {
+  const span = (iso) => {  // "12 min", "3 h", "2 d"; "" when unknown, "under a minute" when new
     const t = Date.parse(iso); if (!t) return "";
     const m = Math.max(0, Math.round((Date.now() - t) / 60000));
-    return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " d ago";
+    return m < 1 ? "under a minute" : m < 60 ? m + " min" : m < 1440 ? Math.round(m / 60) + " h" : Math.round(m / 1440) + " d";
   };
+  const ago = (iso) => { const x = span(iso); return !x ? "" : x === "under a minute" ? "just now" : x + " ago"; };
   const hhmm = (iso) => { const t = Date.parse(iso); return t ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""; };
   const safeUrl = (u) => typeof u === "string" && (u.startsWith("https://") || u.startsWith("/_blob/")) ? u : null;
   const stalled = (c) => c.kind === "question" && /^stalled:/.test(String(c.text || ""));
@@ -196,16 +242,33 @@ footer { color: var(--muted); font-size: 0.8rem; }
   }
   const item = (r, extra) => { const li = el("li"); li.append(el("span", "mono", r.ref + " "), document.createTextNode(r.title || "")); if (extra) li.append(el("span", "why", " · " + extra)); return li; };
 
+  // CC67: everything that waits on the owner, as one list: unanswered cards (hand cards too) and the terminal's items
+  const openCards = () => ((board && board.cards) || []).filter((x) => !answers[x.id] && !x.sent);
+  const answeredCards = () => ((board && board.cards) || []).filter((x) => answers[x.id] || x.sent);
+  const needItems = () => { const b = board || {}; return b.needs || []; };
+  const waitingCount = () => openCards().length + needItems().length;
+  const rank = (x) => [x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
+  const byRank = (x, y) => { const a = rank(x), b = rank(y); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; };
+
+  // the oldest press the sync has not picked up past STALE_MS: an answer still on its card, a Start, a Pause
+  function staleSince() {
+    let old = null;
+    const see = (iso, kind) => { const t = Date.parse(iso); if (t && Date.now() - t > STALE_MS && (!old || t < old.t)) old = { t, kind }; };
+    for (const c of (board && board.cards) || []) if (answers[c.id] && !c.sent) see(answers[c.id].at, "answer");
+    for (const id of Object.keys(starts)) { const p = pending(id); if (p) see(p.at, "start"); }
+    if (pausePending()) see(pause.at, "pause");
+    return old;
+  }
+  const STALE_LEAD = { answer: "An answer you sent", start: "A Start you sent", pause: "The Pause you sent" };
+
   function renderStrip() {
     const b = board || {}, c = b.conduct || {};
     const pill = $("conduct");
-    if (!board) { pill.textContent = "no sync yet"; pill.className = "pill"; }
-    else if (c.on) { pill.textContent = "Running · cap " + (c.cap ?? "?"); pill.className = "pill on"; }
-    else { pill.textContent = "Paused"; pill.className = "pill off"; }
+    setText($("conduct"), !board ? "no sync yet" : c.on ? "Running · cap " + (c.cap ?? "?") : "Paused");
+    pill.className = !board ? "pill" : c.on ? "pill on" : "pill off";
     $("pause").hidden = !owner || !board || !c.on || pausePending();
-    const cards = (b.cards || []).filter((x) => !answers[x.id] && !x.sent);
     $("g-working").textContent = (b.working || []).length;
-    $("g-waiting").textContent = cards.length;
+    $("g-waiting").textContent = waitingCount();
     $("g-blocked").textContent = b.blocked_total ?? (b.blocked || []).length;
     $("g-done").textContent = b.done_total ?? (b.done_today || []).length;
     const p = b.pace || {};
@@ -221,13 +284,20 @@ footer { color: var(--muted); font-size: 0.8rem; }
     if (pausePending() && c.on) msgs.push(["alert", `Pause sent ${hhmm(pause.at)}. The next sync turns the conductor off.`]);
     else if (board && !c.on) msgs.push(["", "Paused: no new prompts start and no answers are carried. Turn it back on in the terminal: cc conduct on"]);
     for (const s of b.stops || []) msgs.push(["", "No new starts: " + s]);
-    if (board && b.pushed_at) msgs.push(["", "Last sync " + ago(b.pushed_at) + "."]);
-    n.hidden = !msgs.length; n.replaceChildren();
-    msgs.forEach(([cls, t], i) => { if (i) n.append(el("br")); const s = el("span", cls ? "notice " + cls : "", t); n.append(s); });
+    const words = JSON.stringify(msgs);
+    if (n.dataset.words !== words) {  // the live region is rebuilt only when what it says changes
+      n.dataset.words = words; n.hidden = !msgs.length; n.replaceChildren();
+      msgs.forEach(([cls, t], i) => { if (i) n.append(el("br")); const s = el("span", cls ? "notice " + cls : "", t); n.append(s); });
+    }
+    const ls = $("last-sync");  // not live: it changes every minute
+    ls.hidden = !(board && b.pushed_at); setText(ls, board && b.pushed_at ? "Last sync " + ago(b.pushed_at) + "." : "");
     list("l-working", b.working, (r) => item(r, r.stage + (r.state && r.state !== "working" ? ", " + r.state : "")));
     list("l-next", b.next, (r) => item(r));
     list("l-blocked", b.blocked, (r) => item(r, r.why));
     list("l-done", b.done_today, (r) => item(r, r.status));
+    const old = board && staleSince(), st = $("stale");
+    st.hidden = !old;
+    setText(st, old ? `${STALE_LEAD[old.kind]} ${span(new Date(old.t).toISOString())} ago has not been picked up. The sync may have stopped: run cc doctor in the terminal.` : "");
   }
 
   function actionLabels(c) {
@@ -238,109 +308,160 @@ footer { color: var(--muted); font-size: 0.8rem; }
     return ["Approve", "Reply", "Hold"];
   }
 
+  // the first button of the row after this card's: where the focus goes once the card leaves the list
+  const nextKey = (id) => {
+    const rows = [...$("groups").children], i = rows.findIndex((r) => r.dataset.id === id);
+    const next = rows.slice(i + 1).concat(rows.slice(0, Math.max(0, i))).map((r) => r.querySelector("[data-k]")).find(Boolean);
+    return next ? next.dataset.k : null;
+  };
+  const SAID = (c, kind) => kind === "hold" ? "Held" : kind === "change" ? "Change sent for"
+    : stalled(c) ? "Retry sent for" : c.kind === "review" ? "Signed off" : "Approved";
+
   async function send(c, kind, text) {
     if (!db || !owner || busy[c.id]) return;
+    const after = nextKey(c.id), here = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.k : null;
     busy[c.id] = true; errs[c.id] = ""; renderCards();
     try {
       await db.doc("answers/" + c.id).set({ kind, text: text || "", at: new Date().toISOString(), prompt: c.ref });
       delete drafts[c.id];
+      say(`${SAID(c, kind)} ${c.ref}. The next sync carries it.`);
+      focusNext = after;
     } catch (e) {
       errs[c.id] = e && e.code === "permission_denied" ? "Only the page owner can answer." : "Not sent: " + (e && e.code || "error") + ". Try again.";
+      say(errs[c.id]); focusNext = here;  // the disabled button lost the focus while busy: give it back
     }
     busy[c.id] = false; renderCards();
+  }
+
+  // CC67: ONE line: "holds the 15:00 deploy window · holds 7 prompts · waited 18 h · B5, B6, B7 +4 more" (each part
+  // only when it says something; the held refs, at most 3, are cut with an ellipsis, "+N more" stays)
+  function meta(x) {
+    const m = el("div", "meta"), n = Number(x.blocks) || 0;
+    if (x.blocks_window) m.append(el("span", "bw", x.blocks_window));
+    const rest = [n > 0 ? "holds " + n + (n === 1 ? " prompt" : " prompts") : "", span(x.at) ? "waited " + span(x.at) : ""].filter(Boolean);
+    if (rest.length) m.append(el("span", null, (x.blocks_window ? "· " : "") + rest.join(" · ")));
+    const refs = (x.held_refs || []).slice(0, 3);
+    if (n > 0 && refs.length) {
+      const h = el("span", "held", "· " + refs.map((r) => String(r).split("/").pop()).join(", "));  // the ids; full refs on hover
+      h.title = (x.held_refs || []).join(", "); m.append(h);
+      if (n > refs.length) m.append(el("span", null, "+" + (n - refs.length) + " more"));
+    }
+    return m.childNodes.length ? m : null;
+  }
+
+  // a line to paste, in the mono face, with a Copy button (and a select-the-text fallback)
+  function copyRow(text, label, key) {
+    const row = el("div", "resume");
+    const code = el("code", null, text || "");
+    const copy = keyed(el("button", null, "Copy"), key + ":copy"); copy.type = "button";
+    copy.setAttribute("aria-label", label);
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(text || ""); copy.textContent = "Copied"; copy.setAttribute("aria-label", label.replace(/^Copy/, "Copied")); }
+      catch (e) {
+        const r = document.createRange(); r.selectNodeContents(code);
+        const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+        copy.textContent = "Selected: copy it"; copy.setAttribute("aria-label", label.replace(/^Copy/, "Selected") + ": copy it");
+      }
+    });
+    row.append(code, copy);
+    return row;
+  }
+
+  function showMe(id, name) {
+    const d = el("details", "more"); d.open = !!open[id];
+    d.addEventListener("toggle", () => { open[id] = d.open; });
+    const sm = keyed(el("summary", null, "Show me"), id + ":more");
+    sm.setAttribute("aria-label", "Show me " + name);
+    d.append(sm);
+    return d;
+  }
+
+  // CC67: a terminal item (cc's Needs you). It cannot be answered here: it shows the line to type, or why it waits.
+  function needCard(n) {
+    const art = el("article", "card"); art.dataset.kind = "need"; art.dataset.id = "need:" + n.kind + ":" + n.ref;
+    const head = el("div", "card-head");
+    head.append(el("span", "badge", n.kind || "item"), el("span", "ref", n.ref || ""));
+    art.append(head);
+    if (n.title) art.append(el("h3", "title", n.title));
+    const m = meta(n); if (m) art.append(m);
+    if (n.why) art.append(el("div", "line1", n.why));
+    if (n.do) art.append(copyRow(n.do, "Copy the line for " + (n.ref || n.kind), art.dataset.id));
+    return art;
   }
 
   // CC63: a session started by hand waits in its own terminal, or lost it (hung up while holding a prompt).
   // Read-only: it says where to answer or how to resume, never answers.
   function handCard(c) {
-    const art = el("article", "card"); art.dataset.kind = "hand";
+    const art = el("article", "card"); art.dataset.kind = "hand"; art.dataset.id = c.id;
     const head = el("div", "card-head");
     head.append(el("span", "badge", "in a terminal"));
-    if (c.wait === "permission") head.append(el("span", "badge perm", "needs permission"));
-    if (c.wait === "lost") head.append(el("span", "badge perm", "terminal hung up"));
-    head.append(el("span", "ref", c.name || String(c.sid || "").slice(0, 8)));
-    if (c.ref) head.append(el("span", "ref", c.ref));
-    head.append(el("span", "age", ago(c.at)));
+    head.append(c.wait === "permission" ? el("span", "badge perm", "needs permission")
+      : c.wait === "lost" ? el("span", "badge perm", "terminal hung up") : el("span", "badge", "waits for you"));
     art.append(head);
-    if (c.title || c.task) art.append(el("div", "title", c.title || c.task));
-    if (c.reason) art.append(el("div", "notice", c.reason));
-    if (c.text) {
-      const d = el("details"); d.open = !!open[c.id];
-      d.addEventListener("toggle", () => { open[c.id] = d.open; });
-      d.append(el("summary", null, "Last message"));
-      d.append(el("pre", null, (c.truncated ? "[the start is cut: the full text is in the session]\n\n" : "") + c.text));
-      art.append(d);
-    }
-    if (c.running) {
-      art.append(el("div", "where", c.tty ? `Running on ${c.tty}: answer it in that terminal.` : "Running, terminal not known: answer it where it runs."));
-      return art;
-    }
-    art.append(el("div", "where", (c.wait === "lost" ? "Its terminal hung up and the session stopped."
-      : "The terminal is gone.") + " Resume it from Claude Code:"));
-    const row = el("div", "resume");
-    const code = el("code", null, c.resume || "");
-    const copy = el("button", null, "Copy"); copy.type = "button";
-    copy.setAttribute("aria-label", "Copy the resume line for " + (c.name || c.sid));
-    copy.addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(c.resume || ""); copy.textContent = "Copied"; }
-      catch (e) {
-        const r = document.createRange(); r.selectNodeContents(code);
-        const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
-        copy.textContent = "Selected: copy it";
-      }
-    });
-    row.append(code, copy); art.append(row);
-    if (c.cwd) art.append(el("div", "notice", "Started in " + c.cwd + ": resume it from a Claude Code session opened there."));
+    const t = el("h3", "title");  // the ref leads the title line: the badges fill the head at phone width
+    if (c.ref) t.append(el("span", "mono", c.ref + " "));
+    t.append(document.createTextNode(c.title || c.task || ""));
+    if (t.textContent.trim()) art.append(t);
+    const m = meta(c); if (m) art.append(m);
+    if (c.reason) art.append(el("div", "line1", c.reason));
+    // CC67: the rest folds under one Show me; the /resume line (or where it runs) stays in view
+    const more = showMe(c.id, c.ref || c.name || c.sid);
+    if (c.text) more.append(el("div", "notice", "Last message"), el("pre", null, (c.truncated ? "[the start is cut: the full text is in the session]\n\n" : "") + c.text));
+    if (!c.running && c.wait === "lost") more.append(el("div", "notice", "Its terminal hung up and the session stopped."));
+    if (!c.running && c.cwd) more.append(el("div", "notice", "Started in " + c.cwd + ": resume it from a Claude Code session opened there."));
+    more.append(el("div", "notice mono", "Session " + (c.name ? c.name + " · " : "") + (c.sid || "")));
+    art.append(more);  // Show me comes before the copy line in reading order
+    if (c.running) art.append(el("div", "where", c.tty ? `Running on ${c.tty}: answer it in that terminal.` : "Running, terminal not known: answer it where it runs."));
+    else art.append(copyRow(c.resume, "Copy the resume line for " + (c.name || c.sid), c.id));
     return art;
   }
 
   function card(c) {
     if (c.kind === "hand") return handCard(c);
     const a = answers[c.id];
-    const art = el("article", "card"); art.dataset.kind = c.kind;
+    const art = el("article", "card"); art.dataset.kind = KNOWN.has(c.kind) ? c.kind : "other"; art.dataset.id = c.id;
     const head = el("div", "card-head");
-    head.append(el("span", "badge", stalled(c) ? "stalled" : c.kind), el("span", "ref", c.ref));
-    if (c.blocks_window) head.append(el("span", "badge blocks", c.blocks_window));
+    head.append(el("span", "badge", stalled(c) ? "stalled" : (c.kind || "card")), el("span", "ref", c.ref));
     if (typeof c.cost === "number") head.append(el("span", "badge cost", c.cost + " credits"));
-    head.append(el("span", "age", ago(c.at)));
     art.append(head);
-    if (c.title) art.append(el("div", "title", c.title));
+    if (c.title) art.append(el("h3", "title", c.title));
+    if (!(a || c.sent)) { const m = meta(c); if (m) art.append(m); }
     const text = String(c.text || "");
     if (text) art.append(el("div", "preview", text.split("\n").filter((l) => l.trim()).slice(0, 6).join("\n")));
     if (text.length > 240 || (c.images || []).length) {
-      const d = el("details"); d.open = !!open[c.id];
-      d.addEventListener("toggle", () => { open[c.id] = d.open; });
-      d.append(el("summary", null, c.kind === "plan" ? "Show me the plan" : "Show me"));
+      const d = showMe(c.id, c.ref);
       d.append(el("pre", null, text + (c.truncated ? "\n\n[cut here: the full text is in " + (c.file || "the session") + "]" : "")));
       for (const u of c.images || []) { const s = safeUrl(u); if (s) { const im = el("img"); im.src = s; im.alt = "Screenshot for " + c.ref; im.loading = "lazy"; d.append(im); } }
       art.append(d);
     }
     if (a || c.sent) {
       const k = (a && a.kind) || c.sent;
-      art.append(el("div", "sent" + (k === "hold" ? " hold" : ""), `${ANSWER_WORDS[k] || "Sent"}${a && a.at ? " at " + hhmm(a.at) : ""}. The next sync carries it to the session.`));
+      const words = k === "approve" && stalled(c) ? "Retry sent" : ANSWER_WORDS[k] || "Sent";  // a Retry writes approve
+      art.append(el("div", "sent" + (k === "hold" ? " hold" : ""), `${words}${a && a.at ? " at " + hhmm(a.at) : ""}. The next sync carries it to the session.`));
       if (a && a.text) art.append(el("div", "preview", a.text));
       return art;
     }
     if (!owner) { art.append(el("div", "notice", "Only the page owner can answer.")); return art; }
     const [yes, chg, hold] = actionLabels(c);
+    const btn = (cls, [text, label], k) => { const b = keyed(el("button", cls, text), c.id + k); b.type = "button"; b.setAttribute("aria-label", label); return b; };
     if (drafts[c.id] != null) {
       const box = el("div", "changebox");
-      const ta = el("textarea"); ta.id = "change-" + c.id; ta.value = drafts[c.id]; ta.placeholder = "What should change?";
+      const ta = keyed(el("textarea"), c.id + ":text"); ta.id = "change-" + c.id; ta.value = drafts[c.id]; ta.placeholder = "What should change?";
       ta.setAttribute("aria-label", "Your answer for " + c.ref);
       ta.addEventListener("input", () => { drafts[c.id] = ta.value; });
       const row = el("div", "actions");
-      const go = el("button", "approve", "Send"); go.type = "button"; go.disabled = !!busy[c.id];
+      const go = btn("approve", named("Send", c.ref), ":send"); go.disabled = !!busy[c.id];
       go.addEventListener("click", () => { if (ta.value.trim()) send(c, "change", ta.value.trim()); else ta.focus(); });
-      const cancel = el("button", "hold", "Cancel"); cancel.type = "button";
-      cancel.addEventListener("click", () => { delete drafts[c.id]; renderCards(); });
+      const cancel = btn("hold", named("Cancel", c.ref), ":cancel");
+      cancel.addEventListener("click", () => { delete drafts[c.id]; focusNext = c.id + ":change"; renderCards(); });
       row.append(go, cancel); box.append(ta, row); art.append(box);
     } else {
       const row = el("div", "actions");
-      const b1 = el("button", "approve", yes); b1.type = "button"; b1.disabled = !!busy[c.id];
+      const b1 = btn("approve", named(yes, c.ref), ":approve"); b1.disabled = !!busy[c.id];
       b1.addEventListener("click", () => send(c, "approve", ""));
-      const b2 = el("button", "change", chg); b2.type = "button";
-      b2.addEventListener("click", () => { drafts[c.id] = ""; renderCards(); const t = $("change-" + c.id); if (t) t.focus(); });
-      const b3 = el("button", "hold", hold); b3.type = "button"; b3.disabled = !!busy[c.id];
+      const b2 = btn("change", named(chg, c.ref), ":change");
+      b2.addEventListener("click", () => { drafts[c.id] = ""; focusNext = c.id + ":text"; renderCards(); });
+      const b3 = btn("hold", named(hold, c.ref), ":hold"); b3.disabled = !!busy[c.id];
       b3.addEventListener("click", () => send(c, "hold", ""));
       row.append(b1, b2, b3); art.append(row);
     }
@@ -348,25 +469,25 @@ footer { color: var(--muted); font-size: 0.8rem; }
     return art;
   }
 
-  function renderCards() {
-    const act = document.activeElement, keepId = act && act.tagName === "TEXTAREA" ? act.id : null;
-    const sel = keepId ? [act.selectionStart, act.selectionEnd] : null;
+  const renderCards = () => keepFocus(drawCards);
+  function drawCards() {
     const root = $("groups"); root.replaceChildren();
-    if (keepId) queueMicrotask(() => { const t = $(keepId); if (t) { t.focus(); t.setSelectionRange(sel[0], sel[1]); } });
-    const cards = (board && board.cards) || [];
-    if (!cards.length) {
-      root.append(el("div", "empty", board ? "Nothing needs you right now. New plans, questions, costs, reviews and sessions waiting in a terminal show up here."
-        : "Waiting for the first sync from the command center. Cards show up here when a background session needs you."));
-      return;
+    $("needs-h").textContent = board ? "Needs you · " + waitingCount() : "Needs you";
+    const rows = [...openCards().map((c) => ({ ...c, _card: true })), ...needItems()].sort(byRank);
+    if (!rows.length) {
+      const n = ((board && board.working) || []).length;
+      const e = el("div", "empty", board ? "Nothing needs you. " + n + (n === 1 ? " session working." : " sessions working.")
+        : "Waiting for the first sync from the command center. Cards show up here when a background session needs you.");
+      e.id = "empty"; root.append(e);
     }
-    for (const [kind, label] of GROUPS) {
-      let rows = cards.filter((c) => c.kind === kind);
-      if (!rows.length) continue;
-      if (kind !== "hand") rows = rows.slice().sort((x, y) => (y.blocks_window ? 1 : 0) - (x.blocks_window ? 1 : 0) || String(x.at).localeCompare(String(y.at)));  // hand: the server's order, permission waits first
-      const s = el("section", "group"); s.append(el("h2", null, `${label} · ${rows.length}`));
-      rows.forEach((c) => s.append(card(c)));
-      root.append(s);
-    }
+    for (const r of rows) root.append(r._card ? card(r) : needCard(r));
+    if (board && board.needs_total > needItems().length) root.append(el("div", "notice", `+${board.needs_total - needItems().length} more in the terminal: cc`));
+    // CC67: answered or sent cards wait for the next sync folded at the bottom
+    const done = answeredCards(), box = $("answered");
+    box.hidden = !done.length;
+    $("answered-sum").textContent = "Answered, waiting for pickup · " + done.length;
+    box.open = answeredOpen;
+    $("answered-list").replaceChildren(...done.map(card));
   }
 
   // CC64: queue a prompt for the conductor. The press is a starts/<id> doc; the next sync carries it to the tick,
@@ -381,7 +502,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
   }
   const button = (cls, text, label, fn) => { const b = el("button", cls, text); b.type = "button"; b.setAttribute("aria-label", label); b.addEventListener("click", fn); return b; };
 
-  function renderStart() {
+  const renderStart = () => keepFocus(drawStart);
+  function drawStart() {
     const b = board || {}, q = b.queue, qp = pending("_queue");
     $("queue-text").textContent = !board ? "Waiting for the first sync."
       : b.queue_closed ? "Closed: nothing starts. Start one below to queue it."
@@ -391,10 +513,10 @@ footer { color: var(--muted); font-size: 0.8rem; }
     if (board && owner) {
       if (qp) acts.append(el("span", "state", (OP_WORDS[qp.op] || "Sent") + " " + hhmm(qp.at)));
       else {
-        if (!b.queue_closed) acts.append(button(null, "Start nothing", "Close the queue: start nothing", () => { openConfirm = false; startPrompt({ ref: "_queue" }, "close"); }));
+        if (!b.queue_closed) acts.append(keyed(button(null, "Start nothing", "Close the queue: start nothing", () => { openConfirm = false; startPrompt({ ref: "_queue" }, "close"); }), "queue:close"));
         if (q !== null && q !== undefined) acts.append(openConfirm
-          ? button("go", "Confirm: start anything in cc next", "Confirm opening the queue", () => { openConfirm = false; startPrompt({ ref: "_queue" }, "open"); })
-          : button(null, "Open the queue", "Open the queue", () => { openConfirm = true; renderStart(); }));
+          ? keyed(button("go", "Confirm: start anything in cc next", "Confirm: start anything in cc next (opens the queue)", () => { openConfirm = false; startPrompt({ ref: "_queue" }, "open"); }), "queue:confirm")
+          : keyed(button(null, "Open the queue", "Open the queue", () => { openConfirm = true; focusNext = "queue:confirm"; renderStart(); }), "queue:open"));
       }
     }
     if (startErr._queue) acts.append(el("span", "err", startErr._queue));
@@ -414,15 +536,15 @@ footer { color: var(--muted); font-size: 0.8rem; }
     const sent = startSent(r.ref);
     if (sent) {
       li.append(el("span", "state", (OP_WORDS[sent.op] || "Sent") + " " + hhmm(sent.at)));
-      if (owner && sent.op === "start") li.append(button(null, "Cancel", "Cancel the Start of " + r.ref, () => startPrompt(r, "cancel")));
+      if (owner && sent.op === "start") li.append(keyed(button(null, "Cancel", "Cancel the Start of " + r.ref, () => startPrompt(r, "cancel")), "start:" + startId(r.ref) + ":cancel"));
     } else if (r.queued) {
       li.append(el("span", "state", "Queued"));
-      if (owner) li.append(button(null, "Remove", "Remove " + r.ref + " from the queue", () => startPrompt(r, "remove")));
-    } else if (owner) li.append(button("go", "Start", "Start " + r.ref, () => startPrompt(r)));
+      if (owner) li.append(keyed(button(null, "Remove", "Remove " + r.ref + " from the queue", () => startPrompt(r, "remove")), "start:" + startId(r.ref) + ":remove"));
+    } else if (owner) li.append(keyed(button("go", "Start", "Start " + r.ref, () => startPrompt(r)), "start:" + startId(r.ref) + ":start"));
     return li;
   }
 
-  function render() { renderStrip(); renderStart(); renderCards(); }
+  const render = () => keepFocus(() => { renderStrip(); drawStart(); drawCards(); });
 
   $("pause").addEventListener("click", async () => {
     if (!db || !owner) return;
@@ -432,6 +554,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
     $("pause").disabled = false;
   });
 
+  $("answered").addEventListener("toggle", () => { answeredOpen = $("answered").open; });
   render();
   (async () => {
     const use = (n) => (window.claude && window.claude.use) ? window.claude.use(n) : Promise.resolve(null);

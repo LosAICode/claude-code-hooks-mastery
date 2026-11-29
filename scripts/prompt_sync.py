@@ -240,8 +240,12 @@ def fit(board: dict[str, Any]) -> dict[str, Any]:
 
 
 def board_hash(board: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps({k: v for k, v in board.items() if k not in ("pushed_at", "pace")}, sort_keys=True,
-                                     default=str).encode()).hexdigest()[:16]
+    """The board without its push time and pace; CC67: without each Needs-you item's ``at`` too (derived from an age, it
+    must never relaunch a billed sync by itself)."""
+    b = {k: v for k, v in board.items() if k not in ("pushed_at", "pace")}
+    if "needs" in b:
+        b["needs"] = [{k: v for k, v in it.items() if k != "at"} for it in b["needs"]]
+    return hashlib.sha256(json.dumps(b, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 # --- state --------------------------------------------------------------------------------------------------------
