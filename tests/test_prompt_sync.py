@@ -787,3 +787,27 @@ def test_a_blocked_row_says_run_and_the_real_prompt_path_in_the_prompts_repo(sbo
     path = Path(row["do"].removeprefix("run "))
     assert path.is_absolute() and path.is_file() and path.resolve() == want.resolve()
     assert not str(path.resolve()).startswith(str(Path(cc.__file__).resolve().parent.parent) + os.sep)
+
+
+def test_needs_keeps_the_20_that_hold_back_the_most_before_the_cap():
+    """Round 6: the cap keeps the page's rank (blocks descending, oldest `at` first, unknown `at` last, stable ties),
+    not the first 20 in needs_you_rows' kind order; needs_total stays uncapped."""
+    import command_center as cc
+
+    rows = [{"kind": "held", "ref": f"ops/CC{n}", "rel": f"docs/Prompts/ops/Ops-CC{n}-X.md",
+             "age_s": None if n % 7 == 0 else 60 * (n + 1), "quote": "q"} for n in range(25)]
+    held = {f"ops/cc{n}": [f"ops/H{n}-{k}" for k in range(n // 5)] for n in range(25)}  # the late rows hold most
+    items, total = cc.needs_items(rows, T, held, set(), "/opt/h")
+    assert total == 25 and len(items) == 20
+
+    def key(i):
+        return -i["blocks"], i["at"] == "", i["at"]
+
+    # blocks n // 5 descending; then the oldest wait (the largest age, n + 1 minutes) first; an unknown age last
+    want = sorted(range(25), key=lambda n: (-(n // 5), n % 7 == 0, -(n + 1)))[:20]
+    assert [i["ref"] for i in items] == [f"ops/CC{n}" for n in want]
+    assert items == sorted(items, key=key)  # in rank order
+    assert items[0]["blocks"] == 4 and min(i["blocks"] for i in items) >= 1
+    later = [{**r, "age_s": r["age_s"] + 3600 if r["age_s"] is not None else None} for r in rows]
+    b, _ = cc.needs_items(later, T + 3600, held, set(), "/opt/h")
+    assert ps.board_hash({"cards": [], "needs": items}) == ps.board_hash({"cards": [], "needs": b})
