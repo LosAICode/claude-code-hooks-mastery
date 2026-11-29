@@ -7,7 +7,8 @@
    every terminal item that waits on the owner, what holds a deploy window first, then what blocks the most, then
    the oldest. Kind is a coloured edge tab, state is a pill. Hand sessions (CC63: started in a terminal, so they
    ask there) are read-only: each says where to answer it. The compact stats line rides in the sticky title (owner
-   11-28: it must stay at the very top). Below Needs you: Start next, the Pipeline. */
+   11-28: it must stay at the very top). Start next comes first (owner 11-28: a long Needs you buried it), then
+   Needs you, then the Pipeline. */
 :root {
   color-scheme: light;
   --bg: #eef1f4; --panel: #ffffff; --ink: #17202b; --muted: #5a6674; --line: #7e8996;
@@ -164,6 +165,12 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <main>
   <div class="wrap">
+    <section class="group" id="start-sec">
+      <h2>Start next</h2>
+      <div class="queue"><p id="queue-text">Waiting for the first sync.</p><span id="queue-acts"></span></div>
+      <ul class="starts" id="l-queue"></ul>
+      <ul class="starts" id="l-start"></ul>
+    </section>
     <section id="needs" class="group" aria-labelledby="needs-h">
       <h2 id="needs-h">Needs you</h2>
       <div id="stale" class="stale" role="status" hidden></div>
@@ -176,12 +183,6 @@ footer { color: var(--muted); font-size: 0.8rem; }
     <div id="notice" class="notice" aria-live="polite" hidden></div>
     <p id="last-sync" class="notice" hidden></p>
     <div id="say" class="sr-only" aria-live="polite"></div>
-    <section class="group" id="start-sec">
-      <h2>Start next</h2>
-      <div class="queue"><p id="queue-text">Waiting for the first sync.</p><span id="queue-acts"></span></div>
-      <ul class="starts" id="l-queue"></ul>
-      <ul class="starts" id="l-start"></ul>
-    </section>
     <section class="group">
       <h2>Pipeline</h2>
       <div class="lists">
