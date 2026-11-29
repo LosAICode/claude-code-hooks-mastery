@@ -628,3 +628,80 @@ def test_cancel_and_remove_on_the_page_take_a_prompt_out_and_the_last_closes_the
     b = payload(tmp_path, sync_state(tmp_path)["running"]["n"])["board"]
     assert b["queue_closed"] is True and b["queue"] == [] and b["start_applied_at"] == later2
     assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC9" in x]
+
+
+# --- CC67: Needs you on the board -----------------------------------------------------------------------------------
+
+def needs_rows(now):
+    """Rows shaped as ``needs_you_rows`` returns them: a restart plan, a held, a blocked (no session: its run line), a
+    waiting session the board already has a hand card for, a decision answered in its session, and a memory row."""
+    return [
+        {"kind": "restart plan", "ref": "ops/CC90, crm/CRM3", "rel": None, "n": 2, "requests": ["r1", "r2"],
+         "units": ["u"], "unit_names": ["web x3"], "also_ships": [], "no_restart": [], "guards": [],
+         "proof_rows": [], "age_s": 3600},
+        {"kind": "held", "ref": "ops/CC91", "rel": "docs/Prompts/ops/Ops-CC91-X.md", "age_s": 7200, "quote": "not yet"},
+        {"kind": "blocked", "ref": "ops/CC92", "rel": "docs/Prompts/ops/Ops-CC92-X.md", "age_s": 600,
+         "reason": "which provider?", "session": None},
+        {"kind": "waiting", "ref": "ops/CC93", "rel": None, "age_s": 300, "session": "abab1212", "waiting_on": None,
+         "last_tool": None},
+        {"kind": "decision", "ref": "ops/CC94", "rel": "docs/Prompts/ops/Ops-CC94-X.md", "status": "pending",
+         "ask": "decision: A or B", "session": "cdcd3434", "age_s": None, "escalated": False},
+        {"kind": "memory", "ref": "MEMORY.md", "rel": None, "age_s": None, "kb": 30.0, "cap": 25.0},
+    ]
+
+
+def needs(now, rows=None, **kw):
+    import command_center as cc
+
+    args = {"blocks": {"ops/cc91": 2, "ops/cc92": 1}, "hand_sids": {"abab1212-0000-4000-8000-000000000008"},
+            "repo": "/opt/h", **kw}
+    return cc.needs_items(rows if rows is not None else needs_rows(now), now, **args)
+
+
+def test_needs_carries_kind_ref_title_why_at_blocks_and_the_line_to_type():
+    items, total = needs(T, titles={"ops/CC91": "Held one"})
+    by = {i["kind"]: i for i in items}
+    assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "do"} for i in items)
+    plan, held, blocked = by["restart plan"], by["held"], by["blocked"]
+    assert plan["blocks"] == 2 and plan["do"] == 'cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
+    assert plan["at"] == iso((T - 3600) // 60 * 60)
+    assert held["title"] == "Held one" and held["blocks"] == 2 and held["do"] == 'cc unhold ops/CC91 --owner "<your words>"'
+    assert "not yet" in held["why"] and held["at"] == iso((T - 7200) // 60 * 60)
+    assert blocked["blocks"] == 1 and blocked["why"] == "which provider?"
+    assert blocked["do"] == "cc run /opt/h/docs/Prompts/ops/Ops-CC92-X.md"
+    assert by["decision"]["do"] == "" and by["decision"]["at"] == "" and by["decision"]["blocks"] == 0  # its session
+    assert by["memory"]["do"] == ""
+    assert "waiting" not in by and total == 5  # the hand card has that session: no duplicate
+
+
+def test_needs_is_capped_at_20_with_the_uncapped_total():
+    rows = [{"kind": "held", "ref": f"ops/CC{n}", "rel": f"docs/Prompts/ops/Ops-CC{n}-X.md", "age_s": 60,
+             "quote": "q"} for n in range(30)]
+    items, total = needs(T, rows)
+    assert len(items) == 20 and total == 30 and items[0]["ref"] == "ops/CC0"
+
+
+def test_needs_at_is_stable_between_ticks_so_an_unchanged_board_hashes_the_same():
+    a, _ = needs(T)
+    for later in (59, 125, 600):  # each row's age_s grows with the clock; the wait began at the same time
+        rows = [{**r, "age_s": r["age_s"] + later if r["age_s"] is not None else None} for r in needs_rows(T)]
+        b, _ = needs(T + later, rows)
+        assert a == b
+        assert ps.board_hash({"cards": [], "needs": a, "needs_total": 5}) == ps.board_hash(
+            {"cards": [], "needs": b, "needs_total": 5})
+
+
+def test_a_tick_puts_needs_and_card_blocks_on_the_board(sbox, tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    write_prompt(sbox, "ops/Ops-CC97-Y.md", {"id": "CC97", "status": "pending", "depends_on": "[CC99]"})
+    write_prompt(sbox, "ops/Ops-CC96-Y.md", {"id": "CC96", "status": "blocked", "needs_owner": '"which db?"'})
+    pa.add("ops/CC99", "s1", "question", text="which db?", now=T - 60)
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    (card,) = [c for c in b["cards"] if c["kind"] == "question"]
+    assert card["blocks"] == 1 and card["at"]
+    assert b["needs_total"] == len(b["needs"]) >= 1
+    row = next(i for i in b["needs"] if i["ref"] == "ops/CC96")
+    assert row["kind"] == "blocked" and row["why"] == "which db?" and row["blocks"] == 0
+    assert set(row) == {"kind", "ref", "title", "why", "at", "blocks", "do"}
+    assert sync_state(tmp_path)["hash"] == ps.board_hash(b)

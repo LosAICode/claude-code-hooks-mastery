@@ -1,0 +1,158 @@
+"""CC67: the Approval Desk page (docs/pages/cc-approvals.html) puts "Needs you" first. Pure: reads the HTML text, no
+browser, no app. The ids, the db names and every write shape stay as CC61-CC66 made them."""
+import re
+from pathlib import Path
+
+import pytest
+
+PAGE = Path(__file__).resolve().parent.parent / "docs" / "pages" / "cc-approvals.html"
+HTML = PAGE.read_text()
+MARKUP, _, SCRIPT = HTML.partition("<script>")
+STYLE = HTML.split("<style>", 1)[1].split("</style>", 1)[0]
+
+KEPT_IDS = ("conduct", "pause", "g-working", "g-waiting", "g-blocked", "g-done", "pace-fill", "pace-gone", "pace-stop",
+            "pace-text", "notice", "start-sec", "queue-text", "queue-acts", "l-queue", "l-start", "groups", "empty",
+            "l-working", "l-next", "l-blocked", "l-done", "foot")
+
+
+def pos(needle):
+    i = MARKUP.find(needle)
+    assert i >= 0, needle
+    return i
+
+
+@pytest.mark.parametrize("ident", KEPT_IDS + ("needs", "stale"))
+def test_each_id_is_in_the_markup_exactly_once(ident):
+    assert MARKUP.count(f'id="{ident}"') == 1
+
+
+def test_the_change_box_keeps_its_id():
+    assert 'ta.id = "change-" + c.id' in SCRIPT
+
+
+def test_needs_you_comes_right_after_the_title_and_before_the_gauges_starts_and_pipeline():
+    needs = pos('<section id="needs"')
+    assert pos("<h1") < needs < pos('id="g-working"') < pos('id="start-sec"') < pos('id="l-working"') < pos('id="foot"')
+    assert needs < pos('id="stale"') < pos('id="groups"') < pos('id="notice"')
+
+
+def test_the_sticky_header_is_the_title_row_only():
+    header = MARKUP.split('<header class="strip">', 1)[1].split("</header>", 1)[0]
+    assert "<h1>Approval Desk</h1>" in header and 'id="conduct"' in header and 'id="pause"' in header
+    assert "g-working" not in header and "pace-" not in header and 'id="notice"' not in header
+    assert re.search(r"header\.strip \{[^}]*position: sticky; top: env\(safe-area-inset-top, 0px\)", STYLE)
+
+
+def test_the_script_reads_needs_blocks_and_at_and_words_the_meta_and_the_empty_line():
+    assert "b.needs" in SCRIPT and ".blocks" in SCRIPT and ".at" in SCRIPT
+    assert '"blocks "' in SCRIPT and '"waited "' in SCRIPT
+    assert "Nothing needs you. " in SCRIPT and '" session working."' in SCRIPT and '" sessions working."' in SCRIPT
+    assert "Needs you · " in SCRIPT
+
+
+def test_the_heading_count_and_the_gauge_are_one_number():
+    assert re.search(r'\$\("g-waiting"\)\.textContent = waitingCount\(\)', SCRIPT)
+    assert re.search(r'"Needs you · " \+ waitingCount\(\)', SCRIPT)
+
+
+def test_one_primary_approve_per_card_render_path():
+    assert SCRIPT.count('el("button", "approve"') == 2  # the answer row, and Send in the change box
+    body = SCRIPT.split("function card(c)", 1)[1].split("\n  function ", 1)[0]
+    assert body.count('el("button", "approve"') == 2
+
+
+def test_every_button_has_visible_text_or_an_aria_label():
+    for m in re.finditer(r"<button\b[^>]*>(.*?)</button>", MARKUP, re.S):
+        assert m.group(1).strip() or "aria-label" in m.group(0)
+    for m in re.finditer(r'el\("button", [^,)]+\)', SCRIPT):  # no text argument
+        raise AssertionError(f"button without text: {m.group(0)}")
+    assert '"Copy the resume line for "' in SCRIPT and '"Copy the line for "' in SCRIPT
+
+
+def test_the_confirm_button_is_green_and_its_label_starts_with_its_text():
+    assert re.search(r'button\("go", "Confirm: start anything in cc next", "Confirm: start anything in cc next', SCRIPT)
+    assert re.search(r"#queue-acts \.go[^{]*\{[^}]*background: var\(--go\)", STYLE)
+
+
+def test_the_stale_warning_is_a_status_region_with_its_words():
+    tag = re.search(r'<[^>]*id="stale"[^>]*>', MARKUP).group(0)
+    assert 'role="status"' in tag and "hidden" in tag
+    assert "has not been picked up. The sync may have stopped: run cc doctor in the terminal." in SCRIPT
+    assert "35 * 60000" in SCRIPT
+
+
+def test_answered_cards_fold_into_one_details_line():
+    assert "Answered, waiting for pickup · " in SCRIPT
+
+
+def test_live_regions_and_touch_sizes():
+    assert re.search(r'id="notice"[^>]*aria-live="polite"|aria-live="polite"[^>]*id="notice"', MARKUP)
+    assert re.search(r'id="conduct"[^>]*aria-live="polite"|aria-live="polite"[^>]*id="conduct"', MARKUP)
+    assert re.search(r"details summary \{[^}]*min-height: 44px", STYLE)
+    assert re.search(r"details img \{[^}]*max-width: 100%; height: auto", STYLE)
+
+
+def test_a_retry_says_retry_sent_but_still_writes_approve():
+    assert "Retry sent" in SCRIPT
+    assert 'send(c, "approve", "")' in SCRIPT
+
+
+@pytest.mark.parametrize("shape", [
+    'db.doc("answers/" + c.id).set({ kind, text: text || "", at: new Date().toISOString(), prompt: c.ref })',
+    'db.doc("starts/" + startId(r.ref)).set({ ref: r.ref, at: new Date().toISOString(), op })',
+    'db.doc("control/pause").set({ paused: true, at: new Date().toISOString() })',
+    'db.doc("state/board").onSnapshot(', 'db.collection("answers").onSnapshot(',
+    'db.doc("control/pause").onSnapshot(', 'db.collection("starts").onSnapshot(',
+])
+def test_the_db_names_and_write_shapes_are_unchanged(shape):
+    assert SCRIPT.count(shape) == 1
+
+
+def test_only_the_three_known_writes():
+    assert SCRIPT.count(".set(") == 3
+
+
+def test_no_internal_codename_and_the_fonts_and_viewport_stay():
+    assert "magnus" not in HTML.lower()
+    assert '<meta name="claude:viewport-fit-sides" content="cover">' in HTML
+    assert "Bricolage+Grotesque" in HTML and "Atkinson+Hyperlegible" in HTML and "JetBrains+Mono" in HTML
+    assert "padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px))" in STYLE
+
+
+# --- contrast (WCAG 2) -----------------------------------------------------------------------------------------------
+
+def tokens(block):
+    return dict(re.findall(r"--([a-z-]+): (#[0-9a-f]{6})", block))
+
+
+def themes():
+    light = STYLE.split(":root {", 1)[1].split("}", 1)[0]
+    dark_media = STYLE.split(':root:not([data-theme="light"]) {', 1)[1].split("}", 1)[0]
+    dark_attr = STYLE.split(':root[data-theme="dark"] {', 1)[1].split("}", 1)[0]
+    return {"light": tokens(light), "dark": tokens(dark_media), "dark-attr": tokens(dark_attr)}
+
+
+def lum(hexc):
+    def ch(v):
+        v /= 255
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = (int(hexc[i:i + 2], 16) for i in (1, 3, 5))
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def ratio(a, b):
+    x, y = sorted((lum(a), lum(b)), reverse=True)
+    return (x + 0.05) / (y + 0.05)
+
+
+def test_the_two_dark_blocks_match():
+    t = themes()
+    assert t["dark"] == t["dark-attr"]
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+def test_cost_and_warn_text_reach_4_5_and_button_borders_3(theme):
+    t = themes()[theme]
+    assert ratio(t["cost"], t["chip"]) >= 4.5 and ratio(t["cost"], t["panel"]) >= 4.5
+    assert ratio(t["warn"], t["panel"]) >= 4.5
+    assert ratio(t["line"], t["panel"]) >= 3 and ratio(t["line"], t["bg"]) >= 3
