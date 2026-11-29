@@ -41,6 +41,16 @@ def no_real_transcripts(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_claude(monkeypatch):
+    """CC65: the conductor's cron line sets ``CC_CLAUDE_BIN=/root/.local/bin/claude``, and a session it launches
+    inherits it with ``CC_CONDUCTOR``/``CC_CONDUCTOR_PROMPT``. Run from there, the conductor tests skipped the fake
+    ``claude`` on PATH and ran the REAL ``claude --bg`` (11-29: refused only because the tmp folder was not trusted).
+    No test sees them unless it sets them."""
+    for k in ("CC_CLAUDE_BIN", "CC_CONDUCTOR", "CC_CONDUCTOR_PROMPT", "CC_SS_BIN"):
+        monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_real_handoffs(tmp_path_factory, monkeypatch):
     """CC50: SessionEnd/PreCompact write a handoff draft; a test that runs those hooks writes it to a tmp dir, never
     to the repo's reports/handoffs/ (the suite left abcd1234.md there)."""

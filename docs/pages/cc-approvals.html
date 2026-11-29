@@ -449,7 +449,11 @@ footer { color: var(--muted); font-size: 0.8rem; }
     more.append(el("div", "notice mono", "Session " + (c.name ? c.name + " · " : "") + (c.sid || "")));
     art.append(more);  // Show me comes before the copy line in reading order
     if (c.running) art.append(el("div", "where", c.tty ? `Running on ${c.tty}: answer it in that terminal.` : "Running, terminal not known: answer it where it runs."));
-    else art.append(copyRow(c.resume, "Copy the resume line for " + (c.name || c.sid), c.id));
+    else {
+      art.append(copyRow(c.resume, "Copy the resume line for " + (c.name || c.sid), c.id));
+      // CC65: or hand it to the conductor from the server (it goes on in the background; its asks come here)
+      if (c.adopt) art.append(copyRow(c.adopt, "Copy the adopt line for " + (c.name || c.sid), c.id + ":adopt"));
+    }
     return art;
   }
 

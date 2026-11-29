@@ -804,9 +804,10 @@ def test_adopt_refuses_what_is_not_a_lost_hand_session():
 def test_a_tick_over_an_adopted_entry_counts_it_and_asks_when_it_stops():
     st = {"sessions": {"adopt/abcd1234": {**adopt(hs(ref=None, status=None))["entry"], "launched_at": T - 600,
                                           "stage_at": T - 600}}}
-    out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 1}}), candidates=[cand(1)],
-                             agents=[agent("cc-adopt-abcd1234", "copy-1", "idle")]))
-    assert launched(out) == []  # the adopted session holds the one slot
+    cap1 = pcd.config({"conduct": {"enabled": True, "cap": 1}})
+    out = pcd.decide(st, inp(cfg=cap1, candidates=[cand(1)], agents=[agent("cc-adopt-abcd1234", "copy-1", "busy")]))
+    assert launched(out) == [] and out["state"]["sessions"]["adopt/abcd1234"]["sid"] == "copy-1"  # holds the slot
+    out = pcd.decide(st, inp(cfg=cap1, agents=[agent("cc-adopt-abcd1234", "copy-1", "idle")]))
     (a,) = [a for a in out["actions"] if a["do"] == "ask"]
     assert (a["ref"], a["kind"], a["sid"]) == ("adopt/abcd1234", "question", "copy-1")
 

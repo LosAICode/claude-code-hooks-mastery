@@ -676,6 +676,28 @@ def check_key_files(clone: Path, home: Path | None = None) -> list[Check]:
                   + (f"{home}/" if home else "~/") + "<path>)")]
 
 
+TMUX_FIX = ("start hand sessions in tmux: `tmux new -s <name>`, then `claude`; after a disconnect, "
+            "`tmux attach -t <name>`")
+
+
+def check_hand_sessions(tree: dict[int, tuple[int, str]] | None = None, which=shutil.which) -> list[Check]:
+    """CC65: one WARN per ``claude`` process started over SSH outside tmux (a dropped link ends it; the owner 11-28:
+    a laptop restart lost every hand session). Background sessions run under the ``claude`` daemon, not sshd."""
+    import prompt_conduct as pcd
+
+    s = "Sessions"
+    tree = pcd.proc_tree() if tree is None else tree
+    fix = TMUX_FIX if which("tmux") else "install tmux first (`dnf install -y tmux`), then " + TMUX_FIX
+    out = []
+    for pid, (_, comm) in sorted(tree.items()):
+        sshd, tmux = pcd.ssh_tmux(tree, pid)
+        if comm == "claude" and sshd and not tmux:
+            out.append(Check(s, f"hand session pid {pid}", "WARN",
+                             "runs over SSH outside tmux: it ends when the link drops (`cc adopt <sid>` rescues one)",
+                             fix))
+    return out or [Check(s, "hand sessions", "PASS", "none runs over SSH outside tmux")]
+
+
 # run + render ----------------------------------------------------------------------------------------------------
 
 
@@ -694,6 +716,7 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     checks += check_version(clone, online)
     checks += check_ct_new(clone, project)
     checks += check_key_files(clone, home)
+    checks += check_hand_sessions()
     if prompts:
         checks += check_command_center(clone, online)
         checks += check_next(clone, tracker, time.time() if now is None else now)

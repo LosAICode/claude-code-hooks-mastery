@@ -3427,13 +3427,21 @@ def cmd_ask(view: View, args: argparse.Namespace) -> int:
     sid = own_sid()
     mine = session_prompts(view, sid)
     given = os.environ.get("CC_CONDUCTOR_PROMPT") if os.environ.get("CC_CONDUCTOR") == "1" else None
-    if not mine and given:  # CC61: a conductor session before its claim (a resumed copy has a new id)
+    adopted = None
+    if not mine and given and given.startswith("adopt/"):  # CC65: an adopted hand session that held no prompt
+        import prompt_conduct as pcd
+
+        if given not in (pcd.load_state().get("sessions") or {}):
+            print(f"ask: CC_CONDUCTOR_PROMPT {given}: the conductor does not track it", file=sys.stderr)
+            return 2
+        adopted = given
+    elif not mine and given:  # CC61: a conductor session before its claim (a resumed copy has a new id)
         try:
             mine = [find_prompt(view, given)]
         except LookupError as e:
             print(f"ask: CC_CONDUCTOR_PROMPT {given}: {e}", file=sys.stderr)
             return 2
-    if len(mine) != 1:
+    if len(mine) != 1 and not adopted:
         print("ask: this session holds no prompt: claim one (`run <path>`) first" if not mine else
               "ask: this session holds " + ", ".join(ref_of(q) for q in mine) + ": set all but one back first",
               file=sys.stderr)
@@ -3448,7 +3456,7 @@ def cmd_ask(view: View, args: argparse.Namespace) -> int:
     if path and not os.path.isfile(path):
         print(f"ask: no such file: {path}", file=sys.stderr)
         return 2
-    row = pa.add(ref_of(mine[0]), sid, args.kind, text=args.text, file=path, cost=args.cost, now=view.now)
+    row = pa.add(adopted or ref_of(mine[0]), sid, args.kind, text=args.text, file=path, cost=args.cost, now=view.now)
     print(f"written: ask {row['id']} {row['prompt']} {row['kind']}", flush=True)
     print("end your turn: the owner answers on the coordinator page")
     return 0
@@ -3761,6 +3769,144 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+ADOPT_ENV_DROP = ("CLAUDECODE", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT")
+
+
+def cmd_adopt(view: View, args: argparse.Namespace) -> int:
+    """CC65: hand a hand session whose terminal is gone to the conductor (``prompt_conduct.adopt_plan``): it goes on as
+    ``claude --bg --resume <sid>`` with the conductor's env, and its asks reach the Approval Desk. A running process
+    is stopped first only when its SSH peer is gone or dead, or with ``--force "<the owner's words>"`` (checked like
+    ``--owner-ok``): exactly the pid of its session file, re-checked (sessionId and procStart), SIGTERM and a wait;
+    never SIGKILL. ``--dry-run`` prints the plan and changes nothing."""
+    import glob
+    import shutil
+
+    import prompt_conduct as pcd
+    import prompt_quote as pqt
+    import prompt_ready as pr
+
+    want = args.sid.strip()
+    known = {str(s.get("session_id")) for s in view.sessions if s.get("session_id")}
+    files = view._once("claude", lambda: pc.claude_sessions(with_dead=True))
+    known |= {str(d["sessionId"]) for d in files}
+    hits = sorted(x for x in known if x.startswith(want)) if len(want) >= 4 else []
+    if len(hits) != 1:
+        print(f"adopt: {want!r} matches " + (", ".join(h[:8] for h in hits[:8]) if hits else "no session")
+              + ("" if hits else " (give 4+ characters of a session id)"), file=sys.stderr)
+        return 2
+    sid = hits[0]
+    if sid in pr.own_session_ids():
+        print("adopt: that is this session: adopt another one", file=sys.stderr)
+        return 2
+    forced = False
+    if args.force is not None:
+        if not pqt.check(args.force, "adopt --force"):
+            return 2
+        forced = True
+    c = pcd.config(view.spec)
+    c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    rec = next((s for s in view.sessions if str(s.get("session_id")) == sid), {})
+    mine = [d for d in files if str(d["sessionId"]) == sid]
+    running = [d for d in mine if d.get("_alive")]
+    held = session_prompts(view, sid)
+    p = held[0] if len(held) == 1 else None
+    if len(held) > 1:
+        print("adopt: it holds " + ", ".join(ref_of(q) for q in held) + ": set all but one back first",
+              file=sys.stderr)
+        return 2
+    plans = Path(os.path.expanduser(c["plans_dir"]))
+    repo = Path(os.path.expanduser(str(view.spec["repo"])))
+    session = {"sid": sid, "ref": ref_of(p) if p else None, "path": str(repo / p.rel) if p else None,
+               "status": p.status if p else None,
+               "has_plan": bool(glob.glob(str(plans / f"*{glob.escape(sid)}*.md"))),
+               "cwd": (mine[0].get("cwd") if mine else None) or rec.get("cwd"),
+               "kind": mine[0].get("kind") if mine else None}
+    proc = {"pid": int(running[0]["pid"]), "count": len(running)} if running else None
+    peer = pcd.peer_state(pcd.ss_text(), pcd.ssh_tmux(pcd.proc_tree(), proc["pid"])[0]) if proc else {"state": "gone"}
+    for _ in range(60):  # a tick holds the lock for seconds: wait for it, never decide beside it
+        with pcd.tick_lock() as locked:
+            if not locked:
+                time.sleep(1)
+                continue
+            st = pcd.load_state()
+            plan = pcd.adopt_plan(session, proc, peer, st, forced, c, view.now)
+            if "refuse" in plan:
+                print(f"adopt: {plan['refuse']}", file=sys.stderr)
+                return 1
+            head = "dry run: " if args.dry_run else ""
+            print(f"{head}adopt {sid[:8]} as {plan['ref']} ({plan['entry']['stage']}); peer {peer['state']}")
+            for a in plan["actions"]:
+                print(f"  stop: SIGTERM pid {a['pid']}, then wait up to 30 s (never SIGKILL)" if a["do"] == "stop"
+                      else "  resume: " + " ".join(f"{k}={v}" for k, v in a["env"].items()) + " " + shlex.join(a["argv"]))
+            if args.dry_run:
+                print("dry run: nothing stopped, resumed or written")
+                return 0
+            for a in plan["actions"]:
+                if a["do"] == "stop" and not _adopt_stop(a["pid"], sid, signal.SIGTERM):
+                    print(f"adopt: pid {a['pid']} is still running 30 s after SIGTERM: nothing resumed. It needs "
+                          f"the owner (SIGKILL is theirs to send)", file=sys.stderr)
+                    return 1
+                if a["do"] == "resume":
+                    env = {k: v for k, v in os.environ.items() if k not in ADOPT_ENV_DROP}
+                    try:
+                        r = subprocess.run(a["argv"], capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                                           env={**env, **a["env"]})
+                        rc, text = r.returncode, r.stdout + r.stderr
+                    except (OSError, subprocess.TimeoutExpired) as e:
+                        rc, text = 1, type(e).__name__
+                    if rc != 0:
+                        print(f"adopt: resume failed (exit {rc}): {text.strip()[:300]}: nothing written",
+                              file=sys.stderr)
+                        return 1
+            entry = plan["entry"]
+            if _agent_kept_id(c, sid, entry["name"]):  # the copy kept its id: track that id, not as retired
+                entry.update(sid=sid, retired=[])
+            st = pcd.load_state()
+            st.setdefault("sessions", {})[plan["ref"]] = entry
+            pcd.save_state(st)
+            print(f"adopted: {sid[:8]} runs in the background as {entry['name']}; its asks reach the Approval Desk")
+            if not c.get("enabled"):
+                print("conduct is OFF: the conductor answers nothing for it until `conduct on`")
+            return 0
+    print("adopt: a conductor tick held the lock for 60 s: nothing done, try again", file=sys.stderr)
+    return 1
+
+
+def _adopt_stop(pid: int, sid: str, sig: int) -> bool:
+    """CC65: stop exactly ``pid`` when its session file still names ``sid`` and is the same process (procStart);
+    True once it is gone (30 s wait). A file that no longer matches: the process is not ours to stop, and it is not
+    running as ``sid`` either, so True."""
+    f = pc.sessions_dir() / f"{pid}.json"
+    try:
+        d = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return not pc.pid_alive(pid)
+    if str(d.get("sessionId")) != sid or not pc.record_alive(d):
+        return True
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    for _ in range(60):
+        if not pc.record_alive(d):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _agent_kept_id(c: dict[str, Any], sid: str, name: str) -> bool:
+    """CC65: whether ``claude agents`` lists the resumed copy under its old id (a resume may or may not mint one)."""
+    try:
+        r = subprocess.run([c["claude_bin"], "agents", "--json", "--all"], capture_output=True, text=True,
+                           timeout=60, cwd=c["cwd"])
+        rows = json.loads(r.stdout) if r.returncode == 0 else []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return any(isinstance(a, dict) and a.get("sessionId") == sid and a.get("name") == name for a in rows or [])
+
+
 def hand_live(view: View) -> dict[str, dict[str, Any]]:
     """CC63: {sid: {tty, name}} for every session whose process runs. The ttys come from one ``ps`` over the live
     Claude Code session files' pids. A tracker session live by ``last_seen`` alone (no session file, ``pc.is_live``)
@@ -3934,7 +4080,8 @@ def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
         age = f"{mins:.0f} min" if mins < 90 else f"{mins / 60:.1f} h"
         where = (f"running on {h['tty']}: answer it in that terminal" if h["tty"] else "running (terminal unknown)") \
             if h["running"] else f"{'terminal hung up' if h['wait'] == 'lost' else 'terminal gone'}: {h['resume']}" \
-            + (f" (started in {h['cwd']})" if h.get("cwd") else "")
+            + (f" (started in {h['cwd']})" if h.get("cwd") else "") \
+            + (f", or `{h['adopt']}`" if h.get("adopt") else "")  # CC65
         lines.append(f"  {h['wait']:<10} {h['sid'][:8]} {h['ref'] or '-':<14} {age:>8}  {where} · {h['name']}")
     return "\n".join(lines)
 
@@ -5636,6 +5783,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     cnd.add_argument("--mem-floor", dest="mem_floor", type=float, metavar="GB",
                      help="CC68, with --dry-run only: decide as if prompts.conduct.mem_floor_gb were GB")
     cnd.add_argument("--json", action="store_true")
+    adp = sub.add_parser("adopt", help="CC65: hand a hand session whose terminal is gone to the conductor "
+                                       "(claude --bg --resume; its asks reach the Approval Desk)")
+    adp.add_argument("sid", help="the session id or a prefix of it (4+ characters)")
+    adp.add_argument("--force", metavar="WORDS", help="the owner's words that its terminal is gone (checked like "
+                                                     "--owner-ok): stop a running process whose SSH link looks alive")
+    adp.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
     sx = sub.add_parser("sbx-path", help="the next /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy of your prompt")
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
@@ -5899,6 +6052,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_ask(view, args)
     if args.cmd == "asks":
         return cmd_asks(view, args)
+    if args.cmd == "adopt":
+        return cmd_adopt(view, args)
     if args.cmd == "conduct":
         return cmd_conduct(view, args)
     if args.cmd == "deploy-plan":

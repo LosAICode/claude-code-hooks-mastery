@@ -226,7 +226,8 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
                     "task": redact(str(s.get("task") or ""))[:200], "reason": redact(reason)[:200],
                     "text": text[-cfg["text_cap"]:] if cut else text, "truncated": cut, "running": run is not None,
                     "tty": (run or {}).get("tty") or None, "cwd": cwd,
-                    "resume": None if run is not None else f"/resume {sid}"})
+                    "resume": None if run is not None else f"/resume {sid}",
+                    "adopt": None if run is not None else f"cc adopt {sid[:8]}"})  # CC65
     return sorted(out, key=lambda c: (ORDER[c["wait"]], _epoch(c["at"])))
 
 

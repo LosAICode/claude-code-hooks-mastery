@@ -1617,8 +1617,59 @@ terminals, then turn-end waits.
   (`permission`, `lost`, `input`), sid8, prompt, age, and where to answer. It does so in dry runs and real ticks
   (the cron log), with sync on or off, and `--json` has a `hand` list. The page "Need you" count includes hand cards.
 - **What to do with one.** If it is running, open that terminal (`w` lists the ttys). If it is gone, paste
-  `/resume <sid>` into a Claude Code session opened in the folder the card names. Planned: CC65's `cc adopt <sid>`
-  will hand a gone session to the conductor instead, and sessions started in tmux will survive a laptop restart.
+  `/resume <sid>` into a Claude Code session opened in the folder the card names, or hand it to the conductor with
+  `cc adopt <sid8>` (CC65, below), which the card shows beside the resume line.
 
 Tests: `tests/test_prompt_sync.py` (pure tests of `hand_cards`, including lost terminals, `last_text`, `due` and
 `fit`; CLI tests: the dry run lists running, lost and gone sessions, and a tick puts hand cards after the ask cards).
+
+## Adopting a hand session; hand sessions in tmux (CC65, 2026-11-29)
+
+The owner, 11-28: "my laptop accidentally restarted and lost all the sessions, so I would have to resume all in
+Command Tower". Hand sessions run as `sshd → sshd-session → bash → claude`, so they end with the SSH link. Two fixes:
+
+- **`cc adopt <sid|prefix> [--force "<words>"] [--dry-run]`** hands a hand session whose terminal is gone to the
+  conductor. It goes on as `claude --bg --resume <sid> -n cc-<module>-<ID>`, from the conductor's `cwd`, with
+  `--settings .claude/conductor-settings.json` and the env `CC_CONDUCTOR=1`, `CC_CONDUCTOR_PROMPT=<ref>`. The resume
+  text says the conductor adopted it and that owner questions go through `cc ask` now. A laptop restart no longer
+  touches it, and its asks reach the Approval Desk.
+  - **What it writes.** One `sessions[ref]` entry in `conductor.json` (under the tick lock), shaped like a launch's
+    entry: `retired: [old sid]`, `sid: null`, `adopted: true`. The next tick finds the resumed copy by name. If
+    `claude agents` already lists the copy under the old id, the entry keeps that id instead. The stage comes from the
+    prompt: `plan` when the prompt is pending, or running with no plan file naming the sid; `build` otherwise. An
+    adopted session counts toward the cap like any working one, and adopt itself never waits on the cap.
+  - **No open prompt.** The entry is `adopt/<sid8>` with stage `question`. `cc ask` files under that ref
+    (`CC_CONDUCTOR_PROMPT=adopt/<sid8>`, accepted only while the conductor tracks it), and the tick's turn-end
+    "stalled" question covers the rest. Hold on its card parks it.
+  - **The process.** It is stopped first only if it is still running:
+    - The SSH peer must be gone (its `sshd-session` holds no established socket) or dead (`ss -tnpoi`: retransmitting
+      3+ times and nothing ACKed for 60 s+). Otherwise `--force "<the owner's words>"` is needed, checked against the
+      owner's messages like `--owner-ok` (CC42). Owed: `.claude/conductor-settings.json` should deny
+      `Bash(*command_center.py adopt*--force*)` beside the other owner-quote commands. A conductor session's resume
+      texts sit in its transcript as user turns, and the CC65 session could not edit that file (protected settings).
+    - Then it sends SIGTERM to exactly the pid in `~/.claude/sessions/<pid>.json`, after re-checking that the file
+      still names the sid and that `procStart` matches. It waits 30 s. Still running: it stops there and resumes
+      nothing. It never sends SIGKILL (that is the owner's) and never kills by pattern.
+  - **The 2 h blind spot.** sshd has `ClientAliveInterval 0` and the kernel keepalive is 7200 s. An idle session sends
+    nothing, so a dead laptop behind it reads as "answers" for up to about 2 h 11 min. That is why the force words exist.
+  - **Refused, each with a line saying why:**
+    - a session that is the conductor's already, or a background one;
+    - a prompt the conductor tracks already, or a session holding more than one open prompt;
+    - a session started in another folder (transcripts are per folder: resume it there by hand);
+    - more than one process holding the sid;
+    - a running session whose peer answers, or that does not run under SSH (tmux: attach to it);
+    - the caller's own session.
+  - **A failed resume** writes nothing and prints the error (exit 1).
+- **tmux.** Start hand sessions inside tmux on the server (`tmux new -s <name>`, then `claude`). After a disconnect,
+  `tmux attach -t <name>`: the session never noticed. `cc doctor` WARNs, under "Sessions", for each `claude` process
+  with an `sshd-session` ancestor and no tmux one, with that fix. When tmux is not installed (11-29: it is not),
+  the fix starts with `dnf install -y tmux`. Background sessions run under the `claude` daemon, not sshd, so the check
+  never flags them.
+
+Tests:
+- `tests/test_conduct.py`: `adopt_plan`, `ssh_tmux` and `peer_state` (pure); the CLI dry run, adopt, a kept id, a
+  failed resume, the refusals, and that `_adopt_stop` signals only the recorded process.
+- `tests/test_cc_doctor.py`: the tmux check against a fake process tree.
+- `tests/test_prompt_sync.py` and `tests/test_cc_approvals_page.py`: the card's adopt line.
+- `tests/conftest.py` clears `CC_CLAUDE_BIN`/`CC_CONDUCTOR*`. A suite run from a conductor session inherited the cron
+  line's `CC_CLAUDE_BIN` and ran the real `claude` instead of the fake.
