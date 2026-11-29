@@ -624,6 +624,9 @@ def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str
                     "why": ps.redact(cc_render.legacy_item({**r, "age_s": None})["detail"])[:200], "at": at,
                     "blocks": n,
                     "held_refs": refs[:HELD_REFS_CAP], "do": ps.redact(_needs_do(r, repo))})
+    # the page's rank before the cap: most held back first, then the oldest wait, an unknown wait last; sorted() is
+    # stable, so ties keep needs_you_rows' order and an unchanged board hashes the same
+    out = sorted(out, key=lambda i: (-i["blocks"], i["at"] == "", i["at"]))
     return out[:NEEDS_CAP], len(out)
 
 
