@@ -81,6 +81,8 @@ article.card::before { content: ""; position: absolute; inset: 0 auto 0 0; width
 .card[data-kind="need"], .card[data-kind="other"] { --k: var(--muted); }
 .card .meta { color: var(--muted); font-size: 0.85rem; font-variant-numeric: tabular-nums; }
 .card .meta .bw { color: var(--stop); font-weight: 700; }
+.card .metas { display: grid; gap: 2px; }
+.card .held { color: var(--muted); font: 0.8rem/1.4 var(--f-mono); overflow-wrap: anywhere; }
 .card-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .card-head .ref { font-family: var(--f-mono); font-weight: 600; }
 .card-head .age { margin-left: auto; color: var(--muted); font-size: 0.8rem; white-space: nowrap; }
@@ -181,8 +183,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <script>
 (() => {
-  const GROUPS = [["review", "Reviews"], ["plan", "Plans"], ["question", "Questions"], ["cost", "Costs"], ["hand", "In a terminal"]];
-  const KNOWN = new Set(GROUPS.map(([k]) => k));
+  const KNOWN = new Set(["review", "plan", "question", "cost", "hand"]);  // CC67: one list, no group headings
   const ANSWER_WORDS = { approve: "Approved", change: "Change sent", hold: "Held" };
   const STALE_MS = 35 * 60000;  // CC67: an answer, Start or Pause older than this and not picked up: the sync may be down
   const $ = (id) => document.getElementById(id);
@@ -290,13 +291,17 @@ footer { color: var(--muted); font-size: 0.8rem; }
     busy[c.id] = false; renderCards();
   }
 
-  // CC67: "holds the 15:00 deploy window · blocks 2 · waited 40 min" (each part only when it says something)
+  // CC67: "holds the 15:00 deploy window · holds 7 prompts · waited 18 h" (each part only when it says something),
+  // then the held refs: the first 3, "+N more"
   function meta(x) {
-    const m = el("div", "meta");
+    const box = el("div", "metas"), m = el("div", "meta"), n = Number(x.blocks) || 0;
     if (x.blocks_window) m.append(el("span", "bw", x.blocks_window));
-    const rest = [Number(x.blocks) > 0 ? "blocks " + x.blocks : "", span(x.at) ? "waited " + span(x.at) : ""].filter(Boolean);
+    const rest = [n > 0 ? "holds " + n + (n === 1 ? " prompt" : " prompts") : "", span(x.at) ? "waited " + span(x.at) : ""].filter(Boolean);
     if (rest.length) m.append(document.createTextNode((x.blocks_window ? " · " : "") + rest.join(" · ")));
-    return m.childNodes.length ? m : null;
+    if (m.childNodes.length) box.append(m);
+    const refs = (x.held_refs || []).slice(0, 3);
+    if (n > 0 && refs.length) box.append(el("div", "held", refs.join(", ") + (n > refs.length ? " +" + (n - refs.length) + " more" : "")));
+    return box.childNodes.length ? box : null;
   }
 
   // a line to paste, in the mono face, with a Copy button (and a select-the-text fallback)

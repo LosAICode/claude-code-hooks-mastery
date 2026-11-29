@@ -543,6 +543,47 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
 
 
 NEEDS_CAP = 20  # CC67: Needs-you items on the approval page's board
+HELD_REFS_CAP = 5  # CC67: the held refs each board item names
+_HOLDER = re.compile(r"^(?:overlaps|shares units with) (\S+) (\S+) \(")  # the _OVERLAP parts of a held why
+_WAITS = re.compile(r"^waits on (.+) \(not done\)$")
+
+
+def held_refs(view: View, umap: dict[str, Any] | None = None) -> dict[str, list[str]]:
+    """CC67 (owner 11-28): what each prompt really holds back, from ``next_prompts``' held rows. A held row is held by
+    every prompt its ``why`` names (``overlaps`` / ``shares units with`` a busy one, ``waits on`` an unfinished one), and
+    so by whatever holds those in turn (B6 waits on B5, M22W4 holds B5: M22W4 holds both). {ref: held refs, nearest
+    first}, each held prompt once per holder."""
+    import prompt_plan as pp
+
+    rows = (pp.next_prompts(view, umap, True) if umap is not None else _next(view, True))["held"]
+    by_key = {(p.module.lower(), str(p.id or p.name).lower()): ref_of(p) for p in view.prompts}
+    edges: dict[str, list[str]] = {}
+    for r in rows:
+        held = by_key.get((str(r["module"]).lower(), str(r["id"] or r["name"]).lower()))
+        for part in str(r.get("why") or "").split("; ") if held else ():
+            m, w = _HOLDER.match(part), _WAITS.match(part)
+            keys = ([(m.group(1).lower(), m.group(2).lower())] if m
+                    else [pc.dep_key(r["module"], d) for d in w.group(1).split(", ")] if w else [])
+            for key in keys:
+                holder = by_key.get(key)
+                if holder and holder != held and held not in edges.setdefault(holder, []):
+                    edges[holder].append(held)
+    out: dict[str, list[str]] = {}
+    for holder, direct in edges.items():
+        seen: list[str] = []
+        todo = sorted(direct)
+        while todo:
+            x = todo.pop(0)
+            if x != holder and x not in seen:
+                seen.append(x)
+                todo += sorted(edges.get(x, []))
+        out[holder] = seen
+    return out
+
+
+def held_counts(view: View, umap: dict[str, Any] | None = None) -> dict[str, int]:
+    """``held_refs`` as counts: {ref: how many prompts it holds back}."""
+    return {k: len(v) for k, v in held_refs(view, umap).items()}
 
 
 def _needs_do(row: dict[str, Any], repo: str) -> str:
@@ -558,12 +599,13 @@ def _needs_do(row: dict[str, Any], repo: str) -> str:
     return ""
 
 
-def needs_items(rows: list[dict[str, Any]], now: float, blocks: dict[str, int], hand_sids: set[str], repo: str,
+def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str]], hand_sids: set[str], repo: str,
                 titles: dict[str, str] | None = None) -> tuple[list[dict[str, Any]], int]:
-    """CC67: ``needs_you_rows`` as the page's ``board.needs``: {kind, ref, title, why, at, blocks, do}, at most
-    ``NEEDS_CAP``, and the uncapped count. A waiting row whose session has a hand card is left out (the card is it).
-    ``at`` is the minute the wait began (the rows carry only ``age_s``): the same on every tick, so an unchanged board
-    hashes the same. ``blocks``: {ref lower: prompts that depend on it}; a restart plan blocks the requests it ships."""
+    """CC67: ``needs_you_rows`` as the page's ``board.needs``: {kind, ref, title, why, at, blocks, held_refs, do}, at
+    most ``NEEDS_CAP``, and the uncapped count. A waiting row whose session has a hand card is left out (the card is
+    it). ``at`` is the minute the wait began (the rows carry only ``age_s``): the same on every tick, so an unchanged
+    board hashes the same. ``held``: {ref lower: the refs it holds back} (``held_refs``); a restart plan holds the
+    prompts it ships."""
     import prompt_sync as ps
 
     out = []
@@ -572,10 +614,12 @@ def needs_items(rows: list[dict[str, Any]], now: float, blocks: dict[str, int], 
             continue
         age = r.get("age_s")
         at = _iso(float((now - age) // 60 * 60)) if age is not None else ""
-        n = int(r.get("n") or 0) if r["kind"] == "restart plan" else blocks.get(str(r["ref"]).lower(), 0)
+        refs = ([x for x in str(r["ref"]).split(", ") if x] if r["kind"] == "restart plan"
+                else held.get(str(r["ref"]).lower(), []))
+        n = int(r.get("n") or 0) if r["kind"] == "restart plan" else len(refs)
         out.append({"kind": r["kind"], "ref": str(r["ref"]), "title": (titles or {}).get(str(r["ref"]), ""),
                     "why": ps.redact(cc_render.legacy_item(r)["detail"])[:200], "at": at, "blocks": n,
-                    "do": ps.redact(_needs_do(r, repo))})
+                    "held_refs": refs[:HELD_REFS_CAP], "do": ps.redact(_needs_do(r, repo))})
     return out[:NEEDS_CAP], len(out)
 
 
@@ -3777,12 +3821,13 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "start_applied_at": sst.get("start_applied_at"),
         "cards": cards + list(hand or []),
     }
-    # CC67: what depends on each prompt (the `top` count) on every card, and the terminal's Needs you as items
-    deps = {f"{r['module']}/{r['id'] or r['name']}".lower(): r["blocks"] for r in _top_rows(view)["top"]}
+    # CC67: what each item really holds back (owner 11-28: on every card, hand cards too) and the terminal's Needs you
+    held = {k.lower(): v for k, v in held_refs(view).items()}
     for card in board["cards"]:
-        card["blocks"] = deps.get(str(card.get("ref") or "").lower(), 0)
+        refs = held.get(str(card.get("ref") or "").lower(), []) if card.get("ref") else []
+        card["blocks"], card["held_refs"] = len(refs), refs[:HELD_REFS_CAP]
     board["needs"], board["needs_total"] = needs_items(
-        needs_you_rows(view), view.now, deps, {str(h.get("sid") or "") for h in hand or []},
+        needs_you_rows(view), view.now, held, {str(h.get("sid") or "") for h in hand or []},
         str((view.spec or {}).get("repo") or "."), titles)
     return ps.fit(board), uploads
 
