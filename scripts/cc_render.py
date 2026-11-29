@@ -374,11 +374,13 @@ def _fit_parts(parts: list[tuple[str, bool]], w: int) -> str:
 
 
 def disk_header(rep: dict[str, Any], now: float, extra: list[str] | None = None) -> str:
-    """``Disk · / 74% · /tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /tmp >= 90 %; a report older than 36 h says so),
-    then CC23's hygiene parts (MEMORY.md, ~/.claude/projects) from the usage cache."""
+    """``Disk · / 74% · /var/tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /var/tmp >= 80 %; a report older than 36 h
+    says so), then CC23's hygiene parts (MEMORY.md, ~/.claude/projects) from the usage cache. /var/tmp and /tmp are
+    one disk: a report from before CC80 has only ``/tmp``."""
     parts = []
+    df = rep.get("df") or {}
     for mount, warn in CC.DISK_WARN.items():
-        d = (rep.get("df") or {}).get(mount)
+        d = df.get(mount) or (df.get("/tmp") if mount == "/var/tmp" else None)
         if d:
             parts.append(f"{mount} {d['pct']:.0f}%" + (" ⚠" if d["pct"] >= warn else ""))
     when = pc._parse_iso(str(rep.get("generated") or ""))

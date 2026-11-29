@@ -369,3 +369,32 @@ def test_the_morning_report_reads_a_real_night(tmp_path, meminfo):
     assert lines[0].startswith('- Verdict **new-failures**')
     assert lines[1] == '- NEW failure `tests/test_p.py` (1 node): brought by L20 (merge `m2m2m2m2m`)'
     assert nt.prompt_of('Merge branch x') is None and nt.prompt_of('Merge a (CC29b, #985)') == 'CC29b'
+
+
+def test_cc80_a_finished_night_runs_the_janitor_and_a_dry_one_does_not(tmp_path):
+    """CC80: each night ends by removing finished test scratch (/var/tmp hit 99% on 11-29); a dry run removes none."""
+    seen = []
+
+    def janitor(do_apply):
+        seen.append(do_apply)
+        return {'freed': 5, 'rows': [{'action': 'remove'}, {'action': 'keep'}]}
+
+    n = nt.Night('2026-11-09', repo=tmp_path, out_dir=tmp_path / 'o', report_dir=tmp_path / 'r', log=lambda m: None,
+                 keep=True, janitor=janitor)
+    night = n.finish()
+    assert seen == [True]
+    assert night['test_scratch'] == {'freed': 5, 'removed': 1, 'kept': 1}
+    d = nt.Night('2026-11-10', repo=tmp_path, out_dir=tmp_path / 'o', report_dir=tmp_path / 'r', log=lambda m: None,
+                 keep=True, dry_run=True, janitor=janitor)
+    d.night['dry_run'] = True
+    d.finish()
+    assert seen == [True]
+
+
+def test_cc80_a_janitor_failure_never_fails_the_night(tmp_path):
+    def janitor(do_apply):
+        raise OSError('boom')
+
+    n = nt.Night('2026-11-09', repo=tmp_path, out_dir=tmp_path / 'o', report_dir=tmp_path / 'r', log=lambda m: None,
+                 keep=True, janitor=janitor)
+    assert n.finish()['test_scratch'] == {'error': 'boom'}

@@ -259,8 +259,9 @@ class Night:
     def __init__(self, date: str, repo: Path = REPO, deadline: datetime | None = None, only: list[str] | None = None,
                  keep: bool = False, dry_run: bool = False, out_dir: Path = OUT_DIR, report_dir: Path = REPORT_DIR,
                  now: Callable[[], datetime] = datetime.now, log: Callable[[str], None] = say, ref: str = 'main',
-                 since: str | None = None):
+                 since: str | None = None, janitor: Callable[[bool], dict] | None = None):
         self.date, self.repo, self.only, self.keep, self.dry = date, repo, only, keep, dry_run
+        self.janitor = janitor  # CC80: test_scratch_janitor.run, called at the end of a real night
         self.ref, self.since = ref, since
         self.now, self.log = now, log
         start = now()
@@ -582,9 +583,19 @@ class Night:
             self.night['unfinished'].append(f'nightly.py crashed: {type(e).__name__}: {e}')
             return self.finish()
 
+    def clean_scratch(self) -> dict:
+        """CC80: finished test scratch under /var/tmp goes at the end of each night; a failure never fails the night."""
+        try:
+            return _scratch_summary(self.janitor(True))
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - logged and recorded, the report still gets written
+            self.log(f'test scratch: the janitor failed: {e}')
+            return {'error': str(e)[:300]}
+
     def finish(self) -> dict:
         if not self.keep:
             self.drop_trees()
+        if self.janitor and not (self.dry or self.night.get('dry_run')):
+            self.night['test_scratch'] = self.clean_scratch()
         # a dry run is never a night: not the baseline, and the launcher does not call tonight done
         self.night['status'] = 'dry-run' if self.night.get('dry_run') else 'finished'
         self.night['finished'] = self.now().isoformat(timespec='seconds')
@@ -595,6 +606,19 @@ class Night:
         self.report.write_text(render_report(self.night))
         self.log(f"night {self.date}: {self.night['verdict']} → {self.report}")
         return self.night
+
+
+def _scratch_summary(res: dict) -> dict:
+    rows = res.get('rows') or []
+    return {'freed': res.get('freed', 0), 'removed': sum(r['action'] == 'remove' for r in rows),
+            'kept': sum(r['action'] == 'keep' for r in rows)}
+
+
+def _janitor(apply: bool) -> dict:
+    """CC80: finished test scratch (test_scratch_janitor.py); another session's sandbox holding the wave lock keeps
+    every sandbox copy."""
+    import test_scratch_janitor as tsj
+    return tsj.run(apply, say=say)
 
 
 def _load_from(path: Path, name: str):
@@ -639,7 +663,7 @@ def main(argv=None) -> int:
         return 3
     try:
         night = Night(a.date, Path(a.repo), deadline_for(datetime.now(), a.deadline), a.only, a.keep, a.dry_run,
-                      Path(a.out_dir), Path(a.report_dir), ref=a.ref, since=a.since).run()
+                      Path(a.out_dir), Path(a.report_dir), ref=a.ref, since=a.since, janitor=_janitor).run()
     finally:
         lock.close()
     return 0 if night['verdict'] in ('green', 'failures-known') else 1
