@@ -838,3 +838,46 @@ def test_a_hand_card_and_a_needs_row_for_the_same_ref_show_once_as_the_hand_card
     assert [c["ref"] for c in b["cards"] if c["kind"] == "hand"] == ["engine/R20"]
     assert [i["kind"] for i in b["needs"] if i["ref"].lower() == "engine/r20"] == []
     assert {i["kind"] for i in b["needs"]} == {"restart plan", "owner-todo"} and b["needs_total"] == 2
+
+
+# --- CC68: Enhanced Auto Mode on the board ------------------------------------------------------------------------
+
+def test_the_hash_ignores_the_memory_derived_cap_and_memory():
+    a = {"cards": [], "conduct": {"on": True, "mode": "auto", "cap": 1, "cap_max": 4, "mem_gb": 3.1, "working": 1}}
+    b = {"cards": [], "conduct": {"on": True, "mode": "auto", "cap": 2, "cap_max": 4, "mem_gb": 2.2, "working": 1}}
+    assert ps.board_hash(a) == ps.board_hash(b)
+    c = {"cards": [], "conduct": {**b["conduct"], "working": 2}}  # a real change still pushes
+    assert ps.board_hash(c) != ps.board_hash(b)
+
+
+def test_an_auto_tick_puts_mode_cap_and_ready_waits_on_the_board(sbox, tmp_path, capsys, monkeypatch):
+    import slots
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    real = slots.memory()
+    monkeypatch.setattr(slots, "memory", lambda: {**real, "available_kb": int(3.1 * 1048576)})
+    write_prompt(sbox, "ops/Ops-CC97-Y.md", {"id": "CC97", "status": "pending", "needs_owner": '"yes: pick a tier"'})
+    write_prompt(sbox, "ops/Ops-CC96-Y.md", {"id": "CC96", "status": "pending", "cost": '"~575 credits"'})
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"]["cap_mode"] = "auto"
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    assert b["conduct"]["mode"] == "auto" and b["conduct"]["cap_max"] == 4 and b["conduct"]["cap"] == 1
+    assert {w["ref"] for w in b["ready_waits"]} == {"ops/CC97", "ops/CC96"} and b["ready_total"] == 2
+    row = next(i for i in b["needs"] if i["ref"] == "ops/CC97")
+    assert row["ready"] is True
+    assert [x for x in argv_lines(tmp_path) if "cc-ops-CC99" in x]  # the free one started
+    assert not [x for x in argv_lines(tmp_path) if "cc-ops-CC96" in x or "cc-ops-CC97" in x]
+
+
+def test_a_plan_card_from_a_conductor_session_is_ready(sbox, tmp_path, monkeypatch):
+    import prompt_conduct as pcd
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    pcd.save_state({"sessions": {"ops/CC99": {"ref": "ops/CC99", "name": "cc-ops-CC99", "sid": "s1", "stage": "plan",
+                                             "state": "waiting_owner", "launched_at": T - 600, "stage_at": T - 600,
+                                             "retired": [], "path": "/x"}}})
+    pa.add("ops/CC99", "s1", "plan", text="the plan", now=T - 60)
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    (card,) = [c for c in b["cards"] if c["kind"] == "plan"]
+    assert card["ready"] is True and b["ready_total"] >= 1
