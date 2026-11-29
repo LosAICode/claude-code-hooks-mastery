@@ -27,6 +27,13 @@ def no_auto_comment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_claude(monkeypatch):
+    """CC72: a conductor session's env names the real ``claude`` (``CC_CLAUDE_BIN``, from the cron line), and
+    ``conduct`` prefers it over PATH; no test launches the real one, so the tests' fake ``claude`` on PATH wins."""
+    monkeypatch.delenv("CC_CLAUDE_BIN", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_next_cache(monkeypatch):
     """CC56: commands rewrite next.json and push owner changes; no test does unless it asks (CC_NEXT_CACHE=1)."""
     monkeypatch.setenv("CC_NEXT_CACHE", "0")
