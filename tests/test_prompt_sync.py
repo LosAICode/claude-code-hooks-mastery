@@ -340,10 +340,10 @@ def hand(sid, reason=INPUT, waited_min=45, state="waiting_on_owner", **kw):
             **kw}
 
 
-def hands(sessions, live=None, conductor=(), tail=lambda p: "Which one?", holders=(), **over):
+def hands(sessions, live=None, conductor=(), tail=lambda p: "Which one?", holders=(), unfinished=None, **over):
     held = {sid: ("ops/CC98", "The held one") for sid in holders}
     return ps.hand_cards(sessions, live or {}, set(conductor), tail, T, {**ps.config({}), **over},
-                         {"Ops-CC99-X.md": ("ops/CC99", "The thing")}, held)
+                         {"Ops-CC99-X.md": ("ops/CC99", "The thing")}, held, unfinished=unfinished)
 
 
 def lost(sid, end_reason="other", hung_min=20, **kw):
@@ -704,7 +704,7 @@ def needs(now, rows=None, **kw):
 def test_needs_carries_kind_ref_title_why_at_blocks_and_the_line_to_type():
     items, total = needs(T, titles={"ops/CC91": "Held one"})
     by = {i["kind"]: i for i in items}
-    assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do"} for i in items)
+    assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do", "answer", "where", "links", "quick", "id"} for i in items)
     plan, held, blocked = by["restart plan"], by["held"], by["blocked"]
     assert plan["blocks"] == 2 and plan["held_refs"] == ["ops/CC90", "crm/CRM3"] and plan["do"] == 'cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
     assert plan["at"] == iso((T - 3600) // 60 * 60)
@@ -748,7 +748,7 @@ def test_a_tick_puts_needs_and_card_blocks_on_the_board(sbox, tmp_path, capsys, 
     assert b["needs_total"] == len(b["needs"]) >= 1
     row = next(i for i in b["needs"] if i["ref"] == "ops/CC96")
     assert row["kind"] == "blocked" and row["why"] == "which db?" and row["blocks"] == 0
-    assert set(row) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do"}
+    assert set(row) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do", "answer", "where", "links", "quick", "id"}
     assert sync_state(tmp_path)["hash"] == ps.board_hash(b)
 
 
@@ -945,3 +945,162 @@ def test_the_hash_ignores_a_working_rows_state_tty_since_and_what_but_not_a_new_
     assert ps.board_hash(a) != ps.board_hash({**a, "working": [{**row, "stage": "on-branch"}]})
     two = {**a, "working": [row, {**row, "sid": "h2h2h2h2"}], "working_total": 2}
     assert ps.board_hash(a) != ps.board_hash(two)
+
+
+# --- CC71: answer decisions on the desk, links, honest session rows -------------------------------------------------
+
+def test_ingest_applies_each_needs_answer_once_newest_per_ref(tmp_path):
+    """A ``needs/<id>`` doc ``{ref, text, at}`` newer than ``needs_applied_at`` becomes one ``answered: <words>``
+    write, applied once, oldest first; a refused ref is a line; a later read of the same docs applies nothing."""
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 3, "at": T - 60})
+    wrote = []
+
+    def needs_answer(ref, words):
+        if ref == "ops/CC404":
+            raise LookupError("no prompt matches 'ops/CC404'")
+        wrote.append((ref, words))
+        return f"{ref}: needs_owner answered"
+
+    docs = {"ops_CC2": {"ref": "ops/CC2", "text": "yes", "at": "2026-10-30T15:58:00-04:00"},
+            "ops_CC1": {"ref": "ops/CC1", "text": "  not now\nlater  ", "at": "2026-10-30T15:57:00-04:00"},
+            "bad": {"ref": "ops/CC404", "text": "yes", "at": "2026-10-30T15:57:30-04:00"},
+            "empty": {"ref": "ops/CC5", "text": "   ", "at": "2026-10-30T15:59:00-04:00"},
+            "junk": {"text": "yes", "at": "2026-10-30T15:59:30-04:00"}}
+    ps.out_path(c, 3).write_text(json.dumps({"answers": {}, "needs": docs}))
+    msgs = ps.ingest(c, s, T, None, set(), None, None, needs_answer)
+    assert wrote == [("ops/CC1", "answered: not now later"), ("ops/CC2", "answered: yes")]
+    assert s["needs_applied_at"] == "2026-10-30T15:58:00-04:00"
+    assert any("ops/CC404" in m and "no prompt matches" in m for m in msgs)
+    s["running"] = {"n": 4, "at": T}
+    docs["ops_CC3"] = {"ref": "ops/CC3", "text": "no longer needed (owner, page)", "at": "2026-10-30T16:01:00-04:00"}
+    ps.out_path(c, 4).write_text(json.dumps({"answers": {}, "needs": docs}))
+    ps.ingest(c, s, T, None, set(), None, None, needs_answer)
+    assert wrote[2:] == [("ops/CC3", "answered: no longer needed (owner, page)")]
+
+
+def test_the_sync_is_told_to_read_the_needs_collection():
+    text = ps.instructions("https://claude.ai/artifact/P", ps.Path("/s/payload-1.json"), ps.Path("/s/out-1.json"))
+    assert "collection needs" in text and '"needs": {<doc id>: <doc body>' in text
+
+
+def test_due_reads_the_page_every_30_min_while_a_decision_is_answerable_here():
+    c = ps.config({})
+    b = {"cards": [], "start": [], "conduct": {"on": True}, "needs": [{"kind": "decision", "answer": "here"}]}
+    assert ps.due(st(polled_at=T - 1800), "h", b, T, c)[0] == "poll"
+    assert ps.due(st(polled_at=T - 1799), "h", b, T, c)[0] == "skip"
+    only_elsewhere = {**b, "needs": [{"kind": "verify", "answer": "elsewhere"}]}
+    assert ps.due(st(polled_at=T - 1800), "h", only_elsewhere, T, c)[0] == "idle"
+
+
+def test_links_are_https_only_and_lose_trailing_punctuation():
+    text = ("UX23 design gate: approve at https://claude.ai/artifact/27cCdAoGw4whhtXFAP4s7K ; or "
+            "(see https://claude.ai/artifact/GkwDjLRa3UpmVZmmtJGQtK). http://x.test/no javascript:alert(1)")
+    assert ps.links(text) == ["https://claude.ai/artifact/27cCdAoGw4whhtXFAP4s7K",
+                              "https://claude.ai/artifact/GkwDjLRa3UpmVZmmtJGQtK"]
+
+
+def test_quick_replies_only_for_a_plain_yes_question():
+    assert ps.quick("yes: apply the migration by hand") == ["yes", "not now"]
+    assert ps.quick("yes, three: (1) …") == []
+    assert ps.quick("OK the paid re-seed?") == []
+
+
+def test_where_a_row_is_answered():
+    assert ps.answer_where("decision", "yes: OK the build", []) == "here"
+    assert ps.answer_where("decision", "approve at https://claude.ai/artifact/X", ["https://claude.ai/artifact/X"]) == "artifact"
+    assert ps.answer_where("decision", "type the Turnstile secret with ! into the vault", []) == "elsewhere"
+    assert ps.answer_where("blocked", "which provider?", []) == "elsewhere"
+    assert ps.answer_where("verify", "", []) == "elsewhere"
+
+
+def test_an_ended_holder_is_lost_only_while_its_prompt_is_mid_stage():
+    """CRM25b (owner 11-29): its session ended after the handoff (prompt on-main) and still read "terminal hung up".
+    The tracker stores "other" for a deliberate close from some clients too, so the reason alone cannot tell: the
+    holder is lost only while its prompt is still running (an unfinished stage)."""
+    assert hands([lost("done-stage")], holders={"done-stage"}, unfinished=set()) == []
+    (c,) = hands([lost("mid")], holders={"mid"}, unfinished={"mid"})
+    assert c["wait"] == "lost"
+    assert hands([lost("quit", end_reason="prompt_input_exit")], holders={"quit"}, unfinished={"quit"}) == []
+    assert hands([lost("out", end_reason="logout")], holders={"out"}, unfinished={"out"}) == []
+
+
+def test_a_path_titled_session_resolves_to_its_ref_and_shows_once():
+    """L10 showed twice: once by ref, once titled with the prompt's full PATH (its tracker named no prompt_file)."""
+    by_ref = hand("a1", prompt_file="Documentation/Prompts/Ops/Pending/Ops-CC99-X.md", waited_min=50)
+    by_path = hand("b2", prompt_file=None, task="/opt/neurogenserver/Documentation/Prompts/Ops/Pending/Ops-CC99-X.md",
+                   waited_min=40)
+    (c,) = hands([by_ref, by_path])
+    assert (c["ref"], c["title"], c["sid"]) == ("ops/CC99", "The thing", "a1")
+    (c,) = hands([by_path])
+    assert (c["ref"], c["title"]) == ("ops/CC99", "The thing")
+
+
+def test_a_needs_row_says_where_it_is_answered_with_links_and_quick_replies():
+    rows = [{"kind": "decision", "ref": "ux/UX23", "rel": "d/UX-UX23.md", "status": "pending", "session": None,
+             "ask": "UX23 design gate: approve 21 layout questions at https://claude.ai/artifact/27cCdAoGw4whhtXFAP4s7K ;"
+                    " copy-only half builds meanwhile", "age_s": 60, "escalated": False},
+            {"kind": "decision", "ref": "funnels/WB5", "rel": "d/F-WB5.md", "status": "pending", "session": None,
+             "ask": "yes: apply the migration by hand", "age_s": 60, "escalated": False},
+            {"kind": "held", "ref": "ops/CC91", "rel": "d/O-CC91.md", "age_s": 60, "quote": "not yet"}]
+    items, _ = needs(T, rows)
+    by = {i["ref"]: i for i in items}
+    assert by["ux/UX23"]["answer"] == "artifact"
+    assert by["ux/UX23"]["links"] == ["https://claude.ai/artifact/27cCdAoGw4whhtXFAP4s7K"]
+    assert by["funnels/WB5"]["answer"] == "here" and by["funnels/WB5"]["quick"] == ["yes", "not now"]
+    assert by["funnels/WB5"]["id"] == "funnels_WB5"
+    assert by["ops/CC91"]["answer"] == "elsewhere" and by["ops/CC91"]["where"]
+    assert by["ops/CC91"]["do"] == 'cc unhold ops/CC91 --owner "<your words>"'  # the copy line is kept
+
+
+def test_last_deploy_words_name_where_it_stopped_and_why():
+    import command_center as cc
+
+    rec = {"id": "20261128T190049", "at": T, "units": ["web", "neurogenserver-celery", "neurogenserver-celery-beat"],
+           "result": "failed at neurogenserver-celery-beat: memory below the floor before neurogenserver-celery-beat: "
+                     "1404 MB available, needs 1500", "deployed": []}
+    got = cc.last_deploy_board(rec)
+    assert got["ok"] is False and got["id"] == "20261128T190049"
+    assert got["line"] == "last deploy stopped at celery-beat: memory 1404 MB < 1500"
+    assert got["restarted"] == ["web", "celery"]
+    assert cc.last_deploy_board({**rec, "result": "ok"})["line"] == "last deploy OK"
+    assert cc.last_deploy_board(None) is None
+
+
+def test_a_failed_last_deploy_is_a_needs_row_at_the_top_and_an_ok_one_is_not():
+    import command_center as cc
+
+    failed = {"id": "d1", "ok": False, "line": "last deploy stopped at celery-beat: memory 1404 MB < 1500",
+              "restarted": ["web", "celery"], "stopped": "celery-beat", "reason": "memory 1404 MB < 1500"}
+    row = cc.deploy_needs_row(failed)
+    assert row["kind"] == "deploy" and row["answer"] == "elsewhere" and row["do"] == "cc deploy-ready"
+    assert "celery-beat" in row["why"] and "web, celery" in row["why"] and row["at"] == ""
+    assert cc.deploy_needs_row({**failed, "ok": True}) is None and cc.deploy_needs_row(None) is None
+
+
+def test_the_hash_moves_with_a_new_deploy_record_or_proofs_count_only():
+    a = {"cards": [], "proofs_owed": 73, "last_deploy": {"id": "d1", "ok": False, "line": "x"}}
+    assert ps.board_hash(a) == ps.board_hash(dict(a))
+    assert ps.board_hash(a) != ps.board_hash({**a, "proofs_owed": 74})
+    assert ps.board_hash(a) != ps.board_hash({**a, "last_deploy": {"id": "d2", "ok": True, "line": "y"}})
+
+
+def test_a_tick_writes_a_page_answer_into_the_prompt_and_the_row_leaves_needs_you(sbox, tmp_path, capsys,
+                                                                                  monkeypatch):
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    write_prompt(sbox, "ops/Ops-CC96-Y.md", {"id": "CC96", "status": "pending", "needs_owner": '"yes: pick a tier"'})
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    row = next(i for i in b["needs"] if i["ref"] == "ops/CC96")
+    assert row["answer"] == "here" and row["quick"] == ["yes", "not now"]
+    assert "proofs_owed" in b and "last_deploy" in b and "deploy_windows" in b
+    docs = {row["id"]: {"ref": "ops/CC96", "text": "yes", "at": "2026-10-30T15:58:00-04:00"}}
+    (tmp_path / "sync" / "out-1.json").write_text(json.dumps({"answers": {}, "needs": docs}))
+    assert run("conduct") == 0
+    text = (sbox / "docs/Prompts/ops/Ops-CC96-Y.md").read_text()
+    assert re.search(r'^needs_owner: "?answered: yes"?$', text, re.M), text[:400]
+    assert sync_state(tmp_path)["needs_applied_at"] == "2026-10-30T15:58:00-04:00"
+    b = payload(tmp_path, 2)["board"]
+    assert not [i for i in b["needs"] if i["ref"] == "ops/CC96"]
+    assert b["needs_applied_at"] == "2026-10-30T15:58:00-04:00"

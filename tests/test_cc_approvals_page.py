@@ -61,7 +61,8 @@ def test_the_heading_count_and_the_gauge_are_one_number():
 
 
 def test_one_primary_approve_per_card_render_path():
-    assert SCRIPT.count('btn("approve"') == 2  # the answer row, and Send in the change box
+    # the answer row, Send in the change box, and CC71's Send in a decision row's answer box
+    assert SCRIPT.count('btn("approve"') == 3
     body = SCRIPT.split("function card(c)", 1)[1].split("\n  function ", 1)[0]
     assert body.count('btn("approve"') == 2
 
@@ -114,7 +115,7 @@ def test_the_db_names_and_write_shapes_are_unchanged(shape):
 
 
 def test_only_the_three_known_writes():
-    assert SCRIPT.count(".set(") == 3
+    assert SCRIPT.count(".set(") == 4  # answers/, starts/, control/pause and CC71's needs/
 
 
 def test_no_internal_codename_and_the_fonts_and_viewport_stay():
@@ -167,13 +168,17 @@ def test_one_ranked_list_blocks_before_age_and_no_group_headings():
     """Owner 11-28: a session holding 7 prompts sat in a last "In a terminal" group. One list: deploy window, then what
     it holds back, then the oldest; any kind (a hand card too)."""
     rank = re.search(r"const rank = \(x\) => \[(.*?)\];", SCRIPT).group(1)
-    # owner 11-28: a card answered on this page (buttons) comes before every read-only row (hand card, terminal item)
-    assert rank.index("x._card") < rank.index("x.ready") and 'x.kind !== "hand"' in rank
+    # owner 11-28: a card answered on this page (buttons) comes before every read-only row (hand card, terminal item);
+    # CC71: a decision row (answered here) and an artifact row count as answerable
+    able = re.search(r"const answerable = \(x\) => (.*?);\n", SCRIPT).group(1)
+    assert "x._card" in able and 'x.kind !== "hand"' in able and 'x.answer === "here"' in able
+    assert rank.index("answerable(x)") < rank.index("x.ready")
     assert rank.index("x.ready") < rank.index("blocks_window")  # CC68: then ready, waits on you
     assert rank.index("blocks_window") < rank.index("x.blocks)") < rank.index("x.at")
     assert "In a terminal" not in SCRIPT and "GROUPS" not in SCRIPT
     body = SCRIPT.split("function drawCards()", 1)[1].split("\n  }\n", 1)[0]
     assert 'el("h2"' not in body and "openCards()" in body and "needItems()" in body
+    assert body.count('el("h3", "divider"') == 1  # CC71: the one split, "Do elsewhere"
 
 
 def test_rows_are_compact_a_two_line_preview_and_one_row_copy_lines():
@@ -290,3 +295,41 @@ def test_working_now_reads_origin_state_tty_since_and_words_each_state():
 def test_working_now_says_how_many_more_and_where():
     assert '" more: /sessions"' in SCRIPT and "b.working_total" in SCRIPT
     assert "$(\"g-working\").textContent = (b.working || []).length;" in SCRIPT  # the gauge counts the rows shown
+
+
+# --- CC71: decisions answered here, links as buttons, proofs owed and the last deploy in the strip ----------------
+
+def test_a_decision_row_writes_a_needs_doc_with_ref_text_and_at():
+    assert re.search(r'db\.doc\("needs/" \+ [^)]*\)\.set\(\{ ref: [^,]+, text[^,]*, at: new Date\(\)\.toISOString\(\) \}\)', SCRIPT)
+    assert 'db.collection("needs").onSnapshot' in SCRIPT
+
+
+def test_a_decision_row_has_the_answer_box_quick_replies_and_no_longer_needed():
+    assert "function needAnswer(" in SCRIPT and 'n.kind === "decision"' in SCRIPT
+    assert '"No longer needed"' in SCRIPT and '"no longer needed (owner, page)"' in SCRIPT
+    assert "n.quick" in SCRIPT and 'el("textarea")' in SCRIPT.split("function needAnswer(", 1)[1]
+
+
+def test_links_are_anchors_built_through_safe_url_never_inner_html():
+    body = SCRIPT.split("function linkButton(", 1)[1].split("\n  }", 1)[0]
+    assert "safeLink(" in body and 'el("a"' in body
+    assert 'rel = "noopener noreferrer"' in body and 'target = "_blank"' in body
+    assert "innerHTML" not in SCRIPT and "insertAdjacentHTML" not in SCRIPT and "outerHTML" not in SCRIPT
+    assert '"Open the 21 questions ↗"' not in SCRIPT  # the label comes from the row, not a fixed string
+    assert "↗" in body
+
+
+def test_safe_url_links_are_https_only():
+    assert 'const safeLink = (u) => typeof u === "string" && /^https:\\/\\/[^\\s]+$/.test(u) ? u : null;' in SCRIPT
+
+
+def test_rows_answered_here_come_before_rows_done_elsewhere_and_a_failed_deploy_leads():
+    rank = SCRIPT.split("const rank = (x) => [", 1)[1].split("];", 1)[0]
+    assert rank.startswith('x.kind === "deploy" ? 0 : 1, answerable(x) ? 0 : 1')
+    assert '"Do elsewhere"' in SCRIPT
+
+
+def test_the_strip_shows_proofs_owed_and_the_last_deploy():
+    header = MARKUP.split('<header class="strip">', 1)[1].split("</header>", 1)[0]
+    assert 'id="g-proofs"' in header and 'id="g-deploy"' in header
+    assert "b.proofs_owed" in SCRIPT and "b.last_deploy" in SCRIPT

@@ -31,6 +31,12 @@ answer it: the terminal it still runs in, or ``/resume <sid>`` (to paste into Cl
 A session whose terminal hung up (SessionEnd ran with reason "other") while it still holds an open prompt is shown
 too (owner 11-28).
 
+CC71: the page answers a ``decision`` row too. Each answer is a ``needs/<id>`` doc ``{ref, text, at}``; ingest folds
+each ref to its newest doc and hands each one newer than ``needs_applied_at`` to ``needs_answer(ref, "answered:
+<words>")`` (the tick writes it with ``set``), oldest first, once. Each Needs-you row says where it is answered
+(``answer_where``: here, artifact, elsewhere), with its https ``links`` and, for a plain "yes: …" ask, ``quick``
+replies.
+
 Pure parts (``redact``, ``cards``, ``hand_cards``, ``board_hash``, ``due``, ``argv``) take plain data. ``ingest`` and
 ``launch`` take injected callables, so the tests run without ``claude``.
 """
@@ -67,6 +73,8 @@ TAIL_BYTES = 262_144  # CC63: a transcript is read from its last 256 KB only
 INPUT_WAIT = re.compile(r"waiting for your input", re.IGNORECASE)  # the Notification a turn end sends
 HUNG_UP = "other"  # SessionEnd's reason when the terminal went away (each SSH drop of 11-27 19:33-19:52 ended so)
 ORDER = {"permission": 0, "lost": 1, "input": 2}
+NORMAL_ENDS = ("prompt_input_exit", "clear", "logout")  # CC71: SessionEnd reasons of a deliberate close
+PROMPT_PATH = re.compile(r"[\w./-]*Documentation/Prompts/[\w./-]+\.md")  # CC71: a task that is a prompt's path
 WORKING_MOVES = ("state", "tty", "since", "what")  # CC69: a Working-now row's fields that move every turn
 
 
@@ -189,7 +197,8 @@ def last_text(path: str | None, tail: int = TAIL_BYTES) -> str:
 def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], conductor_sids: set[str],
                read_tail: Callable[[str | None], str], now: float, cfg: dict[str, Any],
                refs: dict[str, tuple[str, str]] | None = None, holders: dict[str, tuple[str, str]] | None = None,
-               background: dict[str, str] | None = None) -> list[dict[str, Any]]:
+               background: dict[str, str] | None = None,
+               unfinished: set[str] | None = None) -> list[dict[str, Any]]:
     """One read-only card per hand session waiting on the owner: dialog waits, then lost ones, then turn-end waits,
     each oldest first. A tracker ``waiting_on_owner`` session with a dialog wait (a permission prompt, a question)
     shows at once; a turn-end wait ("waiting for your input") only past ``hand_wait_min``. A **lost** session ended
@@ -202,11 +211,16 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
     title)}. The text is the session's last assistant text, redacted and capped at ``text_cap`` from its end. No
     field changes while the wait lasts (the page computes the age), so a waiting card does not push the board again
     each tick. CC69: a turn end while the session's own background work runs (``background``: {sid: what}) waits on
-    that work, not on the owner: no card until it ends."""
+    that work, not on the owner: no card until it ends. CC71: a holder is lost only while its prompt is mid-stage
+    (``unfinished``: the holder sids whose prompt is still running; None = every holder), never after a normal end
+    (``NORMAL_ENDS``): CRM25b's session ended with "other" after its handoff. A session that names its prompt only by
+    path (its task) gets that prompt's ref; such a card is dropped when another card already names that ref (one row
+    per prompt)."""
     out = []
     for s in sessions:
         sid, run = str(s.get("session_id") or ""), live.get(str(s.get("session_id") or ""))
-        hung = s.get("state") == "ended" and s.get("end_reason") == HUNG_UP and sid in (holders or {}) and run is None
+        hung = (s.get("state") == "ended" and s.get("end_reason") not in NORMAL_ENDS and sid in (holders or {})
+                and run is None and (unfinished is None or sid in unfinished))
         if (not sid or (s.get("state") != "waiting_on_owner" and not hung) or sid in conductor_sids
                 or str((run or {}).get("name") or "").startswith(NAME + "-")):
             continue
@@ -217,8 +231,9 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
             continue
         text = redact(read_tail(s.get("transcript_path")) or "")  # redacted before the cut: no half secret survives
         cut = len(text) > cfg["text_cap"]
-        ref, title = (holders or {})[sid] if hung else (refs or {}).get(
-            os.path.basename(str(s.get("prompt_file") or "")), (holders or {}).get(sid, ("", "")))
+        ref, title = (holders or {})[sid] if hung else session_ref(s, refs, holders)
+        by_path = not hung and ref != "" and os.path.basename(str(s.get("prompt_file") or "")) not in (refs or {}) \
+            and sid not in (holders or {})
         cwd = str(s.get("cwd") or "")
         out.append({"id": f"hand-{sid}", "kind": "hand", "wait": wait, "ref": ref, "title": title,
                     "at": s.get("last_seen") if hung else s.get("waiting_since"), "sid": sid,
@@ -227,8 +242,65 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
                     "text": text[-cfg["text_cap"]:] if cut else text, "truncated": cut, "running": run is not None,
                     "tty": (run or {}).get("tty") or None, "cwd": cwd,
                     "resume": None if run is not None else f"/resume {sid}",
-                    "adopt": None if run is not None else f"cc adopt {sid[:8]}"})  # CC65
-    return sorted(out, key=lambda c: (ORDER[c["wait"]], _epoch(c["at"])))
+                    "adopt": None if run is not None else f"cc adopt {sid[:8]}", "_by_path": by_path})  # CC65
+    named = {c["ref"].lower() for c in out if c["ref"] and not c["_by_path"]}
+    one, seen = [], set()
+    for c in sorted(out, key=lambda c: (ORDER[c["wait"]], _epoch(c["at"]))):
+        if c.pop("_by_path") and (c["ref"].lower() in named or c["ref"].lower() in seen):
+            continue
+        seen.add(c["ref"].lower())
+        one.append(c)
+    return one
+
+
+def session_ref(s: dict[str, Any], refs: dict[str, tuple[str, str]] | None,
+                holders: dict[str, tuple[str, str]] | None) -> tuple[str, str]:
+    """CC71: (ref, title) of a tracker session: by its ``prompt_file``'s name, else a prompt path in its ``task`` (L10
+    showed twice, once titled with its path), else the prompt it holds; ("", "") when none."""
+    names = [os.path.basename(str(s.get("prompt_file") or ""))]
+    names += [os.path.basename(m) for m in PROMPT_PATH.findall(str(s.get("task") or ""))]
+    for name in names:
+        if name and name in (refs or {}):
+            return (refs or {})[name]
+    return (holders or {}).get(str(s.get("session_id") or ""), ("", ""))
+
+
+# --- CC71: where a Needs-you row is answered -------------------------------------------------------------------------
+
+_LINK = re.compile(r"https://[^\s<>\"'`]+")
+_HANDS = re.compile(r"with !|\btyped? (?:it |them )?(?:with |into )|into the vault|in the vault", re.IGNORECASE)
+LINKS_CAP = 3
+NEEDS_TEXT_CAP = 300  # an answer's words in the frontmatter
+
+
+def links(text: str) -> list[str]:
+    """The https URLs in ``text`` (trailing punctuation dropped), each once, at most ``LINKS_CAP``."""
+    out = []
+    for m in _LINK.findall(str(text or "")):
+        u = m.rstrip(".,;:)]}!?")
+        if u not in out:
+            out.append(u)
+    return out[:LINKS_CAP]
+
+
+def quick(text: str) -> list[str]:
+    """Quick replies for a plain yes/no ask ("yes: …"); [] for anything else (the text box only)."""
+    return ["yes", "not now"] if re.match(r"yes:\s", str(text or ""), re.IGNORECASE) else []
+
+
+def answer_where(kind: str, text: str, urls: list[str]) -> str:
+    """here (a decision answered on the page), artifact (its text names a claude.ai artifact to answer in) or
+    elsewhere (a terminal, a key typed with ``!``, every non-decision row)."""
+    if any(u.startswith("https://claude.ai/") and "/artifact/" in u for u in urls):
+        return "artifact"
+    if kind != "decision" or _HANDS.search(str(text or "")):
+        return "elsewhere"
+    return "here"
+
+
+def needs_words(text: Any) -> str:
+    """An answer's words on one line, capped: what follows "answered: " in the frontmatter."""
+    return " ".join(str(text or "").split())[:NEEDS_TEXT_CAP]
 
 
 def fit(board: dict[str, Any]) -> dict[str, Any]:
@@ -276,7 +348,7 @@ def load_state(cfg: dict[str, Any]) -> dict[str, Any]:
         got = {}
     got = got if isinstance(got, dict) else {}
     return {"n": 0, "hash": None, "pushed_at": 0.0, "polled_at": 0.0, "running": None, "pause_applied_at": None,
-            "start_applied_at": None, "assets": {}, "last_answer_at": 0.0, **got}
+            "start_applied_at": None, "needs_applied_at": None, "assets": {}, "last_answer_at": 0.0, **got}
 
 
 def save_state(cfg: dict[str, Any], st: dict[str, Any]) -> None:
@@ -342,7 +414,8 @@ def apply_queue_op(op: str, ref: str, queue_op: Callable[[str, str], str]) -> tu
 
 def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable[[str, str, str], Any],
            open_ids: set[str], pause_off: Callable[[], Any],
-           queue_op: Callable[[str, str], str] | None = None) -> list[str]:
+           queue_op: Callable[[str, str], str] | None = None,
+           needs_answer: Callable[[str, str], str] | None = None) -> list[str]:
     """Take in the running sync's out file, if it is there; what happened, in words (``st`` is updated)."""
     run = st.get("running")
     if not run:
@@ -382,6 +455,21 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
     for at, op, ref in sorted((at, op, ref) for ref, (at, op) in newest.items() if at > done) if queue_op else []:
         msgs.append(f"{op} from the page ({at}): {apply_queue_op(op, ref, queue_op)[1]}")
         st["start_applied_at"] = at
+    needs = got.get("needs") if isinstance(got.get("needs"), dict) else {}
+    done_n = str(st.get("needs_applied_at") or "")
+    latest: dict[str, tuple[str, str]] = {}  # CC71: ref -> (at, words), the newest answer wins
+    for b in needs.values():
+        if not (isinstance(b, dict) and isinstance(b.get("ref"), str) and b["ref"] and b.get("at")):
+            continue
+        if needs_words(b.get("text")) and str(b["at"]) > latest.get(b["ref"], ("", ""))[0]:
+            latest[b["ref"]] = (str(b["at"]), needs_words(b.get("text")))
+    for at, words, ref in sorted((at, w, ref) for ref, (at, w) in latest.items() if at > done_n) if needs_answer else []:
+        try:
+            line = needs_answer(ref, "answered: " + words)
+        except (LookupError, ValueError) as e:
+            line = f"{redact(ref)[:80]} not applied: {e}"
+        msgs.append(f"answer from the page ({at}): {line}")
+        st["needs_applied_at"] = at
     for p, a in (got.get("assets") or {}).items():
         if isinstance(a, dict) and str(a.get("url") or "").startswith("/_blob/"):
             st["assets"][p] = {"id": a.get("id"), "url": a["url"]}
@@ -405,7 +493,8 @@ def due(st: dict[str, Any], h: str, board: dict[str, Any], now: float, cfg: dict
     waiting = [c for c in board["cards"] if not c.get("sent") and c.get("kind") != "hand"]  # CC63: nothing to poll for
     if not waiting:
         since = now - float(st.get("polled_at") or 0)
-        if board.get("start") and (board.get("conduct") or {}).get("on"):  # CC64: a Start press is read this often
+        answerable = any(n.get("answer") in ("here", "artifact") for n in board.get("needs") or [])  # CC71
+        if (board.get("start") or answerable) and (board.get("conduct") or {}).get("on"):  # CC64: a Start press too
             if since >= cfg["poll_slow_s"]:
                 return "poll", f"no card waits; Start on the page is read every {cfg['poll_slow_s'] // 60} min"
             left = (cfg["poll_slow_s"] - since) / 60
@@ -425,11 +514,12 @@ def instructions(url: str, payload: Path, out: Path) -> str:
             f"2) For each path in \"uploads\": upload it to that artifact as an asset (Artifact tool: publish with url, "
             f"asset: true, file_path). Note each returned id and url.\n"
             f"3) ArtifactData set the document state/board to the \"board\" object exactly as it is in the file.\n"
-            f"4) ArtifactData list the collection answers and the collection starts (every doc, _queue too), "
+            f"4) ArtifactData list the collection answers, the collection starts (every doc, _queue too) and the "
+            f"collection needs, "
             f"and get the document "
             f"control/pause.\n"
             f"5) Write {out} as JSON: {{\"answers\": {{<doc id>: <doc body>, ...}}, \"starts\": {{<doc id>: <doc body>, "
-            f"...}}, \"pause\": <control/pause body or null>, "
+            f"...}}, \"needs\": {{<doc id>: <doc body>, ...}}, \"pause\": <control/pause body or null>, "
             f"\"assets\": {{<uploaded path>: {{\"id\": <id>, \"url\": <url>}}, ...}}}}.\n"
             f"Then end your turn. If a step fails, still write {out} with what you have and an \"error\" key.")
 

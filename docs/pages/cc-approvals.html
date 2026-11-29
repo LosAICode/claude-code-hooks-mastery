@@ -101,6 +101,15 @@ article.card:has(> details.more) > .card-head { padding-right: 84px; }
 .badge.perm { background: var(--stop); color: var(--go-ink); }
 .badge.ready { background: var(--go); color: var(--go-ink); } /* CC68: it would start now but for you */
 .where { font-weight: 700; }
+/* CC71: a row answered elsewhere says where in one line; an artifact link is a button-sized link */
+.where-line { color: var(--muted); font-size: 0.85rem; }
+.links { display: flex; gap: 8px; flex-wrap: wrap; }
+a.linkbtn { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 10px; background: var(--plan); color: var(--go-ink); font-weight: 700; text-decoration: none; overflow-wrap: anywhere; }
+a.linkbtn:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.card[data-kind="deploy"] { --k: var(--stop); }
+.card[data-kind="decision"] { --k: var(--question); }
+h3.divider { margin: 8px 0 0; font: 700 0.8rem/1.2 var(--f-display); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+.gauge.bad { color: var(--stop); font-weight: 700; }
 .resume { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; min-width: 0; }
 .resume code { flex: 1 1 auto; min-width: 0; padding: 4px 10px; background: var(--bg); border-radius: 8px; font: 0.8rem/1.5 var(--f-mono); user-select: all; overflow: auto; white-space: nowrap; overflow-wrap: normal; }
 .resume button { flex: 0 0 auto; }
@@ -156,6 +165,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
       <span class="gauge"><b id="g-waiting">–</b> need you</span>
       <span class="gauge"><b id="g-blocked">–</b> blocked</span>
       <span class="gauge"><b id="g-done">–</b> done today</span>
+      <span class="gauge"><b id="g-proofs">–</b> proofs owed</span>
+      <span class="gauge" id="g-deploy">last deploy –</span>
     </p>
     <div class="pace">
       <div class="pace-bar" aria-hidden="true"><i id="pace-fill" style="width:0"></i><u id="pace-gone" style="left:0"></u><em id="pace-stop" style="left:80%"></em></div>
@@ -193,7 +204,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
         <div><strong>Done today</strong><ul id="l-done"><li class="why">none</li></ul></div>
       </div>
     </section>
-    <footer id="foot">Answers are carried to the sessions by the next sync (every 5 minutes while a card is new, then every 30). A Start is read within 30 minutes while the conductor runs.</footer>
+    <footer id="foot">Answers are carried to the sessions by the next sync (every 5 minutes while a card is new, then every 30). A Start, or an answer to a decision, is read within 30 minutes while the conductor runs.</footer>
   </div>
 </main>
 
@@ -203,7 +214,9 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const ANSWER_WORDS = { approve: "Approved", change: "Change sent", hold: "Held" };
   const STALE_MS = 35 * 60000;  // CC67: an answer, Start or Pause older than this and not picked up: the sync may be down
   const $ = (id) => document.getElementById(id);
-  let db = null, owner = false, board = null, answers = {}, pause = null, starts = {};
+  let db = null, owner = false, board = null, answers = {}, pause = null, starts = {}, needsDocs = {};
+  // CC71: a decision answered here is a needs/<id> doc; it shows as sent until the tick has applied it
+  const needSent = (n) => { const d = needsDocs[n.id]; return d && String(d.at || "") > String((board && board.needs_applied_at) || "") ? d : null; };
   const startId = (ref) => String(ref).replace(/[^A-Za-z0-9_-]/g, "_");
   // CC66: the newest press per ref (op start | cancel | remove; starts/_queue: close | open) the tick has not applied
   const pending = (id) => { const s = starts[id]; return s && String(s.at || "") > String((board && board.start_applied_at) || "") ? { ...s, op: s.op || "start" } : null; };
@@ -238,6 +251,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const ago = (iso) => { const x = span(iso); return !x ? "" : x === "under a minute" ? "just now" : x + " ago"; };
   const hhmm = (iso) => { const t = Date.parse(iso); return t ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""; };
   const safeUrl = (u) => typeof u === "string" && (u.startsWith("https://") || u.startsWith("/_blob/")) ? u : null;
+  const safeLink = (u) => typeof u === "string" && /^https:\/\/[^\s]+$/.test(u) ? u : null;
   const stalled = (c) => c.kind === "question" && /^stalled:/.test(String(c.text || ""));
 
   function list(id, rows, fmt) {
@@ -275,8 +289,10 @@ footer { color: var(--muted); font-size: 0.8rem; }
   const waitingCount = () => openCards().length + needItems().length;
   // CC68: "ready, waits on you" (it would start now but for the owner) comes next, before every other rule
   const readyCount = () => [...openCards(), ...needItems()].filter((x) => x.ready).length;
-  // owner 11-28: a card answered here (it has buttons) comes first; hand cards and terminal items are read-only
-  const rank = (x) => [x._card && x.kind !== "hand" ? 0 : 1, x.ready ? 0 : 1, x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
+  // owner 11-28: a card answered here (it has buttons) comes first; hand cards and terminal items are read-only.
+  // CC71: a decision row (answered here) or an artifact row rises with them; a failed deploy leads every row
+  const answerable = (x) => x._card ? x.kind !== "hand" : x.answer === "here" || x.answer === "artifact";
+  const rank = (x) => [x.kind === "deploy" ? 0 : 1, answerable(x) ? 0 : 1, x.ready ? 0 : 1, x.blocks_window ? 0 : 1, -(Number(x.blocks) || 0), Date.parse(x.at) || Infinity];
   const byRank = (x, y) => { const a = rank(x), b = rank(y); return a.reduce((d, v, i) => d || v - b[i], 0); };
 
   // the oldest press the sync has not picked up past STALE_MS: an answer still on its card, a Start, a Pause
@@ -286,6 +302,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
     for (const c of (board && board.cards) || []) if (answers[c.id] && !c.sent) see(answers[c.id].at, "answer");
     for (const id of Object.keys(starts)) { const p = pending(id); if (p) see(p.at, "start"); }
     if (pausePending()) see(pause.at, "pause");
+    for (const n of needItems()) { const d = needSent(n); if (d) see(d.at, "answer"); }
     return old;
   }
   const STALE_LEAD = { answer: "An answer you sent", start: "A Start you sent", pause: "The Pause you sent" };
@@ -301,6 +318,10 @@ footer { color: var(--muted); font-size: 0.8rem; }
     $("g-waiting").textContent = waitingCount();
     $("g-blocked").textContent = b.blocked_total ?? (b.blocked || []).length;
     $("g-done").textContent = b.done_total ?? (b.done_today || []).length;
+    $("g-proofs").textContent = b.proofs_owed ?? "–";  // CC71: what the status line says, at the top of the page
+    const ld = b.last_deploy, gd = $("g-deploy");
+    setText(gd, !board ? "last deploy –" : !ld ? "no deploy yet" : ld.ok ? "last deploy OK" : ld.line || "last deploy failed");
+    gd.className = ld && !ld.ok ? "gauge bad" : "gauge";
     const p = b.pace || {};
     if (typeof p.pct === "number") {
       const stop = p.stop ?? 80;
@@ -411,9 +432,75 @@ footer { color: var(--muted); font-size: 0.8rem; }
   // CC68: the conductor would start this now but for the owner
   const readyBadge = (head, x) => { if (x.ready) head.append(el("span", "badge ready", "ready, waits on you")); };
 
-  // CC67: a terminal item (cc's Needs you). It cannot be answered here: it shows the line to type, or why it waits.
+  // CC71: an https link from a row's text, as a button-sized link that opens in a new tab (built with textContent and href only)
+  function linkButton(u, label) {
+    const s = safeLink(u); if (!s) return null;
+    const a = el("a", "linkbtn", label + " ↗"); a.href = s; a.target = "_blank"; a.rel = "noopener noreferrer";
+    return a;
+  }
+  const linkLabel = (n, i) => {
+    const m = /(\d+)\s+(?:[\w-]+\s+){0,2}questions/i.exec(String(n.why || ""));
+    return (n.links || []).length > 1 ? "Open link " + (i + 1) : m ? "Open the " + m[1] + " questions" : "Open the page";
+  };
+  const nextWindow = (times) => {  // CC71: the next deploy window, from the fixed times (the board never moves with the clock)
+    const now = new Date().toTimeString().slice(0, 5), t = (times || []).slice().sort();
+    return !t.length ? "" : t.find((x) => x > now) || t[0] + " tomorrow";
+  };
+
+  async function sendNeed(n, text) {
+    if (!db || !owner || busy[n.id]) return;
+    const key = "need:" + n.kind + ":" + n.ref, after = nextKey(key);
+    busy[n.id] = true; errs[n.id] = ""; renderCards();
+    try {
+      await db.doc("needs/" + n.id).set({ ref: n.ref, text, at: new Date().toISOString() });
+      delete drafts["need:" + n.id];
+      say(`Answer sent for ${n.ref}. The next sync writes it into the prompt.`);
+      focusNext = after;
+    } catch (e) {
+      errs[n.id] = e && e.code === "permission_denied" ? "Only the page owner can answer." : "Not sent: " + (e && e.code || "error") + ". Try again.";
+      say(errs[n.id]);
+    }
+    busy[n.id] = false; renderCards();
+  }
+
+  // CC71: a decision row's controls: quick replies (a plain "yes: …" ask), Answer (the text box), No longer needed
+  function needAnswer(n, art) {
+    const d = needSent(n);
+    if (d) { art.append(el("div", "sent", `Sent “${d.text}” at ${hhmm(d.at)}. The next sync writes it into the prompt.`)); return; }
+    if (!owner) { art.append(el("div", "notice", "Only the page owner can answer.")); return; }
+    const k = "need:" + n.id;
+    const btn = (cls, text, label, sub) => { const b = keyed(el("button", cls, text), k + sub); b.type = "button"; b.setAttribute("aria-label", label); b.disabled = !!busy[n.id]; return b; };
+    if (drafts[k] != null) {
+      const box = el("div", "changebox");
+      const ta = keyed(el("textarea"), k + ":text"); ta.id = "need-" + n.id; ta.value = drafts[k]; ta.placeholder = "Your answer";
+      ta.setAttribute("aria-label", "Your answer for " + n.ref);
+      ta.addEventListener("input", () => { drafts[k] = ta.value; });
+      const row = el("div", "actions");
+      const go = btn("approve", "Send", "Send the answer for " + n.ref, ":send");
+      go.addEventListener("click", () => { if (ta.value.trim()) sendNeed(n, ta.value.trim()); else ta.focus(); });
+      const cancel = btn("hold", "Cancel", "Cancel the answer for " + n.ref, ":cancel"); cancel.disabled = false;
+      cancel.addEventListener("click", () => { delete drafts[k]; focusNext = k + ":answer"; renderCards(); });
+      row.append(go, cancel); box.append(ta, row); art.append(box);
+    } else {
+      const row = el("div", "actions");
+      for (const q of n.quick || []) {
+        const b = btn(q === "yes" ? "approve" : "change", q, q + " for " + n.ref, ":q:" + q);
+        b.addEventListener("click", () => sendNeed(n, q)); row.append(b);
+      }
+      const a = btn("change", "Answer", "Answer " + n.ref, ":answer"); a.disabled = false;
+      a.addEventListener("click", () => { drafts[k] = ""; focusNext = k + ":text"; renderCards(); });
+      const gone = btn("hold", "No longer needed", "No longer needed: " + n.ref, ":gone");
+      gone.addEventListener("click", () => sendNeed(n, "no longer needed (owner, page)"));
+      row.append(a, gone); art.append(row);
+    }
+    if (errs[n.id]) art.append(el("div", "err", errs[n.id]));
+  }
+
+  // CC67: a terminal item (cc's Needs you). CC71: each says where it is answered: a decision here (answer controls), an
+  // artifact by its link, the rest in one plain line with the line to type.
   function needCard(n) {
-    const art = el("article", "card"); art.dataset.kind = "need"; art.dataset.id = "need:" + n.kind + ":" + n.ref;
+    const art = el("article", "card"); art.dataset.kind = n.kind === "deploy" || n.kind === "decision" ? n.kind : "need";
+    art.dataset.id = "need:" + n.kind + ":" + n.ref;
     const head = el("div", "card-head");
     head.append(el("span", "badge", n.kind || "item"));
     readyBadge(head, n);
@@ -422,6 +509,11 @@ footer { color: var(--muted); font-size: 0.8rem; }
     if (n.title) art.append(el("h3", "title", n.title));
     const m = meta(n); if (m) art.append(m);
     if (n.why) art.append(el("div", "line1", n.why));
+    if (n.kind === "deploy") { const w = nextWindow(board && board.deploy_windows); art.append(el("div", "where-line", w ? "Next deploy window: " + w + "." : "No deploy windows are on: /deploy ships it.")); }
+    const ls = (n.links || []).map((u, i) => linkButton(u, linkLabel(n, i))).filter(Boolean);
+    if (ls.length) { const box = el("div", "links"); box.append(...ls); art.append(box); }
+    if (n.where) art.append(el("div", "where-line", n.where));
+    if (n.kind === "decision") needAnswer(n, art);
     if (n.do) art.append(copyRow(n.do, "Copy the line for " + (n.ref || n.kind), art.dataset.id));
     return art;
   }
@@ -524,7 +616,11 @@ footer { color: var(--muted); font-size: 0.8rem; }
         : "Waiting for the first sync from the command center. Cards show up here when a background session needs you.");
       e.id = "empty"; root.append(e);
     }
-    for (const r of rows) root.append(r._card ? card(r) : needCard(r));
+    let split = false;  // CC71: the rows answered elsewhere come under one heading, after every row answered here
+    for (const r of rows) {
+      if (!split && r.kind !== "deploy" && !answerable(r) && rows.some((x) => x.kind === "deploy" || answerable(x))) { root.append(el("h3", "divider", "Do elsewhere")); split = true; }
+      root.append(r._card ? card(r) : needCard(r));
+    }
     if (board && board.needs_total > needItems().length) root.append(el("div", "notice", `+${board.needs_total - needItems().length} more in the terminal: cc`));
     // CC67: answered or sent cards wait for the next sync folded at the bottom
     const done = answeredCards(), box = $("answered");
@@ -613,6 +709,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
     db.collection("answers").onSnapshot((q) => { answers = {}; q.docs.forEach((x) => { answers[x.id] = x.data(); }); render(); }, () => {});
     db.doc("control/pause").onSnapshot((s) => { pause = s.exists ? s.data() : null; render(); }, () => {});
     db.collection("starts").onSnapshot((q) => { starts = {}; q.docs.forEach((x) => { starts[x.id] = x.data(); }); render(); }, () => {});
+    db.collection("needs").onSnapshot((q) => { needsDocs = {}; q.docs.forEach((x) => { needsDocs[x.id] = x.data(); }); render(); }, () => {});
   })();
   setInterval(render, 60000);
 })();
