@@ -3743,9 +3743,10 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
             errors = pcd.apply(out, run, view.now, claim)
             pcd.save_state(out["state"])
-        hand = hand_board(view, scfg, out["state"])  # CC63: built whether the sync is on or not (the report lists it)
+        live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
+        hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
         if syncing:
-            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand)
+            errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand, live, bg)
     if args.json:
         print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
                           **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors,
@@ -3784,18 +3785,140 @@ def hand_live(view: View) -> dict[str, dict[str, Any]]:
     return out
 
 
-def hand_board(view: View, scfg: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
+def hand_board(view: View, scfg: dict[str, Any], state: dict[str, Any],
+               live: dict[str, dict[str, Any]] | None = None,
+               background: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """CC63: this tick's hand-session cards (``prompt_sync.hand_cards``); the conductor's own sessions (current and
     retired ids) are left out. A prompt is found by its file name, so a move to Completed/ still names it. Holders:
     the sessions an open prompt names (a hung-up one among them is lost work to resume)."""
     import prompt_sync as ps
 
-    sids = {str(x) for e in (state.get("sessions") or {}).values() for x in [e.get("sid"), *(e.get("retired") or [])]
+    refs, holders = prompt_holders(view)
+    return ps.hand_cards(view.sessions, live if live is not None else hand_live(view), conductor_sids(state),
+                         ps.last_text, view.now, scfg, refs, holders, background)
+
+
+def conductor_sids(state: dict[str, Any]) -> set[str]:
+    """The conductor's sessions, current and retired ids."""
+    return {str(x) for e in (state.get("sessions") or {}).values() for x in [e.get("sid"), *(e.get("retired") or [])]
             if x}
+
+
+def prompt_holders(view: View) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, str]]]:
+    """``(refs, holders)``: {prompt file name: (ref, title)} and {holder sid: (ref, title)}, titles redacted; shared by
+    the hand cards (CC63) and Working now (CC69)."""
+    import prompt_sync as ps
+
     refs = {Path(p.rel).name: (ref_of(p), ps.redact(p.title or p.name)) for p in view.prompts}
     holders = {str(p.meta["session_id"]): (ref_of(p), ps.redact(p.title or p.name)) for p in view.prompts
                if p.meta.get("session_id") and str(p.meta.get("status") or p.status) not in HOLDERLESS}
-    return ps.hand_cards(view.sessions, hand_live(view), sids, ps.last_text, view.now, scfg, refs, holders)
+    return refs, holders
+
+
+BG_WHAT = (("sandbox tests", re.compile(r"run_sandboxed_tests|affected_tests\.py.*--sbx|--sbx\b")),
+           ("tests", re.compile(r"run_tests\.py|affected_tests\.py|pytest")))
+TASK_OUTPUT = re.compile(r"/tasks/[^/]+\.output$")
+WORKING_CAP = 20
+
+
+def background_what(cmd: str) -> str:
+    """CC69: what a background command runs, in fixed words only (a command line is never shown: it may hold a
+    secret)."""
+    return next((w for w, rx in BG_WHAT if rx.search(cmd)), "a shell command")
+
+
+def background_work(view: View) -> dict[str, str]:
+    """CC69 (owner 11-29): {sid: what} for each session whose own background work runs, so a turn end that waits on it
+    is not "waits for you". A ``run_in_background`` Bash command is a child of the session's process whose stdout is
+    one of the session's ``tasks/*.output`` files (a foreground command writes to a pipe); a subagent is an open agent
+    in the tracker (``session_tracker.open_agents``, CC10)."""
+    import session_tracker as st
+
+    recs = {str(d["pid"]): str(d["sessionId"]) for d in view.claude_sessions if d.get("pid") and d.get("sessionId")}
+    out: dict[str, str] = {}
+    if recs:
+        try:
+            r = subprocess.run(["ps", "-ww", "-o", "pid=,ppid=,args=", "--ppid", ",".join(recs)], capture_output=True,
+                               text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            r = None
+        for line in (r.stdout if r else "").splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3 or parts[1] not in recs:
+                continue
+            try:
+                fd1 = os.readlink(f"/proc/{parts[0]}/fd/1")
+            except OSError:
+                continue
+            if TASK_OUTPUT.search(fd1):
+                sid, what = recs[parts[1]], background_what(parts[2])
+                out[sid] = what if out.get(sid) in (None, "a shell command") else out[sid]
+    for s in view.sessions:
+        sid = str(s.get("session_id") or "")
+        if sid and sid not in out and s.get("state") != "ended" and st.open_agents(s):
+            out[sid] = "a background agent"
+    return out
+
+
+def working_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_sessions: list[dict[str, Any]],
+                 live: dict[str, dict[str, Any]], holders: dict[str, tuple[str, str]], now: float,
+                 refs: dict[str, tuple[str, str]] | None = None,
+                 stages: dict[str, tuple[str, str]] | None = None,
+                 background: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """CC69: Working now, every live session: the conductor's first (by ref, as before), then the hand sessions that
+    hold a prompt (by ref), then the live ones that hold none (oldest first, with their redacted task). A hand session
+    is a tracker session in ``live`` that has not ended, is not the conductor's (current or retired id) and is not a
+    ``cc-sync-*`` one (the sync session is live while it pushes: listed, each sync would launch the next). ``stages``:
+    {ref: (status, updated)}. ``state``: working, waiting_owner (a turn end), permission (a dialog), idle, or
+    background (a turn end while the session's own background work runs, ``background``: {sid: what}). ``since``:
+    the stage's start (the page shows the time in stage). ``state``, ``tty``, ``since`` and ``what`` move every turn:
+    ``prompt_sync.board_hash`` leaves them out."""
+    import prompt_sync as ps
+
+    bg = background or {}
+    conductor = {str(x) for e in conductor_sessions.values() for x in [e.get("sid"), *(e.get("retired") or [])] if x}
+    out = []
+    for ref, e in sorted(conductor_sessions.items()):
+        sid = str(e.get("sid") or "")
+        state = "background" if e.get("state") == "waiting_owner" and sid in bg else e.get("state")
+        at = e.get("stage_at")
+        out.append({"origin": "conductor", "ref": ref, "title": "", "stage": e.get("stage"), "state": state,
+                    "tty": (live.get(sid) or {}).get("tty") or None,
+                    "since": _iso(float(at)) if isinstance(at, (int, float)) else "", "sid": sid[:8],
+                    "what": bg.get(sid, "") if state == "background" else ""})
+    held, free = [], []
+    for s in tracker_sessions:
+        sid = str(s.get("session_id") or "")
+        run = live.get(sid)
+        if (not sid or run is None or s.get("state") == "ended" or sid in conductor
+                or str(run.get("name") or "").startswith(ps.NAME + "-")):
+            continue
+        ref, title = holders.get(sid) or (refs or {}).get(os.path.basename(str(s.get("prompt_file") or "")), ("", ""))
+        reason = " ".join(str(s.get("waiting_reason") or "").split())
+        tstate = s.get("state")
+        if tstate == "waiting_on_owner" and reason and not ps.INPUT_WAIT.search(reason):
+            state = "permission"
+        elif tstate in ("waiting_on_owner", "idle") and sid in bg:
+            state = "background"
+        else:
+            state = {"waiting_on_owner": "waiting_owner", "idle": "idle"}.get(str(tstate), "working")
+        stage, updated = (stages or {}).get(ref, ("", "")) if ref else ("", "")
+        row = {"origin": "hand", "ref": ref, "title": title, "stage": stage, "state": state,
+               "tty": run.get("tty") or None, "since": updated or str(s.get("started") or ""), "sid": sid[:8],
+               "what": bg.get(sid, "") if state == "background" else ""}
+        if ref:
+            held.append(row)
+        else:
+            row["task"] = ps.redact(" ".join(str(s.get("task") or "").split()))[:120]
+            free.append(row)
+    held.sort(key=lambda r: r["ref"])
+    free.sort(key=lambda r: r["since"])
+    return out + held + free
+
+
+def working_board(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """CC69: Working now as the board carries it: at most ``WORKING_CAP`` rows and the uncapped count."""
+    return {"working": rows[:WORKING_CAP], "working_total": len(rows)}
 
 
 def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
@@ -3817,10 +3940,12 @@ def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
 
 
 def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
-               out: dict[str, Any], on: bool, hand: list[dict[str, Any]] | None = None
+               out: dict[str, Any], on: bool, hand: list[dict[str, Any]] | None = None,
+               live: dict[str, dict[str, Any]] | None = None, background: dict[str, str] | None = None
                ) -> tuple[dict[str, Any], list[str]]:
     """CC61: the approval page's board (strip + cards) and the screenshots still to upload. CC63: the hand-session
-    cards go after the ask cards."""
+    cards go after the ask cards. CC69: Working now lists every live session (``working_rows``); ``conduct.working``
+    and ``conduct.waiting`` still count only the conductor's (they feed the cap)."""
     import prompt_asks as pa
     import prompt_sync as ps
     import usage_cache as uc
@@ -3843,6 +3968,14 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in by_ref.items() if p.status == "blocked"]
     done = [item(r, status=p.status) for r, p in by_ref.items() if p.status in ("on-main", "deployed", "done")
             and str(p.meta.get("updated") or "").startswith(today)]
+    refs, holders = prompt_holders(view)
+    stages = {r: (str(p.status or ""), str(p.meta.get("updated") or "")) for r, p in by_ref.items()}
+    live = hand_live(view) if live is None else live
+    background = background_work(view) if background is None else background
+    working = working_rows(out["state"].get("sessions", {}), view.sessions, live, holders, view.now, refs, stages,
+                           background)
+    for w in working:  # a conductor row's title, as before
+        w["title"] = w["title"] or titles.get(w["ref"], "")
     rows = [{"ref": r, "stage": e.get("stage"), "state": e.get("state")}  # after this tick's launches
             for r, e in sorted(out["state"].get("sessions", {}).items())]
     board = {
@@ -3852,7 +3985,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
                     "mode": out.get("mode", "fixed"), "cap_max": c["cap_max"],
                     "mem_gb": None if inp.get("mem_gb") is None else round(inp["mem_gb"], 1)},
         "pace": {"pct": summ.get("pct"), "stop": c["pace_stop_pct"], "week_gone": summ.get("week_gone_pct")},
-        "working": [item(r["ref"], stage=r["stage"], state=r["state"]) for r in rows],
+        **working_board(working),
         "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
                  for r in out["next"][:5]],
         "blocked": blocked[:10], "blocked_total": len(blocked),
@@ -3874,7 +4007,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         refs = held.get(str(card.get("ref") or "").lower(), []) if card.get("ref") else []
         card["blocks"], card["held_refs"] = len(refs), refs[:HELD_REFS_CAP]
     board["needs"], board["needs_total"] = needs_items(
-        needs_you_rows(view), view.now, held, {str(h.get("sid") or "") for h in hand or []},
+        needs_you_rows(view), view.now, held, {str(h.get("sid") or "") for h in hand or []}
+        | set(background),  # CC69: a turn end that waits on its own background work asks the owner nothing
         str((view.spec or {}).get("repo") or "."), titles,
         {str(h["ref"]).lower() for h in hand or [] if h.get("ref")})
     mark_ready(board, out, held, titles)
@@ -3938,12 +4072,13 @@ def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[
 
 def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
                  out: dict[str, Any], on: bool, dry: bool, sync: dict[str, Any],
-                 hand: list[dict[str, Any]] | None = None) -> list[str]:
+                 hand: list[dict[str, Any]] | None = None, live: dict[str, dict[str, Any]] | None = None,
+                 background: dict[str, str] | None = None) -> list[str]:
     """CC61 step 3: rebuild the board, then push/poll when due (``prompt_sync.due``); failures in words."""
     import prompt_conduct as pcd
     import prompt_sync as ps
 
-    board, uploads = sync_board(view, c, scfg, sst, inp, out, on, hand)
+    board, uploads = sync_board(view, c, scfg, sst, inp, out, on, hand, live, background)
     h = ps.board_hash(board)
     what, why = ps.due(sst, h, board, view.now, scfg)
     sync.update(what=what, why=why, cards=len(board["cards"]), uploads=len(uploads), n=sst.get("n"))
