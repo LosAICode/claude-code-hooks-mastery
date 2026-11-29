@@ -194,6 +194,35 @@ def test_answer_to_closed_ask_recorded_not_applied(tmp_path):
     assert (tmp_path / "inbox" / "a.done").exists()
 
 
+def test_auto_approve_inbox_kind_calls_the_same_setter(cbox, tmp_path, capsys, monkeypatch):
+    """CC77: an ``auto_approve`` press on|off goes through ``set_auto_approve_plans``, the setter ``cc conduct
+    auto-approve`` calls; any other text is malformed."""
+    import command_center as cc
+
+    got, calls, r = [], [], Rec()
+    pure = tmp_path / "pure"
+    press(pure, "b1", "auto_approve", text="on")
+    pdesk.take_in(pure, T, set(), r.answer, r.pause_off, r.queue_op, r.known, auto_approve=got.append)
+    assert got == [True] and results(pure)[-1]["text"] == "auto-approve plans: ON"
+    press(pure, "b2", "auto_approve", text="yes")
+    pdesk.take_in(pure, T, set(), r.answer, r.pause_off, r.queue_op, r.known, auto_approve=got.append)
+    assert got == [True] and "auto_approve text must be on or off" in results(pure)[-1]["text"]
+    real = cc.set_auto_approve_plans
+    monkeypatch.setattr(cc, "set_auto_approve_plans", lambda on: calls.append(on) or real(on))
+    desk = tmp_path / "desk"
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"].update(cap=0, desk={"enabled": True, "dir": str(desk)})
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    press(desk, "d1", "auto_approve", text="on")
+    assert run("conduct") == 0
+    assert calls == [True] and "auto-approve plans ON" in capsys.readouterr().out
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["auto_approve_plans"] is True
+    press(desk, "d2", "auto_approve", text="off")
+    assert run("conduct") == 0
+    assert calls == [True, False]
+    assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["auto_approve_plans"] is False
+
+
 def test_pause_press_turns_the_conductor_off(tmp_path):
     r = Rec()
     press(tmp_path, "p", "pause")
