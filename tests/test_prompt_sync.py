@@ -889,3 +889,17 @@ def test_board_words_drop_the_memory_numbers_so_a_hovering_floor_never_pushes():
     assert cc.calm_words("memory below floor: 2.2 GB < 2.5 GB") == cc.calm_words("memory below floor: 2.4 GB < 2.5 GB")
     assert cc.calm_words("MemAvailable 1.20 GB < 1.5 GB") == "MemAvailable low"
     assert cc.calm_words("pace 91% of the week >= 90%: none start") == "pace >= 90%: none start"
+
+
+# --- CC69: every live session in Working now ------------------------------------------------------------------------
+
+def test_the_hash_ignores_a_working_rows_state_tty_since_and_what_but_not_a_new_row_or_stage():
+    row = {"origin": "hand", "ref": "ops/CC99", "title": "X", "stage": "running", "state": "working", "tty": "pts/9",
+           "since": "2026-11-29T08:00:00+00:00", "sid": "h1h1h1h1", "what": ""}
+    a = {"cards": [], "working": [row], "working_total": 1}
+    flipped = {**a, "working": [{**row, "state": "background", "what": "sandbox tests", "tty": None,
+                                 "since": "2026-11-29T08:30:00+00:00"}]}
+    assert ps.board_hash(a) == ps.board_hash(flipped)  # a turn flip launches no billed sync
+    assert ps.board_hash(a) != ps.board_hash({**a, "working": [{**row, "stage": "on-branch"}]})
+    two = {**a, "working": [row, {**row, "sid": "h2h2h2h2"}], "working_total": 2}
+    assert ps.board_hash(a) != ps.board_hash(two)

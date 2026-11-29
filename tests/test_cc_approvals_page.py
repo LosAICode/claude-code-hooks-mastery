@@ -273,3 +273,19 @@ def test_ready_rows_get_the_badge_and_the_heading_counts_them():
 def test_the_open_auto_queue_says_a_start_oks_a_paid_prompt():
     assert '(b.conduct || {}).mode === "auto"' in SCRIPT
     assert "A prompt that costs credits starts only when you press Start." in SCRIPT
+
+
+# --- CC69: every live session in Working now -------------------------------------------------------------------------
+
+def test_working_now_reads_origin_state_tty_since_and_words_each_state():
+    body = fn_body("workingRow")
+    for field in ("r.origin", "r.state", "r.tty", "r.since", "r.what", "r.task"):
+        assert field in body, field
+    for words in ('"waiting on you"', '"needs permission"', '"background"', '" in stage"', '"on "', '"background session"'):
+        assert words in SCRIPT, words
+    assert 'list("l-working", b.working, workingRow)' in SCRIPT
+
+
+def test_working_now_says_how_many_more_and_where():
+    assert '" more: /sessions"' in SCRIPT and "b.working_total" in SCRIPT
+    assert "$(\"g-working\").textContent = (b.working || []).length;" in SCRIPT  # the gauge counts the rows shown
