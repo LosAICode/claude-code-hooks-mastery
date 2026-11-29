@@ -30,9 +30,10 @@ def test_the_change_box_keeps_its_id():
     assert 'ta.id = "change-" + c.id' in SCRIPT
 
 
-def test_needs_you_comes_right_after_the_title_and_its_stats_before_starts_and_pipeline():
+def test_start_next_comes_right_after_the_title_and_its_stats_then_needs_you_and_pipeline():
+    # Owner 11-28 (CC68): a long Needs you list buried Start next, so Start next sits above it.
     needs = pos('<section id="needs"')
-    assert pos("<h1") < pos('id="g-working"') < pos('id="pace-text"') < needs < pos('id="start-sec"') < pos('id="l-working"') < pos('id="foot"')
+    assert pos("<h1") < pos('id="g-working"') < pos('id="pace-text"') < pos('id="start-sec"') < needs < pos('id="l-working"') < pos('id="foot"')
     assert needs < pos('id="stale"') < pos('id="groups"') < pos('id="notice"')
 
 
