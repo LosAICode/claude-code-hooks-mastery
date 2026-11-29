@@ -167,7 +167,9 @@ def test_one_ranked_list_blocks_before_age_and_no_group_headings():
     """Owner 11-28: a session holding 7 prompts sat in a last "In a terminal" group. One list: deploy window, then what
     it holds back, then the oldest; any kind (a hand card too)."""
     rank = re.search(r"const rank = \(x\) => \[(.*?)\];", SCRIPT).group(1)
-    assert rank.index("x.ready") < rank.index("blocks_window")  # CC68: ready, waits on you comes first of all
+    # owner 11-28: a card answered on this page (buttons) comes before every read-only row (hand card, terminal item)
+    assert rank.index("x._card") < rank.index("x.ready") and 'x.kind !== "hand"' in rank
+    assert rank.index("x.ready") < rank.index("blocks_window")  # CC68: then ready, waits on you
     assert rank.index("blocks_window") < rank.index("x.blocks)") < rank.index("x.at")
     assert "In a terminal" not in SCRIPT and "GROUPS" not in SCRIPT
     body = SCRIPT.split("function drawCards()", 1)[1].split("\n  }\n", 1)[0]
