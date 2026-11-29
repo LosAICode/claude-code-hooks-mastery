@@ -618,7 +618,10 @@ def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str
                 else held.get(str(r["ref"]).lower(), []))
         n = int(r.get("n") or 0) if r["kind"] == "restart plan" else len(refs)
         out.append({"kind": r["kind"], "ref": str(r["ref"]), "title": (titles or {}).get(str(r["ref"]), ""),
-                    "why": ps.redact(cc_render.legacy_item(r)["detail"])[:200], "at": at, "blocks": n,
+                    # no age in the words (a deploy request's "30m ago" changed the hash each tick: a billed sync);
+                    # the page shows "waited X" from `at`
+                    "why": ps.redact(cc_render.legacy_item({**r, "age_s": None})["detail"])[:200], "at": at,
+                    "blocks": n,
                     "held_refs": refs[:HELD_REFS_CAP], "do": ps.redact(_needs_do(r, repo))})
     return out[:NEEDS_CAP], len(out)
 
