@@ -811,3 +811,30 @@ def test_needs_keeps_the_20_that_hold_back_the_most_before_the_cap():
     later = [{**r, "age_s": r["age_s"] + 3600 if r["age_s"] is not None else None} for r in rows]
     b, _ = cc.needs_items(later, T + 3600, held, set(), "/opt/h")
     assert ps.board_hash({"cards": [], "needs": items}) == ps.board_hash({"cards": [], "needs": b})
+
+
+def test_a_hand_card_and_a_needs_row_for_the_same_ref_show_once_as_the_hand_card(sbox, tmp_path, capsys,
+                                                                                    monkeypatch):
+    """Round 7: the hand card's resume line leads to the session that asks it: a needs row with the same ref (any case,
+    any kind but a restart plan, whose ref is a list) is dropped; needs_total counts after the drop."""
+    import command_center as cc
+
+    monkeypatch.setenv("CLAUDE_SESSIONS_DIR", str(tmp_path / "no-sessions"))
+    sid = "cdcd3434-0000-4000-8000-000000000009"
+    hand = {"id": f"hand-{sid}", "kind": "hand", "wait": "turn", "ref": "engine/R20", "title": "R20", "sid": sid,
+            "running": False, "resume": f"/resume {sid}", "text": "", "at": iso(T - 600), "name": "cdcd3434",
+            "task": "", "reason": "", "truncated": False, "tty": None, "cwd": ""}
+    monkeypatch.setattr(cc, "hand_board", lambda *a, **k: [hand])
+    plan = {**needs_rows(T)[0], "ref": "engine/R20, ops/CC90"}  # its ref is a list: it stays
+    rows = [{"kind": "decision", "ref": "Engine/R20", "rel": "docs/Prompts/engine/Engine-R20-X.md",
+             "status": "pending", "ask": "decision: which way?", "session": "other-session", "age_s": 600,
+             "escalated": False},
+            plan,
+            {"kind": "owner-todo", "ref": "ops/OT-x", "rel": "docs/Prompts/ops/Ops-OT-x.md", "reason": "add a key",
+             "parent": None, "session": None, "age_s": 60}]
+    monkeypatch.setattr(cc, "needs_you_rows", lambda view, rows_=None: rows)
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    assert [c["ref"] for c in b["cards"] if c["kind"] == "hand"] == ["engine/R20"]
+    assert [i["kind"] for i in b["needs"] if i["ref"].lower() == "engine/r20"] == []
+    assert {i["kind"] for i in b["needs"]} == {"restart plan", "owner-todo"} and b["needs_total"] == 2
