@@ -735,3 +735,37 @@ def test_held_counts_follow_overlaps_and_waits_transitively(tmp_path, monkeypatc
     got = cc.held_counts(view, {})
     assert got["sec/X1"] == 3 and got["bi/Y1"] == 2 and got["bi/Z1"] == 1 and "bi/W1" not in got
     assert cc.held_refs(view, {})["sec/X1"] == ["bi/Y1", "bi/W1", "bi/Z1"]  # nearest first, W1 once
+
+
+def every_kind_rows():
+    """One row of every kind ``needs_you_rows`` makes (a decision with and without ``escalated``)."""
+    return [
+        {"kind": "verify", "ref": "main", "rel": None, "age_s": None, "summary": "3 modules changed since /verify"},
+        *needs_rows(T)[:1],
+        {"kind": "deploy request", "ref": "ops/CC80", "rel": None, "age_s": 1800, "id": "r80", "session": "aaaa1111",
+         "note": "web x3, 0 cr", "verify": "PASS", "proof_cost": 0},
+        {"kind": "stale request", "ref": "ops/CC81", "rel": None, "age_s": 200000, "id": "r81",
+         "stale": "stale: answered 2026-11-25, never run", "verify": None, "proof_cost": None},
+        {"kind": "waiting", "ref": "ops/CC82", "rel": None, "age_s": 900, "session": "bbbb2222",
+         "waiting_on": None, "last_tool": "Bash: pytest"},
+        {"kind": "decision", "ref": "ops/CC83", "rel": "docs/Prompts/ops/Ops-CC83-X.md", "status": "pending",
+         "ask": "decision: A or B", "session": None, "age_s": 3600, "escalated": False},
+        {"kind": "decision", "ref": "ops/CC84", "rel": "docs/Prompts/ops/Ops-CC84-X.md", "status": "on-main",
+         "ask": "decision: keep it?", "session": "cccc3333", "age_s": 700000, "escalated": True},
+        *needs_rows(T)[1:3],
+        {"kind": "owner-todo", "ref": "ops/OT-x", "rel": "docs/Prompts/ops/Ops-OT-x.md", "reason": "add a key",
+         "parent": "x/C9", "session": None, "age_s": 5000},
+        needs_rows(T)[5],
+    ]
+
+
+def test_an_unchanged_board_hashes_the_same_an_hour_later_for_every_needs_kind():
+    """Round 3: a `why` with an age in it ("… 30 min ago …") changed the hash each tick: a billed sync every */2."""
+    rows = every_kind_rows()
+    later = [{**r, "age_s": r["age_s"] + 3600 if r.get("age_s") is not None else None} for r in rows]
+    a, _ = needs(T, rows, hand_sids=set())
+    b, _ = needs(T + 3600, later, hand_sids=set())
+    assert {i["kind"] for i in a} == {"verify", "restart plan", "deploy request", "stale request", "waiting",
+                                      "decision", "held", "blocked", "owner-todo", "memory"}
+    assert [i["why"] for i in a] == [i["why"] for i in b]
+    assert ps.board_hash({"cards": [], "needs": a}) == ps.board_hash({"cards": [], "needs": b})
