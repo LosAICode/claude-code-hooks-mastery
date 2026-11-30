@@ -99,6 +99,7 @@
       "Bash(*command_center.py proofs*--legacy*--close*)",
       "Bash(*command_center.py proofs*--close*--legacy*)",
       "Bash(*command_center.py park*--archive*)",
+      "Bash(*command_center.py adopt*--force*)",
       "Bash(*systemctl restart*)",
       "Bash(*systemctl try-restart*)",
       "Bash(*systemctl reload*)",
