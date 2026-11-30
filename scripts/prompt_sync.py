@@ -492,6 +492,16 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
     return msgs
 
 
+def timed_out(st: dict[str, Any]) -> str:
+    """CC83: the running sync never wrote its out file: forget it and clear the hash, so ``due`` pushes its board
+    again next tick (like CC82's ``board_set: false``); the message, in words. The caller stops the session."""
+    n = int((st.get("running") or {}).get("n") or 0)
+    st["hash"] = None
+    st["board_error"] = {"n": n, "error": "timed out"}
+    st["running"] = None
+    return f"sync {n}: timed out: pushed again next tick"
+
+
 # --- due + launch -------------------------------------------------------------------------------------------------
 
 def due(st: dict[str, Any], h: str, board: dict[str, Any], now: float, cfg: dict[str, Any]) -> tuple[str, str]:
