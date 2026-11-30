@@ -4642,7 +4642,8 @@ def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[
     board, uploads = built or sync_board(view, c, scfg, sst, inp, out, on, hand, live, background)
     h = ps.board_hash(board)
     what, why = ps.due(sst, h, board, view.now, scfg)
-    sync.update(what=what, why=why, cards=len(board["cards"]), uploads=len(uploads), n=sst.get("n"))
+    sync.update(what=what, why=why, cards=len(board["cards"]), uploads=len(uploads), n=sst.get("n"),
+                board_error=sst.get("board_error"))  # CC82
     if dry:
         return []
 
@@ -4694,6 +4695,8 @@ def sync_line(sync: dict[str, Any]) -> str:
     head = f"Sync · {sync['what']}: {sync['why']} · {sync.get('cards', 0)} card(s)"
     if sync.get("started"):
         head += f" · sync {sync['started']} started"
+    if sync.get("board_error"):  # CC82: the newest sync did not set the board
+        head += f"\n  last push failed: sync {sync['board_error']['n']}: {sync['board_error']['error']}"
     return "\n".join([head] + [f"  {m}" for m in sync.get("msgs") or []])
 
 

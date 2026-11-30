@@ -169,7 +169,7 @@ def test_the_sync_session_runs_hooks_off_in_dontask_with_only_the_page_tools(tmp
     assert a[a.index("--allowedTools") + 1] == f"ArtifactData,Artifact,Read({d}/**),Edit({d}/**)"
     assert a[-2:] == ["--", "do it"]  # the variadic --allowedTools would eat a prompt without "--"
     assert "Bash" not in " ".join(a)
-    text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.out_path(c, 3))
+    text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.board_path(c, 3), ps.out_path(c, 3))
     assert "Never publish" in text and "state/board" in text and "answers" in text and "control/pause" in text
     assert "collection starts" in text and '"starts"' in text  # CC64
 
@@ -565,13 +565,15 @@ def test_launch_keeps_only_the_newest_sync_files(tmp_path):
     d.mkdir()
     for k in (1, 2, 250):
         (d / f"payload-{k}.json").write_text("{}")
+        (d / f"board-{k}.json").write_text("{}")
         (d / f"out-{k}.done").write_text("{}")
     (d / "sync.json").write_text("{}")
     (d / "notes.txt").write_text("mine")
     s = st(n=250)
     assert ps.launch(c, s, {"cards": []}, [], "h", "push", T, "claude", lambda a: (0, "")) is None
     left = sorted(f.name for f in d.iterdir())
-    assert left == ["notes.txt", "out-250.done", "payload-250.json", "payload-251.json", "sync.json"]
+    assert left == ["board-250.json", "board-251.json", "notes.txt", "out-250.done", "payload-250.json",
+                    "payload-251.json", "sync.json"]
     assert s["running"]["n"] == 251 and s["hash"] == "h" and s["pushed_at"] == T
 
 
@@ -981,7 +983,8 @@ def test_ingest_applies_each_needs_answer_once_newest_per_ref(tmp_path):
 
 
 def test_the_sync_is_told_to_read_the_needs_collection():
-    text = ps.instructions("https://claude.ai/artifact/P", ps.Path("/s/payload-1.json"), ps.Path("/s/out-1.json"))
+    text = ps.instructions("https://claude.ai/artifact/P", ps.Path("/s/payload-1.json"), ps.Path("/s/board-1.json"),
+                           ps.Path("/s/out-1.json"))
     assert "collection needs" in text and '"needs": {<doc id>: <doc body>' in text
 
 
@@ -1142,3 +1145,63 @@ def test_a_stuck_prompt_shows_on_the_board_and_an_adopt_press_launches_it_land_o
     assert "land and prove it, rebuild nothing" in (tmp_path / "state" / "claude-argv").read_text()  # its 2nd line
     e = conductor_state(tmp_path)["sessions"]["ops/CC97"]
     assert e["adopted"] is True and conductor_state(tmp_path)["adopt"] == []
+
+
+# --- CC82: the board push needs no Bash, and a failed push is retried --------------------------------------------
+
+def test_launch_writes_the_board_alone_to_its_own_file(tmp_path):
+    c = cfg(tmp_path)
+    b = {"cards": [{"id": "a1", "text": "x" * 70000}], "start": []}
+    seen = []
+    assert ps.launch(c, st(n=6), b, ["/x/a.png"], "h", "push", T, "claude", lambda a: (seen.append(a), (0, ""))[1]) is None
+    assert json.loads(ps.board_path(c, 7).read_text()) == b
+    assert json.loads(ps.payload_path(c, 7).read_text())["uploads"] == ["/x/a.png"]
+    assert str(ps.board_path(c, 7)) in seen[0][-1]
+
+
+def test_step_3_sets_the_board_from_its_file_and_never_asks_for_bash(tmp_path):
+    c = cfg(tmp_path)
+    text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.board_path(c, 3), ps.out_path(c, 3))
+    step3 = next(line for line in text.splitlines() if line.startswith("3)"))
+    assert f"file_path {ps.board_path(c, 3)}" in step3 and "state" in step3 and "board" in step3
+    assert not re.search(r"bash|extract|retyp", text, re.I)
+    assert '"board_set"' in text
+
+
+@pytest.mark.parametrize("out", [
+    {"board_set": False, "error": "step 3 failed: the set was refused"},
+    {"error": "step 3 not done: state/board was NOT set. Bash is denied in this session"},
+])
+def test_a_failed_board_write_is_pushed_again_next_tick_and_said(tmp_path, out):
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 9, "at": T - 60})
+    got, started = [], []
+    ps.out_path(c, 9).write_text(json.dumps({
+        "answers": {"a1": {"kind": "approve", "text": ""}},
+        "starts": {"_queue": {"ref": "ops/CC5", "at": "2026-10-30T15:59:00-04:00"}}, **out}))
+    msgs = ps.ingest(c, s, T, lambda *a: got.append(a), {"a1"}, None, lambda op, ref: started.append(ref) or "ok")
+    assert got == [("a1", "", "approve")] and started == ["ops/CC5"]  # the page's presses still count
+    assert s["hash"] is None and ps.due(s, "h", board(), T, c)[0] == "push"
+    assert f"sync 9: board not set: {out['error'][:120]}: pushed again next tick" in msgs
+    assert s["board_error"] == {"n": 9, "error": out["error"][:120]}
+
+
+def test_a_clean_sync_keeps_the_hash_and_clears_a_past_failure(tmp_path):
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 10, "at": T - 60}, board_error={"n": 9, "error": "x"})
+    ps.out_path(c, 10).write_text(json.dumps({"answers": {}, "board_set": True}))
+    assert ps.ingest(c, s, T, None, set(), None) == []
+    assert s["hash"] == "h" and s["board_error"] is None and ps.due(s, "h", board(), T, c)[0] != "push"
+    s["running"] = {"n": 11, "at": T - 60}
+    ps.out_path(c, 11).write_text(json.dumps({"answers": {}, "error": "upload of /x/a.png failed"}))
+    assert ps.ingest(c, s, T, None, set(), None) == [] and s["hash"] == "h"  # not a board error
+
+
+def test_the_sync_line_shows_the_last_failed_push():
+    import command_center as cc
+    line = cc.sync_line({"enabled": True, "what": "push", "why": "the board changed", "cards": 2,
+                         "board_error": {"n": 9, "error": "set refused"}})
+    assert "last push failed: sync 9: set refused" in line
+    assert "last push failed" not in cc.sync_line({"enabled": True, "what": "idle", "why": "x", "board_error": None})
