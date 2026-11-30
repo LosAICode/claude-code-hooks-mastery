@@ -8,15 +8,17 @@ are refused. The folder must sit outside ``~/.claude``: Claude Code refuses writ
 
 The tick (``command_center.py conduct``) runs it in three steps:
 
-1. ``ingest``: a finished sync left ``out-<n>.json``, which holds the page's ``answers/*``, ``control/pause`` and
-   the uploaded assets. Each answer to an ask that is still open becomes ``prompt_asks.answer`` (so the conductor
-   resumes the session in the same tick). A pause newer than the last one applied turns the conductor off. The file
-   is renamed ``.done``, so each one is taken in exactly once. CC64: each ``starts/<id>`` doc (``{ref, at}``, one per
-   Start pressed on the page) newer than ``start_applied_at`` puts its prompt in the conductor's queue. CC66: a doc
-   carries ``op``: ``start`` (the default), ``cancel`` or ``remove`` (take the ref out; the last one out CLOSES the
-   queue, ``only = ["none"]``, never opens it), and ``starts/_queue`` ``{ref: "_queue", at, op: close|open}``. A
-   press rewrites its ref's doc, and ingest folds each ref to its newest ``at``, so Start then Cancel before a sync
-   is never queued. One ordered stream: every op shares the ``start_applied_at`` mark, applied oldest first.
+1. ``ingest``: a finished sync left ``out-<n>.json``, which holds the page's ``answers/*``, ``control/pause`` and the
+   uploaded assets. Each answer to an ask that is still open becomes ``prompt_asks.answer`` (so the conductor resumes
+   the session in the same tick). A pause newer than the last one applied turns the conductor off. The file is
+   renamed ``.done``, so each one is taken in exactly once. CC82: an out file with ``board_set: false`` (or none and
+   an ``error`` naming the board) clears the saved hash, so the next tick pushes again. CC64: each ``starts/<id>``
+   doc (``{ref, at}``, one per Start pressed on the page) newer than ``start_applied_at`` puts its prompt in the
+   conductor's queue. CC66: a doc carries ``op``: ``start`` (the default), ``cancel`` or ``remove`` (take the ref
+   out; the last one out CLOSES the queue, ``only = ["none"]``, never opens it), and ``starts/_queue`` ``{ref:
+   "_queue", at, op: close|open}``. A press rewrites its ref's doc, and ingest folds each ref to its newest ``at``,
+   so Start then Cancel before a sync is never queued. One ordered stream: every op shares the ``start_applied_at``
+   mark, applied oldest first.
 2. (the conductor decides and acts)
 3. ``payload`` + ``due``: the board (strip + cards) is rebuilt. The sync pushes when the board changed. While a card
    waits it polls every ``poll_fast_s`` (300) for ``fast_window_s`` (2 h) after the newest card or answer, then
@@ -369,6 +371,11 @@ def payload_path(cfg: dict[str, Any], n: int) -> Path:
     return Path(cfg["dir"]) / f"payload-{n}.json"
 
 
+def board_path(cfg: dict[str, Any], n: int) -> Path:
+    """CC82: the board alone, so the sync passes it to ArtifactData as ``file_path`` (it has no Bash to cut it out)."""
+    return Path(cfg["dir"]) / f"board-{n}.json"
+
+
 QUEUE_OPS = ("start", "cancel", "remove", "close", "open", "adopt")  # CC66; CC70: adopt <ref>
 QUEUE_DOC = "_queue"  # CC66: the starts/_queue doc closes or opens the whole queue
 ANSWER_KINDS = ("approve", "change", "hold")
@@ -473,6 +480,13 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
     for p, a in (got.get("assets") or {}).items():
         if isinstance(a, dict) and str(a.get("url") or "").startswith("/_blob/"):
             st["assets"][p] = {"id": a.get("id"), "url": a["url"]}
+    error = str(got.get("error") or "")
+    if got.get("board_set") is False or ("board_set" not in got and "board" in error.lower()):
+        st["hash"] = None  # CC82: due() pushes again next tick
+        st["board_error"] = {"n": int(run["n"]), "error": redact(error)[:120]}
+        msgs.append(f"sync {run['n']}: board not set: {st['board_error']['error']}: pushed again next tick")
+    else:
+        st["board_error"] = None
     path.replace(path.with_suffix(".done"))
     st["running"] = None
     return msgs
@@ -508,19 +522,22 @@ def due(st: dict[str, Any], h: str, board: dict[str, Any], now: float, cfg: dict
     return "skip", f"{len(waiting)} card(s) wait; next poll in {(every - since) / 60:.0f} min"
 
 
-def instructions(url: str, payload: Path, out: Path) -> str:
+def instructions(url: str, payload: Path, board: Path, out: Path) -> str:
     return (f"You sync the Artifact {url} and do nothing else. Never publish, edit or republish the page itself.\n"
-            f"1) Read {payload}. It is JSON with \"board\" and \"uploads\".\n"
+            f"1) Read {payload}. Use its \"uploads\" list.\n"
             f"2) For each path in \"uploads\": upload it to that artifact as an asset (Artifact tool: publish with url, "
             f"asset: true, file_path). Note each returned id and url.\n"
-            f"3) ArtifactData set the document state/board to the \"board\" object exactly as it is in the file.\n"
+            f"3) ArtifactData get the document state/board (collection state, doc_id board) for its version; then "
+            f"ArtifactData set collection state, doc_id board, file_path {board}, if_version that version (none if "
+            f"the get found no document).\n"
             f"4) ArtifactData list the collection answers, the collection starts (every doc, _queue too) and the "
             f"collection needs, "
             f"and get the document "
             f"control/pause.\n"
             f"5) Write {out} as JSON: {{\"answers\": {{<doc id>: <doc body>, ...}}, \"starts\": {{<doc id>: <doc body>, "
             f"...}}, \"needs\": {{<doc id>: <doc body>, ...}}, \"pause\": <control/pause body or null>, "
-            f"\"assets\": {{<uploaded path>: {{\"id\": <id>, \"url\": <url>}}, ...}}}}.\n"
+            f"\"assets\": {{<uploaded path>: {{\"id\": <id>, \"url\": <url>}}, ...}}, "
+            f"\"board_set\": <true if the step 3 set succeeded, else false>}}.\n"
             f"Then end your turn. If a step fails, still write {out} with what you have and an \"error\" key.")
 
 
@@ -538,7 +555,9 @@ def launch(cfg: dict[str, Any], st: dict[str, Any], board: dict[str, Any], uploa
     Path(cfg["dir"]).mkdir(parents=True, exist_ok=True)
     pp = payload_path(cfg, n)
     pp.write_text(json.dumps({"board": board, "uploads": uploads}, indent=1, default=str) + "\n")
-    rc, text = run(argv(cfg, claude_bin, n, instructions(cfg["page_url"], pp, out_path(cfg, n))))
+    bp = board_path(cfg, n)
+    bp.write_text(json.dumps(board, default=str) + "\n")
+    rc, text = run(argv(cfg, claude_bin, n, instructions(cfg["page_url"], pp, bp, out_path(cfg, n))))
     if rc != 0:
         return f"sync {n} did not start (exit {rc}): {text.strip()[:200]}"
     st.update(n=n, running={"n": n, "at": now, "name": f"{NAME}-{n}"}, hash=h, polled_at=now)
@@ -552,9 +571,9 @@ KEEP = 200
 
 
 def prune(cfg: dict[str, Any], n: int) -> None:
-    """Drop this folder's own payload/out files older than the newest ``KEEP`` syncs (never anything else)."""
+    """Drop this folder's own payload/board/out files older than the newest ``KEEP`` syncs (never anything else)."""
     for f in Path(cfg["dir"]).iterdir():
-        m = re.fullmatch(r"(?:payload|out)-(\d+)\.(?:json|done|bad)", f.name)
+        m = re.fullmatch(r"(?:payload|board|out)-(\d+)\.(?:json|done|bad)", f.name)
         if m and int(m.group(1)) <= n - KEEP:
             f.unlink(missing_ok=True)
 

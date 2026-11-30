@@ -1531,7 +1531,10 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   It runs with hooks off, so it never claims anything, and Bash and every other tool are refused (probed 11-27). The
   `--` matters, because the variadic `--allowedTools` swallows a prompt that follows it. The folder
   (`prompts.conduct.sync.dir`, default `/var/lib/neurogen-ops/cc-sync`) must be outside `~/.claude`: Claude Code
-  refuses Edit/Write there even with an allow rule.
+  refuses Edit/Write there even with an allow rule. Per sync `<n>` the folder holds `payload-<n>.json` (`board` +
+  `uploads`), `board-<n>.json` (CC82: the board alone; step 3 is `ArtifactData set state/board` with it as
+  `file_path`, since the sync has no Bash to cut the board out of the payload) and `out-<n>.json` → `.done`/`.bad`;
+  the newest 200 syncs are kept.
 - **The tick** (`cc conduct`, `scripts/prompt_sync.py`): (1) **ingest** `out-<n>.json` from the last sync. Each
   answer to a still-open ask becomes `prompt_asks.answer`, so the resume happens in the same tick. A pause newer
   than `pause_applied_at` runs `conduct off`. The `starts/*` docs are folded per ref to the newest `at` (CC66: a
@@ -1540,7 +1543,11 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   closes the queue; one never queued is a message), close/open on `_queue`. A refused one is a message too; a start
   applied here can start in the same tick; every message lands in
   `/var/log/cc-conduct.log`. Screenshot asset URLs are kept. The file becomes `.done`, so it is
-  taken in exactly once; an unreadable one becomes `.bad`. (2) The conductor decides and acts. (3) The **board** is
+  taken in exactly once; an unreadable one becomes `.bad`. CC82: the sync writes `"board_set": true|false`. When it
+  is false (or missing and the `error` names the board), the saved hash is cleared, so the next tick pushes again,
+  and the log says `sync <n>: board not set: <error>: pushed again next tick`. The Sync line shows
+  `last push failed: sync <n>: …` until a sync sets the board. Answers, starts, needs and pause in that file still
+  count. (2) The conductor decides and acts. (3) The **board** is
   rebuilt (texts capped at `text_cap` 20 KB, everything through `redact()`: keys, tokens, `password=` values, URL
   credentials, and any email that is not `@neurogen.invalid`). Then **`due`**: push when the board changed (the pace
   numbers do not count), else while a card waits poll every `poll_fast_s` 300 for `fast_window_s` 2 h after the
