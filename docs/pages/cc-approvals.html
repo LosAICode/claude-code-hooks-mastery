@@ -139,6 +139,9 @@ details img { display: block; margin-top: 8px; border-radius: 8px; border: 1px s
 .starts .meta { display: flex; gap: 6px; flex-wrap: wrap; }
 .starts .go, #queue-acts .go { background: var(--go); border-color: var(--go); color: var(--go-ink); font-weight: 700; flex: 0 0 auto; }
 .starts .state { font-weight: 700; color: var(--go); white-space: nowrap; }
+.stuck { margin-top: 12px; }
+.stuck .starts { margin-top: 6px; }
+.stuck .starts li.why { background: none; border: 0; padding: 2px 0; }
 #queue-text { color: var(--muted); font-size: 0.9rem; margin: 0; flex: 1 1 14rem; min-width: 0; }
 /* CC66: the queue line with Start nothing / Open, and a Remove per queued prompt */
 .queue { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
@@ -198,7 +201,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
     <section class="group">
       <h2>Pipeline</h2>
       <div class="lists">
-        <div><strong>Working now</strong><ul id="l-working"><li class="why">none</li></ul></div>
+        <div><strong>Working now</strong><ul id="l-working"><li class="why">none</li></ul>
+          <div id="stuck-box" class="stuck" hidden><strong>Stuck, no session</strong><ul class="starts" id="l-stuck"></ul></div></div>
         <div><strong>Next up</strong><ul id="l-next"><li class="why">none</li></ul></div>
         <div><strong>Blocked</strong><ul id="l-blocked"><li class="why">none</li></ul></div>
         <div><strong>Done today</strong><ul id="l-done"><li class="why">none</li></ul></div>
@@ -221,7 +225,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
   // CC66: the newest press per ref (op start | cancel | remove; starts/_queue: close | open) the tick has not applied
   const pending = (id) => { const s = starts[id]; return s && String(s.at || "") > String((board && board.start_applied_at) || "") ? { ...s, op: s.op || "start" } : null; };
   const startSent = (ref) => pending(startId(ref));
-  const OP_WORDS = { start: "Start sent", cancel: "Cancel sent", remove: "Remove sent", close: "Start nothing sent", open: "Open sent" };
+  const OP_WORDS = { start: "Start sent", adopt: "Adopt sent", cancel: "Cancel sent", remove: "Remove sent", close: "Start nothing sent", open: "Open sent" };
   let openConfirm = false;
   const startErr = {};
   const pausePending = () => !!(pause && pause.paused && String(pause.at || "") > String((board && board.pause_applied_at) || ""));
@@ -664,6 +668,31 @@ footer { color: var(--muted); font-size: 0.8rem; }
     const inRows = new Set((b.start || []).map((r) => r.ref));
     $("l-queue").replaceChildren(...(q || []).filter((r) => !inRows.has(r)).map((r) => row({ ref: r, queued: true })));  // queued, not startable now
     list("l-start", b.start, row);
+    const stuck = b.adoptable || [], more = (b.adoptable_total ?? 0) - stuck.length;  // CC70
+    $("stuck-box").hidden = !stuck.length;
+    $("l-stuck").replaceChildren(...stuck.map(stuckRow));
+    if (more > 0) $("l-stuck").append(el("li", "why", "+" + more + " more: cc work"));
+  }
+
+  // CC70: an on-branch prompt whose session is gone. Adopt writes starts/<id> with op adopt; the next tick resumes
+  // its last session, or starts a fresh one that lands the branch, and it moves to Working now.
+  function stuckRow(r) {
+    const li = el("li"), what = el("div", "what"), meta = el("div", "meta");
+    what.append(el("span", "mono", r.ref), el("b", null, r.title || ""));
+    meta.append(el("span", "badge", (r.status === "running" ? "stalled" : "on-branch") + (r.branch ? " · " + r.branch : "")));
+    const idle = span(r.since);
+    if (idle) meta.append(el("span", "badge", "idle " + idle));
+    what.append(meta);
+    if (r.queued) what.append(el("span", "why", r.queued === "queued" ? "Adopt queued: it starts at the next tick" : "Adopt queued, waits: " + r.queued));
+    if (startErr[r.ref]) what.append(el("span", "err", startErr[r.ref]));
+    li.append(what);
+    const sent = startSent(r.ref), k = "adopt:" + startId(r.ref);
+    if (sent && (sent.op === "adopt" || sent.op === "cancel")) {
+      li.append(el("span", "state", OP_WORDS[sent.op] + " " + hhmm(sent.at)));
+      if (owner && sent.op === "adopt") li.append(keyed(button(null, "Cancel", "Cancel the Adopt of " + r.ref, () => startPrompt(r, "cancel")), k + ":cancel"));
+    } else if (owner && r.queued) li.append(keyed(button(null, "Cancel", "Cancel the Adopt of " + r.ref, () => startPrompt(r, "cancel")), k + ":cancel"));
+    else if (owner) li.append(keyed(button("go", "Adopt", "Adopt " + r.ref + ": the conductor resumes or lands it", () => startPrompt(r, "adopt")), k + ":adopt"));
+    return li;
   }
 
   function row(r) {

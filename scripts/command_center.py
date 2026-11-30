@@ -3801,6 +3801,123 @@ def write_needs_answer(view: View, ref: str, words: str) -> str:
     return f"{ref_of(p)}: needs_owner {words[:80]}" + (f" (holder {holder[:8]} told)" if holder else "")
 
 
+def git_worktrees(repo: str | Path) -> list[dict[str, Any]]:
+    """CC70: ``[{path, branch}]`` from one ``git worktree list --porcelain`` ([] when git fails)."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out: list[dict[str, Any]] = []
+    for line in r.stdout.splitlines() if r.returncode == 0 else []:
+        if line.startswith("worktree "):
+            out.append({"path": line[9:].strip(), "branch": None})
+        elif line.startswith("branch ") and out:
+            out[-1]["branch"] = line[7:].strip().removeprefix("refs/heads/")
+    return out
+
+
+def adopt_inputs(view: View, refs: list[str], c: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """CC70: ``prompt_conduct.adopt_prompt_plan``'s inputs for each ref: the prompt (its notes, progress and its
+    sessions' worktrees are where its branch is named), its sessions oldest first (its ``session_id``, its
+    ``previous_sessions`` and every tracker record whose ``prompt_file`` is its file), the live sessions with their
+    terminals and the worktrees. An unknown ref is left out (the plan refuses it)."""
+    import glob
+
+    import prompt_conduct as pcd
+
+    if not refs:
+        return {}
+    repo = Path(os.path.expanduser(str(view.spec["repo"])))
+    plans = Path(os.path.expanduser(c["plans_dir"]))
+    wts = [*git_worktrees(repo), *git_worktrees(pcd.REPO)]  # the app repo's and the hooks repo's
+    live = hand_live(view)
+    kinds = {str(d.get("sessionId")): d.get("kind") for d in view._once("claude", lambda: pc.claude_sessions(with_dead=True))}
+    recs = {str(s.get("session_id")): s for s in view.sessions if s.get("session_id")}
+    out: dict[str, dict[str, Any]] = {}
+    for ref in refs:
+        try:
+            p = find_prompt(view, ref)
+        except LookupError:
+            continue
+        name = Path(p.rel).name
+        sids = [str(x) for x in [*(p.meta.get("previous_sessions") or []), p.meta.get("session_id")] if x]
+        sids += [sid for sid, s in recs.items() if Path(str(s.get("prompt_file") or "")).name == name
+                 and sid not in sids]
+        rows = []
+        for sid in dict.fromkeys(sids):
+            s = recs.get(sid, {})
+            tp = str(s.get("transcript_path") or "")
+            rows.append({"sid": sid, "transcript": bool(tp) and os.path.isfile(tp), "cwd": s.get("cwd"),
+                         "has_plan": bool(glob.glob(str(plans / f"*{glob.escape(sid)}*.md"))),
+                         "kind": kinds.get(sid), "started": str(s.get("started") or ""),
+                         "worktree": s.get("worktree") or "", "branch": s.get("branch") or ""})
+        rows.sort(key=lambda r: r["started"])
+        text = " ".join([meta_str(p, "notes"), meta_str(p, "progress"),
+                         *(f"{r['worktree']} {r['branch']}" for r in rows if r["worktree"])])
+        out[ref_of(p)] = {"prompt": {"ref": ref_of(p), "path": str(repo / p.rel), "status": p.status,
+                                     "session_id": str(p.meta.get("session_id") or ""), "text": text},
+                          "sessions": rows, "live": live, "worktrees": wts}
+    return out
+
+
+def adopt_queue(view: View, ref: str, c: dict[str, Any], dry_run: bool = False) -> str:
+    """CC70 ``conduct adopt`` (and the page's Adopt): check the plan now, then put the ref in the conductor state's
+    ``adopt`` list; the next tick applies it (``decide``). The caller holds the tick lock (a tick's own page press
+    runs inside it). ValueError: refused (unknown, not stuck, live holder, tracked). ``dry_run``: the plan only."""
+    import prompt_conduct as pcd
+
+    p = find_prompt(view, ref)
+    r = ref_of(p)
+    st = pcd.load_state()
+    plan = _adopt_plan_for(view, r, c, st)
+    if "refuse" in plan:
+        raise ValueError(plan["refuse"])
+    where = f" (branch {plan['branch']} in {plan['worktree']})" if plan.get("branch") else ""
+    how = "resume its last session" if plan["how"] == "resume" else "start a fresh land-only session" + where
+    lines = [f"{'dry run: ' if dry_run else ''}adopt {r}: the next tick will {how}"]
+    lines += ["  " + pcd.command_line(a) for a in plan["actions"]]
+    if dry_run:
+        return "\n".join(lines + ["dry run: nothing queued"])
+    if r not in (st.get("adopt") or []):
+        st["adopt"] = [*(st.get("adopt") or []), r]
+        pcd.save_state(st)
+    else:
+        lines[0] += " (already queued)"
+    if not c.get("enabled"):
+        lines.append("conduct is OFF: nothing is adopted until `conduct on`")
+    return "\n".join(lines)
+
+
+def _adopt_plan_for(view: View, ref: str, c: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+    import prompt_conduct as pcd
+
+    got = adopt_inputs(view, [ref], c).get(ref)
+    if not got:
+        return {"refuse": f"{ref}: unknown prompt"}
+    return pcd.adopt_prompt_plan(got["prompt"], got["sessions"], got["live"], got["worktrees"], st, c, view.now)
+
+
+def _ref_or(view: View, ref: str) -> str:
+    """The prompt's module/ID, else the ref as given."""
+    try:
+        return ref_of(find_prompt(view, ref))
+    except LookupError:
+        return ref.strip()
+
+
+def adopt_unqueue(ref: str) -> bool:
+    """CC70: a Cancel takes an adopt back before a tick applies it; whether it was there."""
+    import prompt_conduct as pcd
+
+    st = pcd.load_state()
+    if ref not in (st.get("adopt") or []):
+        return False
+    st["adopt"] = [x for x in st["adopt"] if x != ref]
+    pcd.save_state(st)
+    return True
+
+
 def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     """CC60: one conductor tick (``prompt_conduct``), ``--dry-run`` (every action printed, none run; the switch is
     ignored and named), or ``on|off`` (the kill switch). Cron runs it every 2 min under flock once CC61 installs it."""
@@ -3832,6 +3949,21 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         except (LookupError, ValueError) as e:
             print(f"conduct {args.switch}: {e}", file=sys.stderr)
             return 1
+        return 0
+    if args.switch == "adopt":  # CC70: queued for the next tick, checked now (--dry-run: the plan only)
+        if not args.ref:
+            print("conduct adopt needs a prompt (module/ID, file name or path)", file=sys.stderr)
+            return 1
+        ca = pcd.config(view.spec)
+        with pcd.tick_lock() as mine:
+            if not mine:
+                print("conduct adopt: a tick is running: try again in a minute", file=sys.stderr)
+                return 1
+            try:
+                print(adopt_queue(view, args.ref, ca, bool(args.dry_run)))
+            except (LookupError, ValueError) as e:
+                print(f"conduct adopt: refused: {e}", file=sys.stderr)
+                return 1
         return 0
     if args.queue:
         print(queue_line(view, pcd.config(view.spec).get("only")))
@@ -3868,6 +4000,10 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
             if op == "start":
                 line = queue_add(view, ref)
+            elif op == "adopt":  # CC70: inside this tick's lock; decide applies it below
+                line = adopt_queue(view, ref, c)
+            elif op == "cancel" and adopt_unqueue(_ref_or(view, ref)):
+                line = f"adopt of {ps.redact(ref)[:80]} cancelled before it started"
             elif op in ("cancel", "remove"):
                 try:
                     line = queue_remove(view, ref, False)
@@ -3940,6 +4076,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 int(scfg["text_cap"]), bool(args.dry_run), answer, _iso(view.now)))
             if auto["approved"]:
                 inp["asks"] = pa.load()
+        inp["adopt"] = adopt_inputs(view, list(state.get("adopt") or []), c)  # CC70: after this tick's presses
         out = pcd.decide(state, inp)
         out["auto"] = auto
         errors: list[str] = []
@@ -3972,7 +4109,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 errors.append(f"desk: board.json not written: {type(e).__name__}")
     if args.json:
         print(json.dumps({"now": _iso(view.now), "enabled": on, "dry_run": bool(args.dry_run),
-                          **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "errors": errors,
+                          **{k: out[k] for k in ("rows", "next", "stops", "actions")}, "adopt": out.get("adopt", []),
+                          "errors": errors,
                           "sync": {k: v for k, v in sync.items() if k != "board"}, "hand": hand, "desk": desk,
                           "auto_approve": out["auto"]},
                          indent=1, default=str))
@@ -4308,6 +4446,35 @@ def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+ADOPTABLE_CAP = 8
+
+
+def adoptable_rows(view: View, by_ref: dict[str, pc.Prompt], titles: dict[str, str], started: set[str],
+                   out: dict[str, Any]) -> list[dict[str, Any]]:
+    """CC70: the board's "Stuck, no session": each on-branch (or stalled running) prompt with no live holder that no
+    session works on, oldest first: {ref, title, branch, since (its last update: the page shows the idle time),
+    queued (why an Adopt waits, "" when none was pressed)}. ``since`` is a time, not an age: ``board_hash`` keeps it."""
+    import prompt_conduct as pcd
+    import prompt_sync as ps
+
+    queued = list(out["state"].get("adopt") or [])
+    waits = {r["ref"]: r["why"] for r in out.get("adopt") or [] if r["verdict"] == "wait"}
+    stuck = [(r, p) for r, p in by_ref.items() if p.status in pcd.ADOPTABLE and r not in started
+             and not pc.live_holder(p.meta, set(view.live), None)]
+    if not stuck:
+        return []
+    wts = [*git_worktrees(Path(os.path.expanduser(str(view.spec["repo"])))), *git_worktrees(pcd.REPO)]
+    rows = []
+    for r, p in stuck:
+        wt = pcd._worktree_for({"ref": r, "text": meta_str(p, "notes") + " " + meta_str(p, "progress")}, wts)
+        rows.append({"ref": r, "title": titles.get(r, ""), "status": p.status,
+                     "branch": ps.redact(str((wt or {}).get("branch") or ""))[:80],
+                     "since": str(p.meta.get("updated") or ""),
+                     "queued": ps.redact(waits.get(r) or ("queued" if r in queued else ""))[:160]})
+    rows.sort(key=lambda x: x["since"])
+    return rows
+
+
 def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
                out: dict[str, Any], on: bool, hand: list[dict[str, Any]] | None = None,
                live: dict[str, dict[str, Any]] | None = None, background: dict[str, str] | None = None
@@ -4349,6 +4516,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
             for r, e in sorted(out["state"].get("sessions", {}).items())]
     # Owner 11-29: a queued prompt that already has a session is shown under Working now, not as "Queued" here
     started = {r["ref"] for r in rows} | {w["ref"] for w in working if w.get("ref")}
+    adoptable = adoptable_rows(view, by_ref, titles, started, out)
     board = {
         "conduct": {"on": on, "cap": out.get("cap", c["cap"]),  # CC68: the effective cap (auto: follows memory)
                     "working": sum(1 for r in rows if r["state"] == "working"),
@@ -4371,6 +4539,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
                        queued=x["ref"] in (c.get("only") or []) or x["ref"] in (c.get("owner_starts") or []))
                   for x in inp["candidates"] if x["ref"] in by_ref and x["ref"] not in started][:8],
         "start_applied_at": sst.get("start_applied_at"),
+        "adoptable": adoptable[:ADOPTABLE_CAP], "adoptable_total": len(adoptable),  # CC70: Stuck, no session
         "cards": cards + list(hand or []),
         "plans_approved": list(out["state"].get("plans_approved") or []),  # CC77: newest last, at most 20
     }
@@ -4555,6 +4724,9 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
     lines += ["", f"Next (`cc next --parallel` order, {len(out['next'])})"]
     lines += [f"  {'start' if r['verdict'] == 'start' else 'skip '}  {r['ref']:<14} "
               + (f"run {r['path']}" if r["verdict"] == "start" else r["why"]) for r in out["next"]] or ["  none"]
+    if out.get("adopt"):  # CC70
+        lines += ["", f"Adopted ({len(out['adopt'])})"]
+        lines += [f"  {r['verdict']:<6} {r['ref']:<14} {r['why']}" for r in out["adopt"]]
     if out["stops"]:
         lines += ["", "No new starts: " + "; ".join(out["stops"])]
     lines += ["", f"Actions ({len(out['actions'])}" + (", dry run: none run)" if dry else ")")]
@@ -6055,10 +6227,11 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks.add_argument("--json", action="store_true")
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
-    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-approve"],
+    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-approve", "adopt"],
                      help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
-                          "close: start nothing (CC66); auto-approve on|off: plans inside the rails (CC77)")
-    cnd.add_argument("ref", nargs="?", help="add|remove: the prompt (module/ID, file name or path); "
+                          "close: start nothing (CC66); auto-approve on|off: plans inside the rails (CC77); "
+                          "adopt <ref>: the next tick takes over an on-branch prompt with no live holder (CC70)")
+    cnd.add_argument("ref", nargs="?", help="add|remove|adopt: the prompt (module/ID, file name or path); "
                                             "auto-approve: on or off")
     cnd.add_argument("--open", action="store_true",
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")

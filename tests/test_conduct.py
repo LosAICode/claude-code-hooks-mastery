@@ -944,3 +944,124 @@ def test_an_adopted_session_with_no_prompt_can_ask(abox, tmp_path, monkeypatch, 
     assert (a["prompt"], a["kind"], a["text"]) == ("adopt/abcd1234", "question", "which branch?")
     monkeypatch.setenv("CC_CONDUCTOR_PROMPT", "adopt/ffffffff")
     assert run("ask", "question", "--text", "x") == 2 and "does not track it" in capsys.readouterr().err
+
+
+# --- CC70: adopt a stuck prompt (on-branch, no live holder) ------------------------------------------------------------
+
+WT = [{"path": "/var/lib/neurogen-worktrees/ops-cc98-land", "branch": "ops-cc98-land"},
+      {"path": "/opt/claude-code-hooks-mastery", "branch": "main"}]
+
+
+def sp(**kw):
+    """An on-branch prompt whose hand session is gone; its notes name its worktree."""
+    return {"ref": "ops/CC98", "path": "/r/docs/Prompts/ops/Ops-CC98-X.md", "status": "on-branch", "session_id": H,
+            "text": "11-28: items 1-4 on branch in /var/lib/neurogen-worktrees/ops-cc98-land; next: land", **kw}
+
+
+def ses(**kw):
+    return {"sid": H, "transcript": True, "cwd": str(pcd.REPO), "has_plan": True, "kind": "interactive", **kw}
+
+
+def aplan(prompt="default", sessions=None, live=None, worktrees=None, state=None):
+    return pcd.adopt_prompt_plan(sp() if prompt == "default" else prompt, [ses()] if sessions is None else sessions,
+                                 live or {}, WT if worktrees is None else worktrees, state or {"sessions": {}},
+                                 pcd.config(None), T)
+
+
+def test_adopt_prompt_refuses_a_live_holder_naming_it():
+    out = aplan(live={H: {"tty": "pts/3"}})
+    assert set(out) == {"refuse"} and "abcd1234" in out["refuse"] and "pts/3" in out["refuse"]
+
+
+@pytest.mark.parametrize("status", ["pending", "done", "deployed", "on-main", "blocked"])
+def test_adopt_prompt_refuses_what_is_not_stuck_on_a_branch(status):
+    assert "refuse" in aplan(sp(status=status))
+
+
+def test_adopt_prompt_refuses_an_unknown_ref_and_one_the_conductor_tracks():
+    assert "unknown" in aplan(None)["refuse"]
+    tracked = {"sessions": {"ops/CC98": entry("ops/CC98", "s98")}}
+    assert "tracks ops/CC98 already" in aplan(state=tracked)["refuse"]
+
+
+def test_adopt_prompt_resumes_the_last_session_through_cc65_when_its_transcript_is_here():
+    out = aplan(sessions=[ses(sid="old-0000", has_plan=False), ses()])
+    assert out["how"] == "resume" and [a["do"] for a in out["actions"]] == ["resume"]
+    a = out["actions"][0]
+    assert a["argv"][1:4] == ["--bg", "--resume", H] and a["adopt"] is True and a["ref"] == "ops/CC98"
+    assert a["argv"][-1] == pcd.ADOPTED  # adopt_plan's own action, not a copy
+    e = out["entry"]
+    assert e["adopted"] is True and e["stage"] == "build" and e["retired"] == [H] and e["sid"] is None
+
+
+def test_adopt_prompt_starts_a_fresh_land_only_session_when_no_transcript_can_be_resumed():
+    for sessions in ([], [ses(transcript=False)], [ses(cwd="/opt/neurogenserver")]):
+        out = aplan(sessions=sessions)
+        assert out["how"] == "fresh", sessions
+        a = out["actions"][0]
+        assert a["do"] == "launch" and a["adopt"] is True
+        assert a["argv"][1:4] == ["--bg", "-n", "cc-ops-CC98"] and a["argv"][7] == "plan"
+        text = a["argv"][-1]
+        assert text.startswith("run /r/docs/Prompts/ops/Ops-CC98-X.md")
+        assert "ops-cc98-land" in text and "/var/lib/neurogen-worktrees/ops-cc98-land" in text
+        assert "rebuild nothing" in text and "land" in text
+        assert a["env"] == {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC98"}
+        e = out["entry"]
+        assert e["adopted"] is True and e["stage"] == "plan" and e["retired"] == [] and e["sid"] is None
+        assert (out["branch"], out["worktree"]) == ("ops-cc98-land", "/var/lib/neurogen-worktrees/ops-cc98-land")
+
+
+def test_adopt_prompt_finds_the_worktree_by_its_name_when_the_notes_do_not_say():
+    wt = [{"path": "/var/lib/neurogen-worktrees/ops-cc98-something", "branch": "ops-cc98-something"}]
+    out = aplan(sp(text=""), sessions=[], worktrees=wt)
+    assert out["branch"] == "ops-cc98-something"
+    out = aplan(sp(text=""), sessions=[], worktrees=[])
+    assert out["branch"] is None and "find its branch and worktree in its notes" in out["actions"][0]["argv"][-1]
+
+
+def adopt_inp(ref="ops/CC98", prompt=None, **over):
+    return inp(adopt={ref: {"prompt": prompt or sp(), "sessions": [], "live": {}, "worktrees": WT}}, **over)
+
+
+def test_decide_starts_an_adopted_on_branch_ref_and_only_that_one():
+    st = {"sessions": {}, "adopt": ["ops/CC98"]}
+    out = pcd.decide(st, adopt_inp(status={"ops/CC98": "on-branch", "ops/CC97": "on-branch"}))
+    assert launched(out) == ["ops/CC98"]
+    assert out["state"]["adopt"] == [] and out["state"]["sessions"]["ops/CC98"]["adopted"] is True
+    assert out["adopt"] == [{"ref": "ops/CC98", "verdict": "start", "why": "fresh land-only session"}]
+    assert pcd.decide({"sessions": {}}, adopt_inp())["actions"] == []  # not adopted: never started
+
+
+def test_a_closed_queue_does_not_block_an_adopted_ref_but_still_blocks_the_rest():
+    c = pcd.config({"conduct": {"enabled": True, "only": ["none"]}})
+    out = pcd.decide({"adopt": ["ops/CC98"]}, adopt_inp(cfg=c, candidates=[cand(1)]))
+    assert launched(out) == ["ops/CC98"]
+
+
+def test_a_full_cap_or_a_stop_keeps_the_adopt_waiting():
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}, "adopt": ["ops/CC98"]}
+    out = pcd.decide(st, adopt_inp(cfg=pcd.config({"conduct": {"enabled": True, "cap": 1}}),
+                                   agents=[agent("cc-ops-CC9", "s9")], status={"ops/CC9": "running"}))
+    assert launched(out) == [] and out["state"]["adopt"] == ["ops/CC98"]
+    assert out["adopt"][0]["verdict"] == "wait" and "cap 1" in out["adopt"][0]["why"]
+    out = pcd.decide({"adopt": ["ops/CC98"]}, adopt_inp(pace=95.0))
+    assert launched(out) == [] and out["state"]["adopt"] == ["ops/CC98"] and "pace" in out["adopt"][0]["why"]
+
+
+def test_an_adopt_refused_at_the_tick_is_dropped_and_said():
+    out = pcd.decide({"adopt": ["ops/CC98", "ops/CC77"]}, adopt_inp(prompt=sp(status="done")))
+    assert out["actions"] == [] and out["state"]["adopt"] == []
+    why = {r["ref"]: r for r in out["adopt"]}
+    assert why["ops/CC98"]["verdict"] == "refuse" and why["ops/CC77"]["verdict"] == "refuse"
+    assert "unknown" in why["ops/CC77"]["why"]
+
+
+def test_an_adopted_resume_runs_once_with_no_ask_to_mark(monkeypatch):
+    out = pcd.decide({"adopt": ["ops/CC98"]}, inp(adopt={"ops/CC98": {"prompt": sp(), "sessions": [ses()],
+                                                                       "live": {}, "worktrees": WT}}))
+    assert [a["do"] for a in out["actions"]] == ["resume"]
+    calls = []
+    monkeypatch.setattr(pa, "mark_applied", lambda *a, **k: pytest.fail("no ask to mark"))
+    errs = pcd.apply(out, lambda argv, env: calls.append(argv) or (0, ""), T, lambda r, s: 0)
+    assert errs == [] and calls == [out["actions"][0]["argv"]]  # no `claude stop` first: the old session is gone
+    assert "adopt ops/CC98" in pcd.command_line(out["actions"][0])

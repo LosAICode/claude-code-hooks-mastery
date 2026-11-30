@@ -333,3 +333,22 @@ def test_the_strip_shows_proofs_owed_and_the_last_deploy():
     header = MARKUP.split('<header class="strip">', 1)[1].split("</header>", 1)[0]
     assert 'id="g-proofs"' in header and 'id="g-deploy"' in header
     assert "b.proofs_owed" in SCRIPT and "b.last_deploy" in SCRIPT
+
+
+# --- CC70: Stuck, no session: Adopt an on-branch prompt whose session is gone --------------------------------------
+
+@pytest.mark.parametrize("ident", ["stuck-box", "l-stuck"])
+def test_the_stuck_block_ids_are_in_the_markup_once_under_working_now(ident):
+    assert MARKUP.count(f'id="{ident}"') == 1
+    assert pos('id="l-working"') < pos('id="stuck-box"') < pos('id="l-next"')
+
+
+def test_adopt_writes_the_same_starts_doc_with_op_adopt_and_says_adopt_sent():
+    body = fn_body("stuckRow")
+    assert 'startPrompt(r, "adopt")' in body and 'startPrompt(r, "cancel")' in body
+    assert 'adopt: "Adopt sent"' in SCRIPT
+    assert '"Adopt", "Adopt " + r.ref' in body  # visible text and a label naming the prompt
+    for field in ("r.ref", "r.title", "r.since", "r.branch", "r.queued"):
+        assert field in body, field
+    assert "b.adoptable" in SCRIPT and "b.adoptable_total" in SCRIPT
+    assert '"idle "' in body

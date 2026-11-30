@@ -114,7 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct close | conduct --queue | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
@@ -1628,6 +1628,38 @@ terminals, then turn-end waits.
 
 Tests: `tests/test_prompt_sync.py` (pure tests of `hand_cards`, including lost terminals, `last_text`, `due` and
 `fit`; CLI tests: the dry run lists running, lost and gone sessions, and a tick puts hand cards after the ask cards).
+
+## Adopting a stuck prompt (CC70, 2026-11-29)
+
+The owner, 11-29: the Approval Desk should run prompts "automated here, instead of me running them in a session here
+manually". A prompt started by hand that is left on-branch when its session ends used to wait for the owner to resume
+it (security/M22W4 sat "landing 23h"). CC65 adopts a *session*; CC70 adopts a *prompt*.
+
+- **Where.**
+  - On the page, the "Stuck, no session" block under Working now: each on-branch (or stalled running) prompt with no
+    live holder that no session works on. It shows ref, title, branch and idle time, and an **Adopt** button.
+  - In the terminal: `cc conduct adopt <ref> [--dry-run]`.
+  - The press writes the same `starts/<id>` doc with `op: adopt` (`{ref, at, op}`). The sync carries it like a Start,
+    and Cancel takes it back before a tick applies it.
+- **What it writes.** The ref goes into the `adopt` list in `conductor.json`. It is checked first, so a refusal is
+  said at once. The next tick's `decide` applies `prompt_conduct.adopt_prompt_plan`, then one of two paths:
+  - **Resume.** If the prompt's newest session (its `session_id`, `previous_sessions` or any tracker record naming its
+    file) has a transcript in the conductor's folder, the tick resumes it through CC65's `adopt_plan`. The entry gets
+    `retired: [sid]` and `adopted: true`.
+  - **Fresh.** Otherwise it launches a fresh plan-mode session: `run <path>` plus one line naming the branch and
+    worktree, and saying to land and prove it and rebuild nothing. The branch and worktree come from the prompt's
+    notes and its sessions' worktrees, else a worktree named `<module>-<id>-…`.
+
+  Either way its asks come to the desk as cards.
+- **Gates.**
+  - The `only` queue does not apply: the owner named this ref, and a closed queue still starts nothing else.
+  - The stops (pace, memory, guard) and the cap do apply. A waiting adopt stays in the list and its row says why.
+  - The press is the owner's Start for a paid prompt. Nothing is adopted without a press.
+- **Refused, with the reason:**
+  - an unknown prompt;
+  - one that is not on-branch or running (a pending one starts with Start);
+  - a live holder (named, with its terminal);
+  - a ref the conductor tracks already.
 
 ## Adopting a hand session; hand sessions in tmux (CC65, 2026-11-29)
 

@@ -314,9 +314,9 @@ def _row_for(e: dict[str, Any], agents: list[dict[str, Any]]) -> dict[str, Any] 
     return max(named, key=lambda a: a.get("startedAt") or 0) if named else None
 
 
-def _argv_launch(c: dict[str, Any], name: str, path: str) -> list[str]:
+def _argv_launch(c: dict[str, Any], name: str, path: str, note: str = "") -> list[str]:
     return [_bin(c), "--bg", "-n", name, "--model", c["plan_model"], "--permission-mode", "plan",
-            "--settings", c["settings"], f"run {path}"]
+            "--settings", c["settings"], f"run {path}" + (f"\n\n{note}" if note else "")]
 
 
 def _argv_resume(c: dict[str, Any], sid: str, name: str, stage: str, text: str) -> list[str]:
@@ -458,6 +458,31 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     out.update(mode="auto" if auto else "fixed", cap=cap if auto and not stop else (working if auto else cap),
                ready_waits=[])
     room = (c["cap_max"] if auto else c["cap"]) - working
+    # CC70: the refs the owner adopted, before the candidates (an owner press goes first); the `only` queue does not
+    # apply (the owner named this ref), the stops and the cap do: a waiting one stays in ``adopt`` for the next tick
+    out["adopt"] = []
+    keep: list[str] = []
+    for ref in list(dict.fromkeys(st.get("adopt") or [])):
+        full = (f"auto cap {cap} of max {c['cap_max']} reached ({working} working)" if auto and working >= cap else
+                f"cap {c['cap']} reached ({working} working)" if not auto and working >= c["cap"] else "")
+        if stop or full:
+            keep.append(ref)
+            out["adopt"].append({"ref": ref, "verdict": "wait", "why": stop or full})
+            continue
+        got = (inp.get("adopt") or {}).get(ref)
+        plan = (adopt_prompt_plan(got["prompt"], got.get("sessions") or [], got.get("live") or {},
+                                  got.get("worktrees") or [], st, c, now) if got else
+                {"refuse": f"{ref}: unknown prompt"})
+        if "refuse" in plan:
+            out["adopt"].append({"ref": ref, "verdict": "refuse", "why": plan["refuse"]})
+            continue
+        acts.extend(plan["actions"])
+        sessions[ref] = plan["entry"]
+        working += 1
+        out["adopt"].append({"ref": ref, "verdict": "start", "why": "resumes its last session" if plan["how"] ==
+                             "resume" else "fresh land-only session"})
+    if "adopt" in st or keep:
+        st["adopt"] = keep
     queued = set(c.get("only") or []) | set(c.get("owner_starts") or [])
     for cand in inp["candidates"]:
         ref = cand["ref"]
@@ -518,8 +543,8 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
             if a.get("argv"):
                 run(a["argv"], {})
         elif do == "resume":
-            if not pa.mark_applied(a["ask_id"], now=now):  # applied by another tick: exactly once
-                continue
+            if a.get("ask_id") and not pa.mark_applied(a["ask_id"], now=now):  # applied by another tick: exactly once
+                continue  # CC70: an adopted resume answers no ask (the adopt list is the once)
             if a.get("stop"):
                 run([a["argv"][0], "stop", short_id(a["stop"])], {})
             rc, text = run(a["argv"], session_env(ref))
@@ -677,6 +702,83 @@ def adopt_plan(session: dict[str, Any], proc: dict[str, Any] | None, peer: dict[
     return {"ref": ref, "actions": acts, "entry": entry}
 
 
+# --- adopt a stuck prompt (CC70) -------------------------------------------------------------------------------------
+
+ADOPTABLE = ("on-branch", "running")  # on-branch = the board's "landing"; running with no live holder = stalled
+WORKTREES = "/var/lib/neurogen-worktrees/"
+
+
+def _worktree_for(prompt: dict[str, Any], worktrees: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The prompt's worktree: one whose path or branch its notes name (newest mention wins, longest name first), else
+    one whose folder name starts with ``<module>-<id>`` (``ops-cc70-…``)."""
+    text = str(prompt.get("text") or "")
+    named = [(max(text.rfind(str(w.get("path") or "")), text.rfind(str(w.get("branch") or "") or "\0")), w)
+             for w in worktrees if str(w.get("path") or "").startswith(WORKTREES)]
+    hits = [(at, len(str(w.get("path"))), w) for at, w in named if at >= 0]
+    if hits:
+        return max(hits, key=lambda h: (h[0], h[1]))[2]
+    mod, _, ident = str(prompt.get("ref") or "").partition("/")
+    stem = f"{mod}-{ident}".lower()
+    base = lambda w: os.path.basename(str(w.get("path") or "").rstrip("/")).lower()  # noqa: E731
+    by_name = [w for w in worktrees if base(w) == stem or base(w).startswith(stem + "-")]
+    return by_name[0] if len(by_name) == 1 else None
+
+
+def land_note(branch: str | None, worktree: str | None) -> str:
+    """CC70: the one line a fresh adopted session gets after ``run <path>``."""
+    where = (f"It is on-branch at `{branch}` in `{worktree}`." if branch else
+             "It is on-branch: find its branch and worktree in its notes and commits.")
+    return (f"The conductor adopted this prompt (CC70): its last session is gone. {where} Read its notes; land and "
+            "prove it, rebuild nothing (no new build commits for work already on the branch).")
+
+
+def adopt_prompt_plan(prompt: dict[str, Any] | None, sessions: list[dict[str, Any]], live: Any,
+                      worktrees: list[dict[str, Any]], conduct_state: dict[str, Any],
+                      cfg: dict[str, Any] | None = None, now: float = 0.0) -> dict[str, Any]:
+    """CC70: what adopting one stuck prompt does, or ``{"refuse": why}``. Pure.
+
+    ``prompt``: ref, path, status, session_id, text (its notes/progress: where its worktree is named); None =
+    unknown. ``sessions``: its sessions oldest first, each {sid, transcript (the file exists), cwd, has_plan, kind}.
+    ``live``: {sid: {tty}} (or a set) of live sessions. ``worktrees``: [{path, branch}]. Resumes the newest session
+    with a transcript through CC65's ``adopt_plan``; when none can be resumed here, a fresh plan-mode launch told to
+    land the branch. Returns {ref, how: resume|fresh, actions, entry, branch, worktree}; each action has ``ref`` and
+    ``adopt: True``, and the entry ``adopted: True``."""
+    c = cfg or config(None)
+    if not prompt:
+        return {"refuse": "unknown prompt"}
+    ref, status = str(prompt.get("ref") or ""), prompt.get("status")
+    if status not in ADOPTABLE:
+        return {"refuse": f"{ref} is {status}: only an on-branch (landing) or stalled running prompt is adopted"
+                          + (" (a pending one starts with Start)" if status == "pending" else "")}
+    holder = str(prompt.get("session_id") or "")
+    if holder and holder in live:
+        tty = ((live.get(holder) or {}).get("tty") if isinstance(live, dict) else None) or "terminal unknown"
+        return {"refuse": f"{ref} is held by live session {short_id(holder)} ({tty}): answer it there"}
+    tracked = (conduct_state or {}).get("sessions") or {}
+    if ref in tracked:
+        return {"refuse": f"the conductor tracks {ref} already ({tracked[ref].get('state')})"}
+    wt = _worktree_for(prompt, worktrees)
+    branch, worktree = (wt.get("branch") or None, wt.get("path")) if wt else (None, None)
+    for s in reversed(sessions):
+        if not s.get("transcript") or not s.get("sid") or str(s["sid"]) in live:
+            continue
+        plan = adopt_plan({"sid": s["sid"], "ref": ref, "path": prompt.get("path"), "status": status,
+                           "has_plan": bool(s.get("has_plan")), "cwd": s.get("cwd"), "kind": s.get("kind")},
+                          None, {"state": "gone"}, conduct_state, False, c, now)
+        if "refuse" not in plan:
+            acts = [{**a, "ref": ref, "adopt": True, "stop": None} for a in plan["actions"]]
+            return {"ref": ref, "how": "resume", "actions": acts, "entry": plan["entry"], "branch": branch,
+                    "worktree": worktree}
+        break  # the newest one decides: an older transcript is older work
+    name = session_name(ref)
+    path = str(prompt.get("path") or "")
+    act = {"do": "launch", "ref": ref, "path": path, "name": name, "adopt": True,
+           "argv": _argv_launch(c, name, path, land_note(branch, worktree)), "env": session_env(ref)}
+    entry = {"ref": ref, "name": name, "sid": None, "stage": "plan", "state": "working", "launched_at": now,
+             "stage_at": now, "retired": [], "path": path, "adopted": True}
+    return {"ref": ref, "how": "fresh", "actions": [act], "entry": entry, "branch": branch, "worktree": worktree}
+
+
 def command_line(a: dict[str, Any]) -> str:
     """One action in words, for the report and ``--dry-run``."""
     import shlex
@@ -684,6 +786,8 @@ def command_line(a: dict[str, Any]) -> str:
     if a["do"] == "launch":
         env = " ".join(f"{k}={v}" for k, v in a["env"].items())
         return f"launch {a['ref']}: {env} {shlex.join(a['argv'])}"
+    if a["do"] == "resume" and a.get("adopt"):
+        return f"adopt {a['ref']} ({a['do']}): {shlex.join(a['argv'])}"
     if a["do"] == "resume":
         return (f"resume {a['ref']} (ask {a['ask_id']}): {a['argv'][0]} stop {short_id(a['stop'])}; "
                 f"{shlex.join(a['argv'])}")

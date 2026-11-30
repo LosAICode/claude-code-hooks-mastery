@@ -369,7 +369,7 @@ def payload_path(cfg: dict[str, Any], n: int) -> Path:
     return Path(cfg["dir"]) / f"payload-{n}.json"
 
 
-QUEUE_OPS = ("start", "cancel", "remove", "close", "open")  # CC66: what a starts/<id> doc may ask
+QUEUE_OPS = ("start", "cancel", "remove", "close", "open", "adopt")  # CC66; CC70: adopt <ref>
 QUEUE_DOC = "_queue"  # CC66: the starts/_queue doc closes or opens the whole queue
 ANSWER_KINDS = ("approve", "change", "hold")
 
