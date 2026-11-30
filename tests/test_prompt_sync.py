@@ -156,6 +156,28 @@ def test_due_waits_on_a_running_sync_and_times_it_out(tmp_path):
     assert ps.due(st(running={"n": 2, "at": T - 601}), "new", board(), T, c)[0] == "timeout"
 
 
+def test_a_timed_out_sync_clears_the_hash_so_the_next_tick_pushes(tmp_path):
+    """CC83: a sync that never wrote its out file: its board is pushed again on the next tick, and it says so."""
+    c = cfg(tmp_path)
+    s = st(running={"n": 4, "at": T - 601, "name": "cc-sync-4"}, hash="h")
+    assert ps.due(s, "h", board(), T, c)[0] == "timeout"
+    assert ps.timed_out(s) == "sync 4: timed out: pushed again next tick"
+    assert s["hash"] is None and s["running"] is None
+    assert s["board_error"] == {"n": 4, "error": "timed out"}
+    assert ps.due(s, "h", board(), T + 120, c)[0] == "push"
+
+
+def test_a_sync_that_finishes_cleanly_keeps_its_hash(tmp_path):
+    """CC83: only a timeout (or CC82's board_set false) clears the hash; a clean finish does not."""
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir(exist_ok=True)
+    ps.out_path(c, 4).write_text(json.dumps({"answers": {}, "board_set": True}))
+    s = st(running={"n": 4, "at": T - 60}, hash="h")
+    ps.ingest(c, s, T, lambda *a: None, set(), lambda: None)
+    assert s["hash"] == "h" and s["board_error"] is None
+    assert ps.due(s, "h", board(), T, c)[0] != "push"
+
+
 # --- argv -----------------------------------------------------------------------------------------------------------
 
 def test_the_sync_session_runs_hooks_off_in_dontask_with_only_the_page_tools(tmp_path):
@@ -550,12 +572,15 @@ def test_pause_all_on_the_page_turns_the_conductor_off_before_it_starts_anything
 
 def test_a_timed_out_sync_is_stopped_and_the_next_tick_starts_again(sbox, tmp_path, capsys):
     (tmp_path / "sync").mkdir()
-    (tmp_path / "sync" / "sync.json").write_text(json.dumps({"n": 1, "running": {"n": 1, "at": T - 3600, "name": "cc-sync-1"}}))
+    (tmp_path / "sync" / "sync.json").write_text(json.dumps({"n": 1, "running": {"n": 1, "at": T - 3600, "name": "cc-sync-1"},
+                                                            "hash": "old"}))
     set_agents(tmp_path, [{"name": "cc-sync-1", "sessionId": "5f00d001-0000-4000-8000-000000000007", "pid": 7,
                            "status": "busy"}])
     assert run("conduct", "off") == 0
     assert run("conduct") == 0
     assert "stop 5f00d001" in argv_lines(tmp_path) and sync_state(tmp_path)["running"] is None
+    assert "sync 1: timed out: pushed again next tick" in capsys.readouterr().out  # CC83: the log says so
+    assert sync_state(tmp_path)["hash"] is None and sync_state(tmp_path)["board_error"]["n"] == 1
     assert run("conduct") == 0 and len(sync_lines(tmp_path)) == 1  # retried as sync 2
 
 

@@ -4660,7 +4660,8 @@ def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[
         for a in inp["agents"]:
             if a.get("name") == name and a.get("pid") and a.get("sessionId"):
                 run([c["claude_bin"], "stop", pcd.short_id(a["sessionId"])])
-        sst["running"] = None
+        sync.setdefault("msgs", []).append(ps.timed_out(sst))  # CC83: pushed again next tick
+        sync["board_error"] = sst["board_error"]
     for sid in ps.sweep(inp["agents"], sst.get("running")):
         run([c["claude_bin"], "stop", sid])
     if what in ("push", "poll"):

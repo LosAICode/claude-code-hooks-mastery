@@ -1547,7 +1547,9 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   is false (or missing and the `error` names the board), the saved hash is cleared, so the next tick pushes again,
   and the log says `sync <n>: board not set: <error>: pushed again next tick`. The Sync line shows
   `last push failed: sync <n>: …` until a sync sets the board. Answers, starts, needs and pause in that file still
-  count. (2) The conductor decides and acts. (3) The **board** is
+  count. CC83: a sync that writes no out file within `timeout_s` is stopped the same way: the hash is cleared, so
+  the next tick pushes again, and the log says `sync <n>: timed out: pushed again next tick`. (2) The conductor
+  decides and acts. (3) The **board** is
   rebuilt (texts capped at `text_cap` 20 KB, everything through `redact()`: keys, tokens, `password=` values, URL
   credentials, and any email that is not `@neurogen.invalid`). Then **`due`**: push when the board changed (the pace
   numbers do not count), else while a card waits poll every `poll_fast_s` 300 for `fast_window_s` 2 h after the
