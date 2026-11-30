@@ -17,7 +17,7 @@ import prompt_asks as pa
 import prompt_center as pc
 import prompt_conduct as pcd
 from test_command_center_cc9 import NOW, box, fakebin, run, write_prompt  # noqa: F401
-from test_conduct import FAKE_CLAUDE, T, agent, argv_lines, cbox, set_agents  # noqa: F401
+from test_conduct import FAKE_CLAUDE, T, agent, argv_lines, cbox, conductor_state, set_agents  # noqa: F401
 from test_prompt_join import session, write_sessions
 
 
@@ -1104,3 +1104,41 @@ def test_a_tick_writes_a_page_answer_into_the_prompt_and_the_row_leaves_needs_yo
     b = payload(tmp_path, 2)["board"]
     assert not [i for i in b["needs"] if i["ref"] == "ops/CC96"]
     assert b["needs_applied_at"] == "2026-10-30T15:58:00-04:00"
+
+
+# --- CC70: Adopt on the page -------------------------------------------------------------------------------------------
+
+def test_ingest_carries_an_adopt_press_as_its_own_op(tmp_path):
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 3, "at": T - 60})
+    ops = []
+    starts = {"ops_CC97": {"ref": "ops/CC97", "at": "2026-10-30T15:57:00-04:00", "op": "adopt"}}
+    ps.out_path(c, 3).write_text(json.dumps({"answers": {}, "starts": starts}))
+    msgs = ps.ingest(c, s, T, None, set(), None, lambda op, ref: ops.append((op, ref)) or "queued")
+    assert ops == [("adopt", "ops/CC97")] and s["start_applied_at"] == "2026-10-30T15:57:00-04:00"
+    assert msgs == ["adopt from the page (2026-10-30T15:57:00-04:00): queued"]
+    assert not ps.queue_op_ok("adopt", ps.QUEUE_DOC)  # adopt names a prompt, never the whole queue
+
+
+def test_a_stuck_prompt_shows_on_the_board_and_an_adopt_press_launches_it_land_only(sbox, tmp_path, capsys):
+    """CC70: an on-branch prompt whose session is gone is under "Stuck, no session"; the page's Adopt is taken in by
+    the next tick, which (no transcript to resume) starts a fresh session told to land the branch."""
+    write_prompt(sbox, "ops/Ops-CC97-Stuck.md", {"id": "CC97", "status": "on-branch", "title": "Stuck one",
+                                                "session_id": "dead0000-0000-4000-8000-000000000097"})
+    assert run("conduct") == 0  # pushes sync 1
+    b = payload(tmp_path, 1)["board"]
+    assert [r["ref"] for r in b["adoptable"]] == ["ops/CC97"] and b["adoptable_total"] == 1
+    assert b["adoptable"][0]["status"] == "on-branch" and b["adoptable"][0]["queued"] == ""
+    assert not any("cc-ops-CC97" in x for x in argv_lines(tmp_path))  # nothing adopts it without a press
+    (tmp_path / "sync" / "out-1.json").write_text(json.dumps(
+        {"answers": {}, "starts": {"ops_CC97": {"ref": "ops/CC97", "at": "2026-10-30T16:05:00-04:00", "op": "adopt"}}}))
+    capsys.readouterr()
+    assert run("conduct") == 0
+    out = capsys.readouterr().out
+    assert "adopt from the page" in out and "start  ops/CC97" in out
+    launch = [x for x in argv_lines(tmp_path) if "cc-ops-CC97" in x]
+    assert len(launch) == 1 and "--permission-mode plan" in launch[0]
+    assert "land and prove it, rebuild nothing" in (tmp_path / "state" / "claude-argv").read_text()  # its 2nd line
+    e = conductor_state(tmp_path)["sessions"]["ops/CC97"]
+    assert e["adopted"] is True and conductor_state(tmp_path)["adopt"] == []
