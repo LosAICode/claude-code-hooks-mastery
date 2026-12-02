@@ -5,7 +5,7 @@ The page (a NeuroGenServer master-admin route, CC73-CC75) and the conductor tick
 
 - ``board.json``: written by every tick that got its inputs, sync on or off (``write_board``: a temp file in the same
   folder, then ``os.replace``; mode 0600). Every string in it passes ``prompt_sync.redact``.
-- ``inbox/<id>.json``: one file per press, ``{v: 1, id, kind, ref | ask_id, answer_kind, text, at, by}``, at most
+- ``inbox/<id>.json``: one file per press, ``{v: 1, id, kind, ref | ask_id | sid, answer_kind, text, at, by}``, at most
   16 KB. A name ending ``.tmp`` is a write in progress and is not read. ``take_in`` applies each file, oldest ``at``
   first, through the functions ``prompt_sync.ingest`` uses (``apply_answers``, ``apply_pause``,
   ``apply_queue_op``), then renames it ``.done``: taken in exactly once. A malformed file becomes ``.bad`` and is never
@@ -14,7 +14,9 @@ The page (a NeuroGenServer master-admin route, CC73-CC75) and the conductor tick
 
 Kinds: ``answer`` (``ask_id``, ``answer_kind`` approve|change|hold, ``text``), ``start`` / ``cancel`` / ``remove``
 (``ref``), ``queue`` (``text`` close|open), ``pause`` / ``resume`` (``prompts.conduct.enabled``), ``auto_start`` and
-``auto_approve`` (``text`` on|off). No kind restarts a unit, runs a command or spends credits.
+``auto_approve`` (``text`` on|off), ``stop`` (``sid``) and ``message`` (``sid``, ``text``; CC89), ``sid`` a full session
+id. No kind restarts a unit or spends credits. The only command a kind runs itself is ``stop``'s: one ``claude stop <short
+id>``, for a background session this tick listed.
 Inbox presses never read or move the Artifact's ``start_applied_at`` mark: they are ordered by their own ``at``.
 """
 from __future__ import annotations
@@ -39,7 +41,9 @@ KEEP_CAP = 500
 TEXT_CAP = 4000
 FILE_MAX = 700_000  # CC87: board.json's size, in bytes
 ROWS_KEPT = 200
-KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve")
+KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve", "stop",
+         "message")
+SID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -132,6 +136,11 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
         return "queue text must be close or open"
     elif kind in ("auto_approve", "auto_start") and got.get("text") not in ("on", "off"):
         return f"{kind} text must be on or off"
+    elif kind in ("stop", "message"):
+        if not (isinstance(got.get("sid"), str) and SID.fullmatch(got["sid"])):
+            return "sid must be a full session id"
+        if kind == "message" and not str(got.get("text") or "").strip():
+            return "missing text"
     return None
 
 
@@ -148,11 +157,17 @@ def _park(path: Path, suffix: str, now: float) -> None:
 def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, str], Any],
           pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
           auto_approve: Callable[[bool], Any] | None = None, resume_on: Callable[[], Any] | None = None,
-          auto_start: Callable[[bool], Any] | None = None) -> tuple[bool, str]:
+          auto_start: Callable[[bool], Any] | None = None, stop: Callable[[str], tuple[bool, str]] | None = None,
+          message: Callable[[str, str], tuple[bool, str]] | None = None) -> tuple[bool, str]:
     """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates.
     CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls;
-    CC84: ``resume_on`` is ``cc conduct on``'s and ``auto_start`` ``cc conduct auto-start on|off``'s."""
+    CC84: ``resume_on`` is ``cc conduct on``'s and ``auto_start`` ``cc conduct auto-start on|off``'s;
+    CC89: ``stop`` and ``message`` are ``command_center.desk_stop`` and ``desk_message``."""
     kind = got["kind"]
+    if kind == "stop":
+        return stop(got["sid"]) if stop else (False, "stop: not available here")
+    if kind == "message":
+        return message(got["sid"], got["text"]) if message else (False, "message: not available here")
     if kind == "auto_approve":
         if auto_approve is None:
             return False, "auto-approve: not available here"
@@ -182,8 +197,9 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
 def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Callable[[str, str, str], Any],
             pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
             known_ref: Callable[[str], bool], auto_approve: Callable[[bool], Any] | None = None,
-            resume_on: Callable[[], Any] | None = None, auto_start: Callable[[bool], Any] | None = None
-            ) -> dict[str, int]:
+            resume_on: Callable[[], Any] | None = None, auto_start: Callable[[bool], Any] | None = None,
+            stop: Callable[[str], tuple[bool, str]] | None = None,
+            message: Callable[[str, str], tuple[bool, str]] | None = None) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
     ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick)."""
     d = Path(directory)
@@ -219,7 +235,8 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
         good.append((ps._epoch(got["at"]), got["id"], path, got))
     for _, fid, path, got in sorted(good, key=lambda g: (g[0], g[1])):
         try:
-            ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start)
+            ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start,
+                             stop, message)
         except Exception as e:  # noqa: BLE001 - the file stays; the next tick tries again
             rows = [r for r in rows if r.get("id") != fid]  # one row per waiting press, not one per tick
             rows.append(_row(fid, got["kind"], got["at"], now, False, f"not applied, kept: {type(e).__name__}: {e}"))

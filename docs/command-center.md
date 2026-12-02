@@ -1775,16 +1775,32 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   The file is written to a temp file in the same folder, then `os.replace`d, with mode 0600. Every string passes
   `prompt_sync.redact`. A part that fails is `null` and is named on the `desk:` line; it never stops the write.
 - **`inbox/<id>.json`, in.** The page writes one file per press, at most 16 KB:
-  `{v: 1, id, kind, ref | ask_id, answer_kind, text, at, by}`. `id` (`[A-Za-z0-9_-]{1,64}`) must match the file
+  `{v: 1, id, kind, ref | ask_id | sid, answer_kind, text, at, by}`. `id` (`[A-Za-z0-9_-]{1,64}`) must match the file
   name. Write it as `<id>.json.tmp` and rename it: a `.tmp` name is never read. Kinds:
   - `answer`: `ask_id`, `answer_kind` approve, change or hold, and `text`;
   - `start`, `cancel`, `remove`: `ref`, a prompt;
   - `queue`: `text` close or open;
   - `pause`: the conductor goes off; `resume`: it goes back on (CC84). Both write `enabled` only;
   - `auto_start`: `text` on or off (CC84, the same setter as `cc conduct auto-start`);
-  - `auto_approve`: `text` on or off (CC77, the same setter as `cc conduct auto-approve`).
+  - `auto_approve`: `text` on or off (CC77, the same setter as `cc conduct auto-approve`);
+  - `stop` (CC89): `sid`, the full session id. One `claude stop <short id>` for a **background** session the tick
+    lists. Its conductor entry becomes `parked` in the same step, so it is not relaunched, and its open plan, question and
+    cost asks are closed with "stopped by the owner". A `review` ask stays open: closed, the landed prompt would never
+    ship. The prompt's status, worktree, branch and transcript stay. An entry whose process already ended is only parked.
+    - **Refused, nothing runs** (`prompt_ready.stop_refusal` for the last three): a session not on the board, a hand
+      terminal ("close it in its terminal"), a `cc-sync-*` session; one that holds the restart window or a deploy lock
+      (when the holder names no session, every stop is refused until it closes); one with a `git merge`, `commit`, `push`
+      or `rebase`, a deploy-run or a restart running under it; and every one while a main repo has a half-done merge.
+    - A failed `claude stop` is a result row with `ok: false`; the entry is not parked and the press is not retried.
+  - `message` (CC89): `sid` and `text`. It goes to the session's inbox (`prompt_inbox`, kind `owner`), marked as the
+    owner's words from the desk. Hand terminals can get one, `cc-sync-*` sessions cannot. A busy session reads it at its
+    next Bash call; any other one at its next prompt, answer or resume. It wakes nobody. It is **not an owner OK** for a
+    restart, a cost or a delete: `prompt_quote` reads only what the owner typed in that session.
 
-  No kind restarts a unit, runs a command or spends credits. CC75 adds the rest.
+  `start` (or the Artifact's adopt) of a **parked** prompt resumes its own conversation (CC89, `unpark`): it records one
+  answered ask, and `decide` resumes it as it does any answer. Before CC89 a parked entry could not come back.
+
+  No kind restarts a unit or spends credits. The only command a kind runs itself is `stop`'s one `claude stop`.
 - **Taken in once.** Each tick takes in the inbox before `decide`, so an answer resumes its session in the same tick,
   as an Artifact answer does. The Artifact's out file is taken in first. Files are applied oldest `at` first, through
   the same functions as `prompt_sync.ingest`: `apply_answers`, `apply_pause`, `apply_queue_op`. Then:
@@ -1806,7 +1822,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
   nothing and takes nothing in.
 
-Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), `tests/test_desk_stop_message.py` (CC89), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
 
 ## Auto-approve plans (CC77, 2026-11-29)

@@ -3904,6 +3904,112 @@ def _adopt_plan_for(view: View, ref: str, c: dict[str, Any], st: dict[str, Any])
     return pcd.adopt_prompt_plan(got["prompt"], got["sessions"], got["live"], got["worktrees"], st, c, view.now)
 
 
+def desk_target(agents: list[dict[str, Any]], state: dict[str, Any], sid: str
+                ) -> tuple[dict[str, Any] | None, str | None]:
+    """CC89: (the listed agent whose full id is ``sid``, the ref of the conductor entry it runs); (None, None) = not on
+    the board. Exact ids only."""
+    import prompt_conduct as pcd
+
+    row = next((a for a in listed_agents(agents) if a["sessionId"] == sid), None)
+    ref = next((r for r, e in state["sessions"].items()
+                if (pcd._row_for(e, agents) or {}).get("sessionId", e.get("sid")) == sid), None)
+    return row, ref
+
+
+def desk_stop(view: View, c: dict[str, Any], agents: list[dict[str, Any]], sid: str,
+              run: Callable[[list[str], dict[str, str]], tuple[int, str]]) -> tuple[bool, str]:
+    """CC89: the desk's ``stop``: one ``claude stop`` for a listed background session, its conductor entry parked, its open
+    asks closed (a review stays open: closed, the prompt would never ship). Prompt, branch and transcript stay. The caller
+    holds the tick lock. The agents row is marked stopped, for this tick's board."""
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import prompt_ready as pr
+    import prompt_run as prun
+    import prompt_sync as ps
+    import session_tracker
+
+    state, short = pcd.load_state(), pcd.short_id(sid)
+    row, ref = desk_target(agents, state, sid)
+    if row is None and ref is None:
+        return False, f"stop {short}: not on the board"
+    if row:
+        if str(row.get("name") or "").startswith(ps.NAME + "-"):
+            return False, f"stop {short}: refused, it is a sync session (it ends by itself)"
+        if row.get("kind") != "background":
+            return False, f"stop {short}: refused, close it in its terminal"
+        try:
+            lock = prun.lock_path(view.unit_map())
+        except (OSError, ValueError):
+            lock = prun.DEPLOY_LOCK
+        why = pr.stop_refusal(sid, row.get("pid"), session_tracker.restart_window(view.cfg, view.now),
+                              [lock, pr.DEPLOY_RUN_LOCK], [os.path.expanduser(str(view.spec["repo"])), str(pcd.REPO)])
+        if why:
+            return False, f"stop {short}: refused, {why}. Try again later"
+        rc, text = run([c["claude_bin"], "stop", short], {})
+        if rc != 0:
+            return False, f"stop {short} failed (exit {rc}): {' '.join(text.split())[:160]}"
+        row.update(pid=None, status=None, state="stopped")
+    if ref is None:
+        return True, f"stopped {short}; its conversation is kept (/resume {sid})"
+    state["sessions"][ref].update(sid=sid, state="parked")
+    pcd.save_state(state)
+    for a in pa.load():
+        if a.get("prompt") == ref and a.get("kind") != "review" and not a.get("applied_at"):
+            if not a.get("answer_kind"):
+                pa.answer(a["id"], "stopped by the owner", "hold", now=view.now)
+            pa.mark_applied(a["id"], now=view.now)
+    return True, f"{'stopped' if row else 'its process had ended:'} {short}; {ref} is parked (Start brings it back)"
+
+
+def desk_message(view: View, agents: list[dict[str, Any]], sid: str, text: str) -> tuple[bool, str]:
+    """CC89: the desk's ``message``: the owner's words into the session's inbox; the hooks deliver it. It wakes nobody."""
+    import prompt_conduct as pcd
+    import prompt_inbox as pin
+    import prompt_sync as ps
+
+    short = pcd.short_id(sid)
+    row, ref = desk_target(agents, pcd.load_state(), sid)
+    if row is None and ref is None:
+        return False, f"message {short}: not on the board"
+    if str((row or {}).get("name") or "").startswith(ps.NAME + "-"):
+        return False, f"message {short}: refused, it is a sync session"
+    pin.send(sid, "owner", "From the owner, via the desk (not an owner OK for a restart, a cost or a delete): "
+             + text.strip(), ref=ref, frm="desk", now=view.now)
+    when = ("at its next Bash call" if (row or {}).get("status") == "busy" else
+            "when it gets its next prompt, or is answered or resumed")
+    return True, f"message to {short} is in its inbox: it reads it {when}"
+
+
+def unpark(view: View, ref: str) -> str | None:
+    """CC89: a Start or Adopt of a parked prompt resumes its own conversation, through ``decide``'s answered-ask path (an
+    unapplied answer already there is that ask). None: nothing to resume, the caller goes on (a parked entry that never
+    had a session is dropped)."""
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+
+    p, state = find_prompt(view, ref), pcd.load_state()
+    r = ref_of(p)
+    e = state["sessions"].get(r)
+    if not e or e["state"] != "parked" or p.status in pcd.FINISHED:
+        return None
+    sid = e.get("sid") or (e.get("retired") or [None])[-1]
+    if not sid:
+        del state["sessions"][r]
+        pcd.save_state(state)
+        return None
+    due = [a for a in pa.load() if a.get("prompt") == r and a.get("answer_kind") and not a.get("applied_at")
+           and pcd._epoch(a.get("at")) >= e["launched_at"] - 1]  # as ``decide`` reads them
+    for a in due:
+        if a["answer_kind"] == "hold":
+            pa.mark_applied(a["id"], now=view.now)
+    if not any(a["answer_kind"] != "hold" for a in due):
+        ask = pa.add(r, sid, "question", text="parked: start it again?", now=view.now)
+        pa.answer(ask["id"], "The owner started you again from the desk. Carry on.", "approve", now=view.now)
+    e["state"] = "waiting_owner"
+    pcd.save_state(state)
+    return f"{r} was parked: its session {pcd.short_id(sid)} resumes"
+
+
 def _ref_or(view: View, ref: str) -> str:
     """The prompt's module/ID, else the ref as given."""
     try:
@@ -4012,9 +4118,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
         def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
             if op == "start":
-                line = queue_add(view, ref)
+                line = unpark(view, ref) or queue_add(view, ref)
             elif op == "adopt":  # CC70: inside this tick's lock; decide applies it below
-                line = adopt_queue(view, ref, c)
+                line = unpark(view, ref) or adopt_queue(view, ref, c)
             elif op == "cancel" and adopt_unqueue(_ref_or(view, ref)):
                 line = f"adopt of {ps.redact(ref)[:80]} cancelled before it started"
             elif op in ("cancel", "remove"):
@@ -4051,6 +4157,14 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             set_auto_start(on_)
             c["auto_start"] = on_
 
+        def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+            try:
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                                   env={**os.environ, **env})
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return 1, type(e).__name__
+            return r.returncode, (r.stdout + r.stderr)
+
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
             applied = sst.get("needs_applied_at")
             sync["msgs"] = ps.ingest(scfg, sst, view.now, answer,
@@ -4080,7 +4194,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
                                                {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
                                                answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
-                                               resume_on=resume_on, auto_start=auto_start)
+                                               resume_on=resume_on, auto_start=auto_start,
+                                               stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
+                                               message=lambda sid, t: desk_message(view, inp["agents"], sid, t))
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -4103,14 +4219,6 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         out["auto"] = auto
         errors: list[str] = []
         if not args.dry_run and on:
-            def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
-                try:
-                    r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
-                                       env={**os.environ, **env})
-                except (OSError, subprocess.TimeoutExpired) as e:
-                    return 1, type(e).__name__
-                return r.returncode, (r.stdout + r.stderr)
-
             def claim(ref: str, sid: str) -> int:
                 return cmd_claim(View(view.cfg, view.now), parse_args(["claim", ref, "--session", sid]))
 
@@ -4479,7 +4587,7 @@ def session_group(entry: dict[str, Any] | None, agent: dict[str, Any] | None, tr
     status = (agent or {}).get("status")
     reason = " ".join(str(tracker.get("waiting_reason") or "").split())
     if (entry or {}).get("state") == "parked":
-        return "parked", "Parked: Retry it from its card."
+        return "parked", "Parked: Start brings it back."
     if text.startswith("stalled:"):
         return "stalled", ps.redact(text)[:160]
     if ask:
@@ -4750,7 +4858,7 @@ def calm_words(text: str) -> str:
 READY_DO = {"needs owner": "answer its needs_owner (cc set <ref> --needs-owner \"answered: …\"); the conductor starts it",
             "costs credits": "press Start in Start next (it spends credits): the conductor starts it next tick",
             "not in `only`": "not in the queue: press Start on it, or open the queue",
-            "parked": "Retry it from its card, or `cc conduct add` it again"}
+            "parked": "Start it again: its own session resumes"}
 
 
 def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[str]], titles: dict[str, str]) -> None:

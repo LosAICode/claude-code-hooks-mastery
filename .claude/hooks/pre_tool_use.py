@@ -231,9 +231,10 @@ def main():
         with open(log_path, 'w') as f:
             json.dump(log_data, f, indent=2)
 
-        # CC40: a restart-window notice reaches a session mid-turn (other messages wait for its next prompt)
+        # CC40: a restart-window notice reaches a session mid-turn, CC89: so does the owner's desk message (the
+        # others wait for its next prompt)
         if tool_name == 'Bash':
-            window = inbox_text(input_data.get('session_id'), ("window",))
+            window = inbox_text(input_data.get('session_id'), ("window", "owner"))
             if window:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": window}}))
         
