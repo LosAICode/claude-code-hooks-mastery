@@ -953,11 +953,25 @@ def test_a_plan_card_from_a_conductor_session_is_ready(sbox, tmp_path, monkeypat
 
 
 def test_board_words_drop_the_memory_numbers_so_a_hovering_floor_never_pushes():
-    """CC68 verify: "memory below floor: 2.2 GB < 2.5 GB" in Next/stops changed the hash each tick (a billed sync)."""
+    """CC68 verify: a moving number in Next/stops changed the hash each tick (a billed sync). CC84: the texts come from
+    ``decide`` itself, so new wording ``calm_words`` does not know fails here."""
     import command_center as cc
-    assert cc.calm_words("memory below floor: 2.2 GB < 2.5 GB") == cc.calm_words("memory below floor: 2.4 GB < 2.5 GB")
-    assert cc.calm_words("MemAvailable 1.20 GB < 1.5 GB") == "MemAvailable low"
-    assert cc.calm_words("pace 91% of the week >= 90%: none start") == "pace >= 90%: none start"
+    import prompt_conduct as pcd
+    from test_conduct import auto, cand, inp
+
+    def calmed(**over):
+        out = pcd.decide({}, inp(**{"cfg": auto(), "mem_gb": 4.0, "candidates": [cand(1)], **over}))
+        (stop,) = out["stops"]
+        assert out["next"][0]["why"] == stop
+        return cc.calm_words(stop)
+
+    assert calmed(mem_gb=2.2) == calmed(mem_gb=2.4) == "Memory is below the 2.5 GB floor"
+    assert (calmed(guard="MemAvailable 1.20 GB < 1.5 GB") == calmed(guard="MemAvailable 1.31 GB < 1.5 GB")
+            == "Memory is below the 1.5 GB floor")
+    assert (calmed(guard="memory pressure avg10 25.0 > 20") == calmed(guard="memory pressure avg10 31.4 > 20")
+            == "Memory is under pressure")
+    assert (calmed(pace=91.0) == calmed(pace=97.0)
+            == "This week's usage is at or over the 90% limit: running sessions finish, none start")
 
 
 # --- CC69: every live session in Working now ------------------------------------------------------------------------

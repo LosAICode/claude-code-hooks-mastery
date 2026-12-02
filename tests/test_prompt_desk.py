@@ -12,9 +12,11 @@ try:
     import prompt_desk as pdesk
 except ImportError:  # before CC72: the tests fail one by one, not at collection
     pdesk = None
+import prompt_asks as pa
+import prompt_conduct as pcd
 import prompt_sync as ps
 from test_command_center_cc9 import NOW, box, fakebin, run, write_prompt  # noqa: F401
-from test_conduct import T, cbox  # noqa: F401
+from test_conduct import T, agent, argv_lines, auto, cand, cbox, entry, inp, set_agents  # noqa: F401
 
 LATER = "2026-10-30T16:05:00-04:00"
 EARLIER = "2026-10-30T15:00:00-04:00"
@@ -76,6 +78,11 @@ def test_board_written_atomically_when_sync_off(cbox, tmp_path, capsys):
     assert doc["v"] == 1 and doc["written_at"] and isinstance(doc["board"], dict)
     assert {"modules", "proofs_owed", "last_deploy", "deploy_ready", "results"} <= set(doc)
     assert any(r["ref"] == "ops/CC99" for r in doc["board"]["start"])
+    k = doc["board"]["conduct"]  # CC84: the conductor block, from the same values
+    assert doc["conductor"] == {
+        "enabled": True, "auto_start": True, "auto_approve_plans": False, "cap_mode": k["mode"], "cap": k["cap"],
+        "working": k["working"], "cap_max": k["cap_max"], "mem_gb": k["mem_gb"], "stops": []}
+    assert "auto_start" not in k
     assert (path.stat().st_mode & 0o777) == 0o600
     assert (desk / "inbox").is_dir() and not [p for p in desk.iterdir() if p.name.endswith(".tmp")]
 
@@ -221,6 +228,86 @@ def test_auto_approve_inbox_kind_calls_the_same_setter(cbox, tmp_path, capsys, m
     assert run("conduct") == 0
     assert calls == [True, False]
     assert json.loads((tmp_path / "config.json").read_text())["prompts"]["conduct"]["auto_approve_plans"] is False
+
+
+def desk_config(tmp_path, **conduct):
+    """The box's config with the desk on; (config path, desk folder)."""
+    path, desk = tmp_path / "config.json", tmp_path / "desk"
+    c = json.loads(path.read_text())
+    c["prompts"]["conduct"].update(desk={"enabled": True, "dir": str(desk)}, **conduct)
+    path.write_text(json.dumps(c, indent=2))
+    return path, desk
+
+
+def test_auto_start_kind_calls_the_same_setter(cbox, tmp_path, capsys, monkeypatch):
+    """CC84: an ``auto_start`` press goes through ``set_auto_start`` (``cc conduct auto-start``), in the same tick."""
+    import command_center as cc
+
+    calls, real = [], cc.set_auto_start
+    monkeypatch.setattr(cc, "set_auto_start", lambda on: calls.append(on) or real(on))
+    path, desk = desk_config(tmp_path, cap=0)
+    before = json.loads(path.read_text())
+    for fid, word, value in (("d1", "off", False), ("d2", "on", True)):
+        press(desk, fid, "auto_start", text=word)
+        assert run("conduct") == 0
+        assert f"auto start {word.upper()}" in capsys.readouterr().out.splitlines()[0]
+        after = json.loads(path.read_text())
+        assert after["prompts"]["conduct"].pop("auto_start") is value and after == before
+        assert json.loads((desk / "board.json").read_text())["conductor"]["auto_start"] is value
+        assert results(desk)[-1]["text"] == f"auto start: {word.upper()}"
+    press(desk, "d3", "auto_start", text="maybe")
+    assert run("conduct") == 0
+    assert calls == [False, True] and (desk / "inbox" / "d3.bad").exists()
+    assert results(desk)[-1]["text"] == "malformed: auto_start text must be on or off"
+
+
+def test_pause_then_resume_write_only_enabled(cbox, tmp_path, capsys):
+    """CC84: ``resume`` is ``pause``'s way back, and its tick already resumes an answered session."""
+    path, desk = desk_config(tmp_path, cap=0, auto_start=False)
+    before = json.loads(path.read_text())
+    sid = "dddd4444-0000-0000-0000-000000000004"
+    write_prompt(cbox, "ops/Ops-CC99-X.md", {"id": "CC99", "status": "running", "session_id": sid})
+    set_agents(tmp_path, [agent("cc-ops-CC99", sid, "idle")])
+    pcd.save_state({"sessions": {"ops/CC99": entry("ops/CC99", sid, state="waiting_owner", at=T - 600)}})
+    ask = pa.add("ops/CC99", sid, "plan", text="the plan", now=T - 60)
+    press(desk, "p1", "pause")
+    assert run("conduct") == 0
+    paused = json.loads(path.read_text())
+    assert paused["prompts"]["conduct"]["enabled"] is False
+    paused["prompts"]["conduct"]["enabled"] = True
+    assert paused == before
+    doc = json.loads((desk / "board.json").read_text())
+    assert doc["conductor"]["enabled"] is False and doc["conductor"]["auto_start"] is False
+    pa.answer(ask["id"], "", "approve", now=T - 30)
+    assert run("conduct") == 0 and argv_lines(tmp_path) == []  # paused: the answered session waits
+    press(desk, "r1", "resume")
+    assert run("conduct") == 0
+    assert json.loads(path.read_text()) == before
+    assert any("--resume" in x for x in argv_lines(tmp_path))
+    assert json.loads((desk / "board.json").read_text())["conductor"]["enabled"] is True
+    assert results(desk)[-1]["text"] == "resume: conduct ON"
+
+
+@pytest.mark.parametrize("over,cfg,why", [
+    ({}, {"enabled": False}, "Pause all is on: nothing starts and answered sessions wait until you resume"),
+    ({}, {"auto_start": False}, "auto start is off: only prompts you Start will run"),
+    ({"mem_gb": 2.1}, {}, "Memory is 2.10 GB, below the 2.5 GB floor"),
+    ({"guard": "MemAvailable 1.20 GB < 1.5 GB"}, {}, "Memory is 1.20 GB, below the 1.5 GB floor"),
+    ({"guard": "memory pressure avg10 25.0 > 20"}, {}, "Memory is under pressure (25.0, limit 20)"),
+    ({"mem_gb": None}, {}, "Memory could not be read: nothing new starts"),
+    ({"pace": 91.0}, {},
+     "This week's usage is 91%, at or over the 90% limit: running sessions finish, none start"),
+    ({"pace": None}, {}, "No usage data, so this week's pace is unknown: nothing new starts"),
+])
+def test_conductor_block_names_why_nothing_starts(over, cfg, why):
+    c = auto(**cfg)
+    out = pcd.decide({}, inp(**{"cfg": c, "mem_gb": 4.0, "candidates": [cand(1)], **over}))
+    board = {"conduct": {"on": c["enabled"], "mode": "auto", "cap": 0, "working": 0, "waiting": 0, "cap_max": 4,
+                         "mem_gb": 2.1, "auto_approve_plans": True}, "stops": ["calmed"]}
+    got = pdesk.conductor(board, c["auto_start"], out["stops"])
+    assert got == {"enabled": c["enabled"], "auto_start": c["auto_start"], "auto_approve_plans": True,
+                   "cap_mode": "auto", "cap": 0, "working": 0, "cap_max": 4, "mem_gb": 2.1, "stops": [why]}
+    assert pdesk.doc(T, board, {}, [], got)["conductor"] == got
 
 
 def test_pause_press_turns_the_conductor_off(tmp_path):
