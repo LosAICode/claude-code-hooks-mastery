@@ -169,31 +169,49 @@ def cards(asks: list[dict[str, Any]], titles: dict[str, str], blocks: dict[str, 
 def last_text(path: str | None, tail: int = TAIL_BYTES) -> str:
     """The last assistant text in a transcript, read from its last ``tail`` bytes only (never the whole file; the cut
     first line is dropped). Sidechain (subagent) entries and tool calls are skipped; "" when there is none."""
+    return tail_activity(path, tail).get("last_text", "")
+
+
+def tail_activity(path: str | None, tail: int = TAIL_BYTES) -> dict[str, str]:
+    """CC87: what a transcript's last ``tail`` bytes say the session did last: ``last_text`` (as ``last_text``),
+    ``last_tool`` (``session_tracker.tool_summary``: a command's description, never the command), ``last_seen``,
+    ``branch`` and ``cwd``; {} when it cannot be read. A conductor session has no tracker record: this is its only
+    activity."""
+    from session_tracker import tool_summary
+
     if not path:
-        return ""
+        return {}
     try:
         with open(os.path.expanduser(path), "rb") as fh:
             size = fh.seek(0, os.SEEK_END)
             fh.seek(max(0, size - tail))
             raw = fh.read()
     except OSError:
-        return ""
+        return {}
     if size > tail:
         raw = raw.split(b"\n", 1)[-1]
-    last = ""
+    out = dict.fromkeys(("last_text", "last_tool", "last_seen", "branch", "cwd"), "")
     for line in raw.decode("utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("type") != "assistant" or row.get("isSidechain"):
+        if not isinstance(row, dict) or row.get("isSidechain"):
             continue
-        content = (row.get("message") or {}).get("content")
+        for k, v in (("last_seen", row.get("timestamp")), ("branch", row.get("gitBranch")), ("cwd", row.get("cwd"))):
+            out[k] = str(v or out[k])
+        content = (row.get("message") or {}).get("content") if row.get("type") == "assistant" else None
         if isinstance(content, list):
-            text = "\n".join(str(b.get("text") or "") for b in content
-                             if isinstance(b, dict) and b.get("type") == "text")
-            last = text.strip() or last
-    return last
+            blocks = [b for b in content if isinstance(b, dict)]
+            text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
+            out["last_text"] = text.strip() or out["last_text"]
+            for b in blocks:
+                if b.get("type") == "tool_use":
+                    given = b.get("input")
+                    out["last_tool"] = tool_summary(str(b.get("name") or ""), given if isinstance(given, dict) else {})
+    at = _epoch(out["last_seen"].replace("Z", "+00:00"))
+    out["last_seen"] = datetime.fromtimestamp(at).astimezone().isoformat(timespec="seconds") if at else ""
+    return out
 
 
 def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], conductor_sids: set[str],
