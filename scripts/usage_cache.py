@@ -39,6 +39,7 @@ DEFAULT_MEMORY_MD = "~/.claude/projects/-opt-claude-code-hooks-mastery/memory/ME
 DEFAULT_PROJECTS = "~/.claude/projects"
 STALE_S = 30 * 60
 METER_FRESH_S = 30 * 60
+METER_AHEAD_S = 5 * 60  # a conduct tick fixes its "now" at the start: a reading saved while it runs is newer
 PACE_WARN_POINTS = 10
 DIGEST_EVERY_S = 55 * 60  # cron runs */15: the digest is rebuilt on the first run an hour after the last one
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -409,7 +410,7 @@ def plan_meter(now: float) -> float | None:
         pct, at, resets = float(d["pct"]), float(d["at"]), float(d["resets_at"])
     except (KeyError, TypeError, ValueError):
         return None
-    return pct if 0 <= now - at <= METER_FRESH_S and now < resets else None
+    return pct if -METER_AHEAD_S <= now - at <= METER_FRESH_S and now < resets else None
 
 
 def summary(cache: dict[str, Any] | None, ucfg: dict[str, Any], now: float) -> dict[str, Any]:

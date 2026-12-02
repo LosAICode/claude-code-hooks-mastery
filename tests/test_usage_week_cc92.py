@@ -138,6 +138,11 @@ def test_a_fresh_reading_wins(tracker):
     assert "$1,200 · 49% used" in uc.plan_line(cache(), UCFG, NOW)
 
 
+def test_a_reading_saved_while_a_tick_runs_is_fresh(tracker):
+    meter(tracker, age=-12)  # the tick fixed its now 12 s before the status line wrote
+    assert uc.summary(cache(), UCFG, NOW)["source"] == "anthropic"
+
+
 @pytest.mark.parametrize("kw", [{"age": 1900}, {"age": -600}, {"reset": NOW - 1}, {"pct": "x"}, {"pct": None}])
 def test_a_stale_future_past_reset_or_bad_reading_falls_back(tracker, kw):
     meter(tracker, **kw)
