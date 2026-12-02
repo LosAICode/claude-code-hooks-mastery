@@ -114,7 +114,7 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
@@ -1445,6 +1445,11 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   state not written; the only command it runs is `claude agents --json`. It ignores the switch and says so when off.
 - **`conduct on|off`**: writes `prompts.conduct.enabled` in the tracker config, the only key it changes (locked,
   tmp + replace). Off: a tick reports and does nothing.
+- **Auto start (CC84, owner 11-29).** `conduct auto-start on|off` writes `prompts.conduct.auto_start`, the only key it
+  changes (absent = on). Off: only prompts you queued start (`only`, `owner_starts`, an adopt); any other candidate is
+  skipped as "auto start is off: waits for your Start". Answered sessions still resume and running ones go on. It
+  never writes `enabled`, `only` or `owner_starts`. `conduct on|off` (Pause all) is the other control and never writes
+  `auto_start`. A paid prompt waits for your Start either way.
 - **Start priority (owner 11-29).** `cc priority set <pattern>...` writes `prompts.conduct.priority` (the only key
   it changes): `cc next` sorts matching prompts first, in pattern order (a case-insensitive `module/ID` glob such
   as `ops/CC*`, or a module name such as `crm`), then the rest by module and order. The conductor walks `cc next`
@@ -1464,7 +1469,7 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   - a tick starts at most ONE more session (MemAvailable lags a launch; the next tick re-reads it), only while
     MemAvailable >= `mem_floor_gb` (2.5 GB, 1 GB above the slots guard) and the pace is under `pace_stop_pct`, up to
     `cap_max` (4). Effective cap = `min(cap_max, working + 1)`, else `working`: it never stops a running session.
-    Below the floor the tick says "memory below floor: X GB < 2.5 GB".
+    Below the floor the tick says "Memory is X GB, below the 2.5 GB floor".
   - **Paid prompts wait on the owner.** A candidate whose `cost` line names a dollar amount, credits, cents or a
     build (`prompt_conduct.paid_reason`; "0 credits", "no build", "only to build", "rides the next owner-approved
     … build" and "a paid live proof goes to the owner first" are free) is skipped as "costs credits: waits on your
@@ -1482,7 +1487,7 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
     out `mem_gb`, and `cap` in auto, so memory never relaunches a billed sync.
   - `cc conduct --dry-run --mem-floor GB` decides as if the floor were GB (refused without `--dry-run`).
 - **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (90), `cap_mode`
-  (fixed), `mem_floor_gb` (2.5), `cap_max` (4), `owner_starts` ([]), `stage_minutes`,
+  (fixed), `mem_floor_gb` (2.5), `cap_max` (4), `owner_starts` ([]), `auto_start` (true, CC84), `stage_minutes`,
   `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
   `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
   set it for cron, whose PATH is short).
@@ -1738,7 +1743,11 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   NeuroGenServer's `var/` is the web units' writable data dir, and git ignores it.
 - **`board.json`, out.** Every tick that got its inputs writes it last, with the Artifact sync on or off. A tick that
   exits early writes nothing: another tick holds the lock, or `claude agents` failed. The page shows the board's age.
-  Shape: `{v: 1, written_at, board, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  Shape: `{v: 1, written_at, conductor, board, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  - `conductor` (CC84) is the page's top line: `{enabled, auto_start, auto_approve_plans, cap_mode, cap, working,
+    cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
+    sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
+    because the board is hashed for the billed sync.
   - `board` is the same board the Artifact gets (`sync_board`, built once per tick).
   - `modules` is `project_summaries`, the `cc status` lines.
   - `proofs_owed` is `proofs_owed()`, which reads `owed_rows`.
@@ -1754,7 +1763,8 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   - `answer`: `ask_id`, `answer_kind` approve, change or hold, and `text`;
   - `start`, `cancel`, `remove`: `ref`, a prompt;
   - `queue`: `text` close or open;
-  - `pause`: the conductor goes off;
+  - `pause`: the conductor goes off; `resume`: it goes back on (CC84). Both write `enabled` only;
+  - `auto_start`: `text` on or off (CC84, the same setter as `cc conduct auto-start`);
   - `auto_approve`: `text` on or off (CC77, the same setter as `cc conduct auto-approve`).
 
   No kind restarts a unit, runs a command or spends credits. CC75 adds the rest.

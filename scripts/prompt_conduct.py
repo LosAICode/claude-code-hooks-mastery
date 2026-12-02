@@ -69,6 +69,7 @@ DEFAULTS: dict[str, Any] = {
     "plans_dir": "~/.claude/plans",
     "claude_bin": None,
     "only": [],  # CC61: when set, only these refs start (the cap-1 proof run)
+    "auto_start": True,  # CC84: false = only what the owner queued (``only``, ``owner_starts``) starts; not Pause all
     "auto_approve_plans": False,  # CC77 (owner 11-29): the tick approves a waiting plan inside the rails
 }
 
@@ -80,6 +81,15 @@ def config(spec: dict[str, Any] | None) -> dict[str, Any]:
     out = {**DEFAULTS, **{k: v for k, v in got.items() if not k.startswith("_")}}
     out["stage_minutes"] = {**DEFAULTS["stage_minutes"], **(got.get("stage_minutes") or {})}
     return out
+
+
+def plain_guard(reason: str) -> str:
+    """CC84: ``slots.guard_reason()`` as one plain sentence for the owner (the slots CLI keeps its own words)."""
+    m = re.fullmatch(r"MemAvailable ([\d.]+) GB < ([\d.]+) GB", reason)
+    if m:
+        return f"Memory is {m[1]} GB, below the {m[2]} GB floor"
+    m = re.fullmatch(r"memory pressure avg10 ([\d.]+) > ([\d.]+)", reason)
+    return f"Memory is under pressure ({m[1]}, limit {m[2]})" if m else reason
 
 
 def session_name(ref: str) -> str:
@@ -350,7 +360,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {"actions": [], "rows": [], "next": [], "stops": [], "state": st}
     acts = out["actions"]
     if not c.get("enabled"):
-        out["stops"].append("conduct is off (`conduct on` turns it on)")
+        out["stops"].append("Pause all is on: nothing starts and answered sessions wait until you resume")
         for ref, e in sessions.items():
             out["rows"].append({"ref": ref, "sid": e.get("sid"), "stage": e.get("stage"), "state": e.get("state"),
                                 "agent": None, "since": e.get("stage_at")})
@@ -438,20 +448,23 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     working = sum(1 for e in sessions.values() if e["state"] == "working")
     stop = None
     if inp["guard"]:
-        stop = inp["guard"]
+        stop = plain_guard(inp["guard"])
     elif inp["pace"] is None:
-        stop = "no usage data: the week's pace is unknown"
+        stop = "No usage data, so this week's pace is unknown: nothing new starts"
     elif inp["pace"] >= c["pace_stop_pct"]:
-        stop = f"pace {inp['pace']:.0f}% of the week >= {c['pace_stop_pct']}%: running sessions finish, none start"
+        stop = (f"This week's usage is {inp['pace']:.0f}%, at or over the {c['pace_stop_pct']}% limit: "
+                "running sessions finish, none start")
     auto = c.get("cap_mode") == "auto"
     mem = inp.get("mem_gb")
     if auto and not stop:  # CC68: the next start needs room for a session and its builder
         if mem is None:
-            stop = "memory unknown: MemAvailable could not be read"
+            stop = "Memory could not be read: nothing new starts"
         elif mem < c["mem_floor_gb"]:
-            stop = f"memory below floor: {mem:.1f} GB < {float(c['mem_floor_gb']):.1f} GB"
+            stop = f"Memory is {mem:.2f} GB, below the {float(c['mem_floor_gb']):.1f} GB floor"
     if stop:
         out["stops"].append(stop)
+    if not c["auto_start"]:  # CC84: never ``stop`` itself: what the owner queued (or adopted) still starts
+        out["stops"].append("auto start is off: only prompts you Start will run")
     # CC68: auto ramps by one per tick (MemAvailable lags a launch, so the next tick re-reads it) and never stops a
     # running session; ``cap`` = the effective cap, ``room`` = what is free whatever memory says (``ready_waits``)
     cap = min(c["cap_max"], working + 1) if auto else c["cap"]
@@ -491,6 +504,8 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
                "not in `only`" if c.get("only") and ref not in c["only"] and ref not in sessions else
                "costs credits: waits on your Start" if paid else
+               "auto start is off: waits for your Start" if not c["auto_start"] and ref not in queued
+               and ref not in sessions else
                f"tracked ({sessions[ref]['state']})" if ref in sessions else
                f"held by live session {holder[:8]}" if holder and holder in inp["live"] else
                stop if stop else

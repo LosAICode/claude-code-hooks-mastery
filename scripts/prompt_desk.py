@@ -13,7 +13,8 @@ The page (a NeuroGenServer master-admin route, CC73-CC75) and the conductor tick
 - ``results.json``: the last ``RESULTS_CAP`` presses, ``{id, kind, at, applied_at, ok, text}``; the board carries them.
 
 Kinds: ``answer`` (``ask_id``, ``answer_kind`` approve|change|hold, ``text``), ``start`` / ``cancel`` / ``remove``
-(``ref``), ``queue`` (``text`` close|open) and ``pause``. No kind restarts a unit, runs a command or spends credits.
+(``ref``), ``queue`` (``text`` close|open), ``pause`` / ``resume`` (``prompts.conduct.enabled``), ``auto_start`` and
+``auto_approve`` (``text`` on|off). No kind restarts a unit, runs a command or spends credits.
 Inbox presses never read or move the Artifact's ``start_applied_at`` mark: they are ordered by their own ``at``.
 """
 from __future__ import annotations
@@ -36,7 +37,7 @@ RESULTS_CAP = 50
 KEEP_DAYS = 14
 KEEP_CAP = 500
 TEXT_CAP = 4000
-KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "auto_approve")  # CC77: auto_approve on|off
+KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -127,8 +128,8 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
             return "ref names no prompt"
     elif kind == "queue" and got.get("text") not in ("close", "open"):
         return "queue text must be close or open"
-    elif kind == "auto_approve" and got.get("text") not in ("on", "off"):
-        return "auto_approve text must be on or off"
+    elif kind in ("auto_approve", "auto_start") and got.get("text") not in ("on", "off"):
+        return f"{kind} text must be on or off"
     return None
 
 
@@ -144,15 +145,27 @@ def _park(path: Path, suffix: str, now: float) -> None:
 
 def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, str], Any],
           pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
-          auto_approve: Callable[[bool], Any] | None = None) -> tuple[bool, str]:
+          auto_approve: Callable[[bool], Any] | None = None, resume_on: Callable[[], Any] | None = None,
+          auto_start: Callable[[bool], Any] | None = None) -> tuple[bool, str]:
     """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates.
-    CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls."""
+    CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls;
+    CC84: ``resume_on`` is ``cc conduct on``'s and ``auto_start`` ``cc conduct auto-start on|off``'s."""
     kind = got["kind"]
     if kind == "auto_approve":
         if auto_approve is None:
             return False, "auto-approve: not available here"
         auto_approve(got["text"] == "on")
         return True, f"auto-approve plans: {got['text'].upper()}"
+    if kind == "auto_start":
+        if auto_start is None:
+            return False, "auto start: not available here"
+        auto_start(got["text"] == "on")
+        return True, f"auto start: {got['text'].upper()}"
+    if kind == "resume":
+        if resume_on is None:
+            return False, "resume: not available here"
+        resume_on()
+        return True, "resume: conduct ON"
     if kind == "answer":
         ((aid, akind, applied),) = ps.apply_answers({got["ask_id"]: {"kind": got["answer_kind"], "text": got.get("text")}},
                                                     open_ids, answer)
@@ -166,7 +179,9 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
 
 def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Callable[[str, str, str], Any],
             pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
-            known_ref: Callable[[str], bool], auto_approve: Callable[[bool], Any] | None = None) -> dict[str, int]:
+            known_ref: Callable[[str], bool], auto_approve: Callable[[bool], Any] | None = None,
+            resume_on: Callable[[], Any] | None = None, auto_start: Callable[[bool], Any] | None = None
+            ) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
     ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick)."""
     d = Path(directory)
@@ -202,7 +217,7 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
         good.append((ps._epoch(got["at"]), got["id"], path, got))
     for _, fid, path, got in sorted(good, key=lambda g: (g[0], g[1])):
         try:
-            ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve)
+            ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start)
         except Exception as e:  # noqa: BLE001 - the file stays; the next tick tries again
             rows = [r for r in rows if r.get("id") != fid]  # one row per waiting press, not one per tick
             rows.append(_row(fid, got["kind"], got["at"], now, False, f"not applied, kept: {type(e).__name__}: {e}"))
@@ -240,8 +255,17 @@ def prune(inbox: Path, now: float) -> int:
     return gone
 
 
-def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], results: list[dict[str, Any]]) -> dict[str, Any]:
+def conductor(board: dict[str, Any], auto_start: bool, stops: list[str]) -> dict[str, Any]:
+    """CC84: the page's top line, from ``board["conduct"]``, the ``auto_start`` key and the tick's stops. The stops keep
+    their numbers here: this file is never hashed, while ``board["stops"]`` is (a billed sync)."""
+    k = board["conduct"]
+    return {"enabled": k["on"], "auto_start": auto_start, "cap_mode": k["mode"], "stops": list(stops),
+            **{x: k[x] for x in ("auto_approve_plans", "cap", "working", "cap_max", "mem_gb")}}
+
+
+def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], results: list[dict[str, Any]],
+        conductor: dict[str, Any] | None = None) -> dict[str, Any]:
     """The ``board.json`` document."""
-    return {"v": 1, "written_at": _iso(now), "board": board,
+    return {"v": 1, "written_at": _iso(now), "conductor": conductor, "board": board,
             **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready")},
             "results": results[-RESULTS_CAP:]}

@@ -82,8 +82,8 @@ def test_sessions_waiting_on_the_owner_do_not_count():
     assert {r["ref"]: r["state"] for r in out["rows"]} == {"ops/CC8": "waiting_owner", "ops/CC9": "waiting_owner"}
 
 
-@pytest.mark.parametrize("pace,why", [(90.0, "pace 90% of the week"), (91.5, "pace 92% of the week"),
-                                      (None, "no usage data")])
+@pytest.mark.parametrize("pace,why", [(90.0, "usage is 90%"), (91.5, "usage is 92%"),
+                                      (None, "No usage data")])
 def test_pace_at_90_percent_or_unknown_stops_new_starts(pace, why):  # CC68: was 80
     out = pcd.decide({}, inp(pace=pace, candidates=[cand(1)]))
     assert launched(out) == [] and any(why in s for s in out["stops"])
@@ -91,7 +91,7 @@ def test_pace_at_90_percent_or_unknown_stops_new_starts(pace, why):  # CC68: was
 
 def test_low_memory_stops_new_starts():
     out = pcd.decide({}, inp(guard="MemAvailable 1.20 GB < 1.5 GB", candidates=[cand(1)]))
-    assert launched(out) == [] and any("MemAvailable" in s for s in out["stops"])
+    assert launched(out) == [] and out["stops"] == ["Memory is 1.20 GB, below the 1.5 GB floor"]
 
 
 def test_needs_owner_tracked_and_held_by_a_live_session_are_skipped():
@@ -115,7 +115,7 @@ def test_off_decides_nothing():
     out = pcd.decide(st, inp(cfg=pcd.config({"conduct": {"enabled": False}}), candidates=[cand(1)],
                              agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "running"}))
     assert out["actions"] == [] and out["state"] == st
-    assert any("conduct is off" in s for s in out["stops"])
+    assert any("Pause all is on" in s for s in out["stops"])
 
 
 def test_a_plan_at_its_dialog_becomes_a_plan_ask_once():
@@ -615,10 +615,10 @@ def test_auto_mode_starts_one_per_tick_while_memory_is_above_the_floor_up_to_cap
 def test_auto_mode_starts_none_below_the_memory_floor_and_says_so():
     out = auto_tick({}, [cand(1)], mem_gb=2.1)
     assert launched(out) == []
-    assert "memory below floor: 2.1 GB < 2.5 GB" in out["stops"]
-    assert any(r["why"] == "memory below floor: 2.1 GB < 2.5 GB" for r in out["next"])
+    assert "Memory is 2.10 GB, below the 2.5 GB floor" in out["stops"]
+    assert any(r["why"] == "Memory is 2.10 GB, below the 2.5 GB floor" for r in out["next"])
     out = auto_tick({}, [cand(1)], mem_gb=None)
-    assert launched(out) == [] and any("memory unknown" in s for s in out["stops"])
+    assert launched(out) == [] and any("Memory could not be read" in s for s in out["stops"])
 
 
 def test_auto_mode_never_stops_a_running_session_when_memory_drops():
@@ -695,7 +695,7 @@ def test_ready_waits_are_owner_reason_skips_with_free_capacity_and_ignore_memory
 
 def test_the_slots_guard_still_wins_in_auto_mode():
     out = auto_tick({}, [cand(1)], mem_gb=6.0, guard="MemAvailable 1.20 GB < 1.5 GB")
-    assert launched(out) == [] and any("MemAvailable 1.20" in s for s in out["stops"])
+    assert launched(out) == [] and any("Memory is 1.20 GB" in s for s in out["stops"])
 
 
 def test_conduct_dry_run_shows_the_auto_line_and_a_floor_override(cbox, tmp_path, capsys, monkeypatch):
@@ -711,7 +711,7 @@ def test_conduct_dry_run_shows_the_auto_line_and_a_floor_override(cbox, tmp_path
     assert re.search(r"start\s+ops/CC99\s+run ", out) and argv_lines(tmp_path) == []
     assert run("conduct", "--dry-run", "--mem-floor", "99") == 0
     out = capsys.readouterr().out
-    assert "memory below floor: 3.1 GB < 99.0 GB" in out and argv_lines(tmp_path) == []
+    assert "Memory is 3.10 GB, below the 99.0 GB floor" in out and argv_lines(tmp_path) == []
     assert run("conduct", "--mem-floor", "99") == 1  # never on a live tick
     assert "--dry-run" in capsys.readouterr().err
 
@@ -1045,7 +1045,7 @@ def test_a_full_cap_or_a_stop_keeps_the_adopt_waiting():
     assert launched(out) == [] and out["state"]["adopt"] == ["ops/CC98"]
     assert out["adopt"][0]["verdict"] == "wait" and "cap 1" in out["adopt"][0]["why"]
     out = pcd.decide({"adopt": ["ops/CC98"]}, adopt_inp(pace=95.0))
-    assert launched(out) == [] and out["state"]["adopt"] == ["ops/CC98"] and "pace" in out["adopt"][0]["why"]
+    assert launched(out) == [] and out["state"]["adopt"] == ["ops/CC98"] and "usage is 95%" in out["adopt"][0]["why"]
 
 
 def test_an_adopt_refused_at_the_tick_is_dropped_and_said():

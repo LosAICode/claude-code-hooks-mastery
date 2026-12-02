@@ -3624,6 +3624,12 @@ def set_auto_approve_plans(on: bool) -> Path:
     return _set_conduct_key("auto_approve_plans", lambda _: on)[0]
 
 
+def set_auto_start(on: bool) -> Path:
+    """CC84 ``conduct auto-start on|off`` and the desk's ``auto_start`` press: write ``prompts.conduct.auto_start``, the
+    only key it changes (Pause all is ``enabled``)."""
+    return _set_conduct_key("auto_start", lambda _: on)[0]
+
+
 def set_conduct_only(edit: Callable[[list[str]], list[str]]) -> list[str]:
     """CC64: the conductor's queue ``prompts.conduct.only`` = ``edit(current)`` under the config lock; the new list."""
     return _set_conduct_key("only", lambda cur: edit(list(cur) if isinstance(cur, list) else []))[1]
@@ -3937,6 +3943,13 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         print(f"auto-approve plans {args.ref.upper()}: prompts.conduct.auto_approve_plans = {args.ref == 'on'} "
               f"in {path}")
         return 0
+    if args.switch == "auto-start":  # CC84
+        if args.ref not in ("on", "off"):
+            print("conduct auto-start needs on or off", file=sys.stderr)
+            return 1
+        path = set_auto_start(args.ref == "on")
+        print(f"auto start {args.ref.upper()}: prompts.conduct.auto_start = {args.ref == 'on'} in {path}")
+        return 0
     if args.switch == "close":  # CC66: start nothing
         print(f"conduct close: {queue_close()}")
         return 0
@@ -4030,6 +4043,14 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             set_auto_approve_plans(on_)
             c["auto_approve_plans"] = on_
 
+        def resume_on() -> None:  # CC84: the way back from pause, for this tick too
+            set_conduct_enabled(True)
+            c["enabled"] = True
+
+        def auto_start(on_: bool) -> None:  # CC84
+            set_auto_start(on_)
+            c["auto_start"] = on_
+
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
             applied = sst.get("needs_applied_at")
             sync["msgs"] = ps.ingest(scfg, sst, view.now, answer,
@@ -4058,7 +4079,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             try:
                 desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
                                                {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
-                                               answer, pause_off, queue_op, known_ref, auto_approve=auto_approve)
+                                               answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
+                                               resume_on=resume_on, auto_start=auto_start)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -4103,7 +4125,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         if writing and built:  # CC72: last, every tick that got its inputs, sync on or off
             extras, desk["part_errors"] = desk_extras(view)
             try:
-                pdesk.write_board(dcfg["dir"], pdesk.doc(view.now, built[0], extras, pdesk.load_results(dcfg["dir"])))
+                pdesk.write_board(dcfg["dir"], pdesk.doc(
+                    view.now, built[0], extras, pdesk.load_results(dcfg["dir"]),
+                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"])))
                 desk["written_at"] = view.now
             except OSError as e:
                 errors.append(f"desk: board.json not written: {type(e).__name__}")
@@ -4578,9 +4602,9 @@ def calm_words(text: str) -> str:
     """A board text without the numbers that move every tick (the gauge has them; the terminal report keeps them):
     the week's pace, and CC68: MemAvailable (the slots guard and auto mode's floor), so memory hovering below a
     floor never changes the board's hash and relaunches a billed sync."""
-    text = re.sub(r"pace \d+% of the week", "pace", text)
-    text = re.sub(r"memory below floor: [\d.]+ GB < [\d.]+ GB", "memory below floor", text)
-    return re.sub(r"MemAvailable [\d.]+ GB < [\d.]+ GB", "MemAvailable low", text)
+    text = re.sub(r"usage is \d+%, at or over", "usage is at or over", text)
+    text = re.sub(r"Memory is [\d.]+ GB, below", "Memory is below", text)
+    return re.sub(r"Memory is under pressure \([^)]*\)", "Memory is under pressure", text)
 
 
 READY_DO = {"needs owner": "answer its needs_owner (cc set <ref> --needs-owner \"answered: …\"); the conductor starts it",
@@ -4717,6 +4741,7 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
             + f" · {cap} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
             + f" · parked {counts.get('parked', 0)} · pace {pace} (stop at {c['pace_stop_pct']}%)"
             + f" · memory {'OK' if not inp['guard'] else inp['guard']} · {queue_line(view, c.get('only'))}"
+            + f" · auto start {'ON' if c['auto_start'] else 'OFF'}"
             + f" · auto-approve plans {'ON' if c.get('auto_approve_plans') else 'OFF'}")
     lines = [head, *(f"  {x}" for x in (out.get("auto") or {}).get("lines", []))]
     if dry and not on:
@@ -6231,12 +6256,14 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks.add_argument("--json", action="store_true")
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
-    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-approve", "adopt"],
+    cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-start", "auto-approve",
+                                                   "adopt"],
                      help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
-                          "close: start nothing (CC66); auto-approve on|off: plans inside the rails (CC77); "
+                          "close: start nothing (CC66); auto-start on|off: off = only what you queued starts (CC84); "
+                          "auto-approve on|off: plans inside the rails (CC77); "
                           "adopt <ref>: the next tick takes over an on-branch prompt with no live holder (CC70)")
     cnd.add_argument("ref", nargs="?", help="add|remove|adopt: the prompt (module/ID, file name or path); "
-                                            "auto-approve: on or off")
+                                            "auto-start|auto-approve: on or off")
     cnd.add_argument("--open", action="store_true",
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
