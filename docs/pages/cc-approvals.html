@@ -724,6 +724,19 @@ footer { color: var(--muted); font-size: 0.8rem; }
     $("pause").disabled = false;
   });
 
+  // CC71b: state/board is a pointer {asset_url, asset_id, n} to the board JSON, uploaded as an asset (a db write
+  // takes inline data only); an inline board (no asset_url) still renders. A stale fetch never overwrites a newer one.
+  let boardSeq = 0;
+  function loadBoard(doc) {
+    const seq = ++boardSeq;
+    const url = doc && safeUrl(doc.asset_url);
+    if (!doc || !doc.asset_url) { board = doc; render(); return; }
+    const fail = () => { if (seq !== boardSeq) return; $("notice").hidden = false; $("notice").textContent = "The board did not load. It loads again on the next sync, or reopen the page."; };
+    if (!url || !url.startsWith("/_blob/")) { fail(); return; }
+    fetch(url).then((r) => r.ok ? r.json() : Promise.reject(r.status))
+      .then((b) => { if (seq === boardSeq && b && typeof b === "object") { board = b; render(); } }, fail);
+  }
+
   $("answered").addEventListener("toggle", () => { answeredOpen = $("answered").open; });
   render();
   (async () => {
@@ -733,7 +746,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
     db = d;
     if (!db) { $("conduct").textContent = "sign in to see cards"; render(); return; }
     const timer = setTimeout(() => { if (!board) { $("notice").hidden = false; $("notice").textContent = "The card store did not answer in 10 seconds. Check your connection; the page fills in when it answers."; } }, 10000);
-    db.doc("state/board").onSnapshot((s) => { clearTimeout(timer); board = s.exists ? s.data() : null; render(); },
+    db.doc("state/board").onSnapshot((s) => { clearTimeout(timer); loadBoard(s.exists ? s.data() : null); },
       () => { clearTimeout(timer); $("notice").hidden = false; $("notice").textContent = "Could not read the cards. Reopen the page to try again."; });
     db.collection("answers").onSnapshot((q) => { answers = {}; q.docs.forEach((x) => { answers[x.id] = x.data(); }); render(); }, () => {});
     db.doc("control/pause").onSnapshot((s) => { pause = s.exists ? s.data() : null; render(); }, () => {});

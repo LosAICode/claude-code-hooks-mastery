@@ -1527,13 +1527,18 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   `close` | `open`, CC66).
 - **Why a `claude --bg` session.** The page cannot reach this server, and `claude -p` is never offered the Artifact
   tools (CC58). Each sync is a short `claude --bg -n cc-sync-<n> --model claude-haiku-5-5 --setting-sources ""
-  --permission-mode dontAsk --allowedTools "ArtifactData,Artifact,Read(//<dir>/**),Edit(//<dir>/**)" -- "<steps>"`.
+  --permission-mode dontAsk --allowedTools "ArtifactData,Artifact,<ARTIFACT_TOOLS>,Read(//<dir>/**),Edit(//<dir>/**)"
+  -- "<steps>"` (CC71b: `ARTIFACT_TOOLS` = the `mcp__claude-artifacts__` upload_asset, delete_asset, db_get, db_list and
+  db_write tools).
   It runs with hooks off, so it never claims anything, and Bash and every other tool are refused (probed 11-27). The
   `--` matters, because the variadic `--allowedTools` swallows a prompt that follows it. The folder
   (`prompts.conduct.sync.dir`, default `/var/lib/neurogen-ops/cc-sync`) must be outside `~/.claude`: Claude Code
   refuses Edit/Write there even with an allow rule. Per sync `<n>` the folder holds `payload-<n>.json` (`board` +
-  `uploads`), `board-<n>.json` (CC82: the board alone; step 3 is `ArtifactData set state/board` with it as
-  `file_path`, since the sync has no Bash to cut the board out of the payload) and `out-<n>.json` → `.done`/`.bad`;
+  `uploads`), `board-<n>.json` (CC82: the board alone, since the sync has no Bash to cut it out of the payload.
+  CC71b: from 2026-12-01 17:31 the db write took inline data only, no `file_path`, and 76 pushes failed. Step 3 now
+  runs `upload_asset` on the board by its path, then `db_write set state/board` with a small pointer `{asset_url,
+  asset_id, n}`, and deletes the previous board asset, the one `sync.json` `board_asset` names, once the set succeeds.
+  The page fetches the board from that `/_blob/` url) and `out-<n>.json` → `.done`/`.bad`;
   the newest 200 syncs are kept.
 - **The tick** (`cc conduct`, `scripts/prompt_sync.py`): (1) **ingest** `out-<n>.json` from the last sync. Each
   answer to a still-open ask becomes `prompt_asks.answer`, so the resume happens in the same tick. A pause newer
