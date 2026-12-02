@@ -188,7 +188,7 @@ def test_the_sync_session_runs_hooks_off_in_dontask_with_only_the_page_tools(tmp
     i = a.index("--setting-sources")
     assert a[i + 1] == ""  # hooks off: the sync never claims a prompt
     assert a[a.index("--permission-mode") + 1] == "dontAsk"
-    assert a[a.index("--allowedTools") + 1] == f"ArtifactData,Artifact,Read({d}/**),Edit({d}/**)"
+    assert a[a.index("--allowedTools") + 1] == f"ArtifactData,Artifact,{ps.ARTIFACT_TOOLS},Read({d}/**),Edit({d}/**)"
     assert a[-2:] == ["--", "do it"]  # the variadic --allowedTools would eat a prompt without "--"
     assert "Bash" not in " ".join(a)
     text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.board_path(c, 3), ps.out_path(c, 3))
@@ -1184,13 +1184,62 @@ def test_launch_writes_the_board_alone_to_its_own_file(tmp_path):
     assert str(ps.board_path(c, 7)) in seen[0][-1]
 
 
-def test_step_3_sets_the_board_from_its_file_and_never_asks_for_bash(tmp_path):
+def test_step_3_uploads_the_board_as_an_asset_and_sets_a_small_pointer(tmp_path):
+    """CC71b: since 2026-12-01 17:31 the db write takes inline data only (no file_path), and a 52-132 KB board could not
+    be sent (76 failed pushes). The board goes up as an asset by its path; state/board holds only a pointer to it."""
     c = cfg(tmp_path)
     text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.board_path(c, 3), ps.out_path(c, 3))
     step3 = next(line for line in text.splitlines() if line.startswith("3)"))
-    assert f"file_path {ps.board_path(c, 3)}" in step3 and "state" in step3 and "board" in step3
+    assert "upload_asset" in step3 and str(ps.board_path(c, 3)) in step3
+    assert "db_write" in step3 and "state/board" in step3 and '"asset_url"' in step3 and '"asset_id"' in step3
+    assert "file_path" not in text  # no db write and no upload is told to take a file_path
     assert not re.search(r"bash|extract|retyp", text, re.I)
-    assert '"board_set"' in text
+    assert '"board_set"' in text and '"board_asset"' in text
+
+
+def test_step_3_deletes_only_the_previous_board_asset_after_the_set(tmp_path):
+    c = cfg(tmp_path)
+    text = ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3), ps.board_path(c, 3), ps.out_path(c, 3),
+                           prev_board_asset="oldid123")
+    assert "delete_asset" in text and "oldid123" in text
+    assert "delete_asset" not in ps.instructions("https://claude.ai/artifact/P", ps.payload_path(c, 3),
+                                                 ps.board_path(c, 3), ps.out_path(c, 3)).split("If the set failed")[0]
+
+
+def test_launch_hands_the_recorded_board_asset_to_delete(tmp_path):
+    c = cfg(tmp_path)
+    seen = []
+    s = st(n=6, board_asset={"id": "prev9", "url": "/_blob/prev9"})
+    assert ps.launch(c, s, board(), [], "h", "push", T, "claude", lambda a: (seen.append(a), (0, ""))[1]) is None
+    assert "prev9" in seen[0][-1]
+
+
+def test_the_sync_may_use_the_artifact_asset_and_db_tools(tmp_path):
+    a = ps.argv(cfg(tmp_path), "claude", 3, "do it")
+    tools = a[a.index("--allowedTools") + 1].split(",")
+    for t in ("upload_asset", "delete_asset", "db_get", "db_list", "db_write"):
+        assert f"mcp__claude-artifacts__{t}" in tools
+    assert "Bash" not in " ".join(a)
+
+
+def test_a_set_board_records_its_asset_and_a_failed_one_keeps_the_old(tmp_path):
+    c = cfg(tmp_path)
+    (tmp_path / "sync").mkdir()
+    s = st(running={"n": 12, "at": T - 60}, board_asset={"id": "old", "url": "/_blob/old"})
+    ps.out_path(c, 12).write_text(json.dumps({"answers": {}, "board_set": True,
+                                              "board_asset": {"id": "new1", "url": "/_blob/new1"}}))
+    ps.ingest(c, s, T, None, set(), None)
+    assert s["board_asset"] == {"id": "new1", "url": "/_blob/new1"}
+    s["running"] = {"n": 13, "at": T - 60}
+    ps.out_path(c, 13).write_text(json.dumps({"answers": {}, "board_set": False, "error": "board set refused",
+                                              "board_asset": {"id": "x", "url": "/_blob/x"}}))
+    ps.ingest(c, s, T, None, set(), None)
+    assert s["board_asset"] == {"id": "new1", "url": "/_blob/new1"}  # the page still points at new1
+    s["running"] = {"n": 14, "at": T - 60}
+    ps.out_path(c, 14).write_text(json.dumps({"answers": {}, "board_set": True,
+                                              "board_asset": {"id": "e", "url": "https://evil/x"}}))
+    ps.ingest(c, s, T, None, set(), None)
+    assert s["board_asset"] == {"id": "new1", "url": "/_blob/new1"}  # only a /_blob/ url is kept
 
 
 @pytest.mark.parametrize("out", [

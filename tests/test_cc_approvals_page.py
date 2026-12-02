@@ -352,3 +352,15 @@ def test_adopt_writes_the_same_starts_doc_with_op_adopt_and_says_adopt_sent():
         assert field in body, field
     assert "b.adoptable" in SCRIPT and "b.adoptable_total" in SCRIPT
     assert '"idle "' in body
+
+
+def test_a_pointer_board_is_fetched_from_its_blob_and_an_inline_one_still_renders():
+    """CC71b: state/board holds {asset_url, asset_id, n}; the page fetches the board JSON from that /_blob/ url only,
+    keeps an inline board working, ignores a stale fetch, and says so when the fetch fails."""
+    assert "asset_url" in SCRIPT and "fetch(" in SCRIPT
+    i = SCRIPT.index('db.doc("state/board")')
+    handler = SCRIPT[i:i + 900]
+    assert "loadBoard(" in handler
+    fn = SCRIPT[SCRIPT.index("function loadBoard"):][:1200]
+    assert 'startsWith("/_blob/")' in fn and "boardSeq" in fn and "The board did not load" in fn
+    assert "innerHTML" not in fn

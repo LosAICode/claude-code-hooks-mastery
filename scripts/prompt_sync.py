@@ -3,7 +3,7 @@
 The page (``docs/pages/cc-approvals.html``, a private claude.ai Artifact with a ``db``) cannot reach this server, and
 ``claude -p`` is never offered the Artifact tools (CC58). So each sync is one short ``claude --bg`` session on a
 small model, with hooks off (``--setting-sources ""``) and ``dontAsk`` so that it can use nothing but
-``ArtifactData``, ``Artifact`` (screenshot uploads) and Read/Edit inside the sync folder. Bash and every other tool
+the claude-artifacts asset and db tools (``ARTIFACT_TOOLS``) and Read/Edit inside the sync folder. Bash and every other tool
 are refused. The folder must sit outside ``~/.claude``: Claude Code refuses writes there even with an allow rule.
 
 The tick (``command_center.py conduct``) runs it in three steps:
@@ -372,7 +372,7 @@ def payload_path(cfg: dict[str, Any], n: int) -> Path:
 
 
 def board_path(cfg: dict[str, Any], n: int) -> Path:
-    """CC82: the board alone, so the sync passes it to ArtifactData as ``file_path`` (it has no Bash to cut it out)."""
+    """CC82: the board alone; CC71b: uploaded as an asset by this path (it has no Bash to cut it out)."""
     return Path(cfg["dir"]) / f"board-{n}.json"
 
 
@@ -487,6 +487,9 @@ def ingest(cfg: dict[str, Any], st: dict[str, Any], now: float, answer: Callable
         msgs.append(f"sync {run['n']}: board not set: {st['board_error']['error']}: pushed again next tick")
     else:
         st["board_error"] = None
+        ba = got.get("board_asset")
+        if got.get("board_set") is True and isinstance(ba, dict) and str(ba.get("url") or "").startswith("/_blob/"):
+            st["board_asset"] = {"id": ba.get("id"), "url": ba["url"]}  # CC71b: the next push deletes it
     path.replace(path.with_suffix(".done"))
     st["running"] = None
     return msgs
@@ -532,29 +535,42 @@ def due(st: dict[str, Any], h: str, board: dict[str, Any], now: float, cfg: dict
     return "skip", f"{len(waiting)} card(s) wait; next poll in {(every - since) / 60:.0f} min"
 
 
-def instructions(url: str, payload: Path, board: Path, out: Path) -> str:
+def instructions(url: str, payload: Path, board: Path, out: Path, prev_board_asset: str | None = None) -> str:
+    """CC71b: the db write takes inline data only (no file_path) since 2026-12-01, so the board goes up as an asset by
+    its path (its bytes never pass through the model) and ``state/board`` holds a small pointer to it."""
+    drop = (f"Then, only if that set succeeded, delete_asset the previous board asset, id {prev_board_asset} "
+            f"(no other asset). " if prev_board_asset else "")
     return (f"You sync the Artifact {url} and do nothing else. Never publish, edit or republish the page itself.\n"
             f"1) Read {payload}. Use its \"uploads\" list.\n"
-            f"2) For each path in \"uploads\": upload it to that artifact as an asset (Artifact tool: publish with url, "
-            f"asset: true, file_path). Note each returned id and url.\n"
-            f"3) ArtifactData get the document state/board (collection state, doc_id board) for its version; then "
-            f"ArtifactData set collection state, doc_id board, file_path {board}, if_version that version (none if "
-            f"the get found no document).\n"
-            f"4) ArtifactData list the collection answers, the collection starts (every doc, _queue too) and the "
+            f"2) For each path in \"uploads\": upload it to that artifact with upload_asset (its path, its file "
+            f"name). Note each returned id and url.\n"
+            f"3) upload_asset {board} to that artifact (name board.json); note its opaque_id and url. Then db_get "
+            f"state/board for its version; then db_write op set, path state/board, data {{\"asset_url\": <that url>, "
+            f"\"asset_id\": <that id>, \"n\": {board.stem.rsplit('-', 1)[-1]}}}, ifVersion that version (none if the "
+            f"get found no document). Never put the board itself in the data. {drop}"
+            f"If the set failed, delete_asset the board asset you just uploaded.\n"
+            f"4) db_list the collection answers, the collection starts (every doc, _queue too) and the "
             f"collection needs, "
-            f"and get the document "
+            f"and db_get the document "
             f"control/pause.\n"
             f"5) Write {out} as JSON: {{\"answers\": {{<doc id>: <doc body>, ...}}, \"starts\": {{<doc id>: <doc body>, "
             f"...}}, \"needs\": {{<doc id>: <doc body>, ...}}, \"pause\": <control/pause body or null>, "
             f"\"assets\": {{<uploaded path>: {{\"id\": <id>, \"url\": <url>}}, ...}}, "
-            f"\"board_set\": <true if the step 3 set succeeded, else false>}}.\n"
+            f"\"board_set\": <true if the step 3 set succeeded, else false>, "
+            f"\"board_asset\": {{\"id\": <the step 3 board asset id>, \"url\": <its url>}}}}.\n"
             f"Then end your turn. If a step fails, still write {out} with what you have and an \"error\" key.")
+
+
+# CC71b: the claude-artifacts tools the sync calls by name (ArtifactData/Artifact kept for older clients)
+ARTIFACT_TOOLS = ",".join(f"mcp__claude-artifacts__{t}" for t in ("upload_asset", "delete_asset", "db_get", "db_list",
+                                                                  "db_write"))
 
 
 def argv(cfg: dict[str, Any], claude_bin: str, n: int, text: str) -> list[str]:
     d = "/" + str(cfg["dir"]).rstrip("/")  # absolute-path rules start with //
     return [claude_bin, "--bg", "-n", f"{NAME}-{n}", "--model", cfg["model"], "--setting-sources", "",
-            "--permission-mode", "dontAsk", "--allowedTools", f"ArtifactData,Artifact,Read({d}/**),Edit({d}/**)",
+            "--permission-mode", "dontAsk", "--allowedTools",
+            f"ArtifactData,Artifact,{ARTIFACT_TOOLS},Read({d}/**),Edit({d}/**)",
             "--", text]
 
 
@@ -567,7 +583,8 @@ def launch(cfg: dict[str, Any], st: dict[str, Any], board: dict[str, Any], uploa
     pp.write_text(json.dumps({"board": board, "uploads": uploads}, indent=1, default=str) + "\n")
     bp = board_path(cfg, n)
     bp.write_text(json.dumps(board, default=str) + "\n")
-    rc, text = run(argv(cfg, claude_bin, n, instructions(cfg["page_url"], pp, bp, out_path(cfg, n))))
+    prev = (st.get("board_asset") or {}).get("id")
+    rc, text = run(argv(cfg, claude_bin, n, instructions(cfg["page_url"], pp, bp, out_path(cfg, n), prev)))
     if rc != 0:
         return f"sync {n} did not start (exit {rc}): {text.strip()[:200]}"
     st.update(n=n, running={"n": n, "at": now, "name": f"{NAME}-{n}"}, hash=h, polled_at=now)
