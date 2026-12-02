@@ -4124,10 +4124,15 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand, live, bg, built)
         if writing and built:  # CC72: last, every tick that got its inputs, sync on or off
             extras, desk["part_errors"] = desk_extras(view)
+            sessions = None
+            try:  # CC87: beside the board, never in it (the Artifact's hash)
+                sessions = sessions_block(view, inp["agents"], out["state"], live, bg)
+            except Exception as e:  # noqa: BLE001 - one part never stops the board
+                desk["part_errors"].append(f"sessions unreadable ({type(e).__name__})")
             try:
                 pdesk.write_board(dcfg["dir"], pdesk.doc(
                     view.now, built[0], extras, pdesk.load_results(dcfg["dir"]),
-                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"])))
+                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions))
                 desk["written_at"] = view.now
             except OSError as e:
                 errors.append(f"desk: board.json not written: {type(e).__name__}")
@@ -4449,6 +4454,141 @@ def working_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_sessions
 def working_board(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """CC69: Working now as the board carries it: at most ``WORKING_CAP`` rows and the uncapped count."""
     return {"working": rows[:WORKING_CAP], "working_total": len(rows)}
+
+
+SESSION_GROUPS = ("working", "waits_for_you", "stalled", "idle", "parked")
+SESSION_TEXT_CAP = 600
+ASK_WHY = {"plan": "Its plan waits for your approval.", "review": "Its finished work waits for your review.",
+           "cost": "It asks you to approve a cost.", "question": "It asked you a question."}
+
+
+def listed_agents(agents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """CC87: the rows ``claude agents --json`` lists, out of the tick's ``--all`` ones (measured 2026-12-02: the same 45
+    ids): a live process, or a background session that is not done, stopped or failed."""
+    return [a for a in agents if a.get("sessionId") and (a.get("pid") or a.get("state") in ("blocked", "working"))]
+
+
+def session_group(entry: dict[str, Any] | None, agent: dict[str, Any] | None, tracker: dict[str, Any],
+                  ask: dict[str, Any] | None, background: str, now: float) -> tuple[str, str]:
+    """CC87: (group, why) of one session; the first rule that fits wins. The agents list's ``status`` beats the
+    tracker's state, which counts only when there is none."""
+    import prompt_conduct as pcd
+    import prompt_sync as ps
+
+    text = " ".join(str((ask or {}).get("text") or "").split())
+    status = (agent or {}).get("status")
+    reason = " ".join(str(tracker.get("waiting_reason") or "").split())
+    if (entry or {}).get("state") == "parked":
+        return "parked", "Parked: Retry it from its card."
+    if text.startswith("stalled:"):
+        return "stalled", ps.redact(text)[:160]
+    if ask:
+        return "waits_for_you", ASK_WHY.get(str(ask.get("kind")), "It asked you something.")
+    if status == "waiting":
+        return "waits_for_you", f"It waits at a {ps.redact(str((agent or {}).get('waitingFor') or 'dialog'))[:80]}."
+    alive = bool((agent or {}).get("pid"))
+    if alive and not status and tracker.get("state") == "waiting_on_owner" and reason \
+            and not ps.INPUT_WAIT.search(reason):
+        return "waits_for_you", "It waits at a permission prompt or a question."
+    if status == "busy" or (alive and not status and tracker.get("state") == "working"):
+        return "working", "A turn is running."
+    if background:
+        return "working", f"Its own background work is running: {background}."
+    if (entry or {}).get("state") == "working" and agent is None \
+            and now - float((entry or {}).get("stage_at") or 0) < pcd.DEFAULTS["launch_grace_s"]:
+        return "working", "It is starting."
+    if alive:
+        return "idle", "Its turn ended and it asked nothing."
+    return "stalled", "Its process is gone and it asked nothing."
+
+
+def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_sessions: list[dict[str, Any]],
+                      live: dict[str, dict[str, Any]], holders: dict[str, tuple[str, str]], now: float,
+                      refs: dict[str, tuple[str, str]], stages: dict[str, tuple[str, str]],
+                      background: dict[str, str], *, agents: list[dict[str, Any]], asks: list[dict[str, Any]],
+                      titles: dict[str, str], activity: dict[str, dict[str, str]], mem: dict[str, int]
+                      ) -> dict[str, Any]:
+    """CC87: ``board.json``'s ``sessions``: ``{counts, rows}``, one row per session that ``claude agents --json`` lists
+    (``listed_agents``) or the conductor holds, process or not. Takes ``working_rows``' inputs, the tick's agents and
+    asks, ``activity`` ({sid: ``prompt_sync.tail_activity``}) and ``mem`` ({sid: MB}). The tracker record wins; the
+    transcript fills what it lacks (a conductor session has none). Groups: ``session_group``."""
+    import prompt_conduct as pcd
+    import prompt_sync as ps
+
+    by_sid = {str(a["sessionId"]): a for a in agents if a.get("sessionId")}
+    trackers = {str(s.get("session_id") or ""): s for s in tracker_sessions}
+    found: dict[str, tuple[str, dict[str, Any] | None, dict[str, Any] | None]] = {}  # sid: (ref, its entry, its agent)
+    unborn = []
+    for ref, e in sorted(conductor_sessions.items()):
+        agent = pcd._row_for(e, agents) if e.get("name") else by_sid.get(str(e.get("sid")))
+        sid = str((agent or {}).get("sessionId") or e.get("sid") or "")
+        if sid:
+            found[sid] = (ref, e, agent)
+        else:
+            unborn.append((sid, (ref, e, None)))
+    retired = {str(x): ref for ref, e in conductor_sessions.items() for x in e.get("retired") or []}
+    for a in listed_agents(agents):
+        sid = str(a["sessionId"])
+        found.setdefault(sid, (retired.get(sid, ""), None, a))
+    open_asks = [a for a in asks if not a.get("answer_kind")]
+    rows = []
+    for sid, (ref, e, agent) in [*found.items(), *unborn]:
+        t, act = trackers.get(sid, {}), activity.get(sid, {})
+        name = str((agent or {}).get("name") or "")
+        origin = "sync" if name.startswith(ps.NAME + "-") else "conductor" if e or sid in retired else "hand"
+        title = titles.get(ref, "")
+        if not ref:
+            ref, title = holders.get(sid) or ps.session_ref(t, refs, None)
+        mine = [a for a in open_asks if (sid and a.get("session_id") == sid) or (e and a.get("prompt") == ref)]
+        group, why = session_group(e, agent, t, mine[-1] if mine else None, background.get(sid, ""), now)
+        started = (agent or {}).get("startedAt")
+        rows.append({
+            "sid": sid[:8], "sid_full": sid, "origin": origin, "ref": ref,
+            "title": title or ps.redact(" ".join(str(t.get("task") or name).split()))[:120],
+            "group": group, "why": why, "stage": str((e or {}).get("stage") or stages.get(ref, ("", ""))[0]),
+            "tty": (live.get(sid) or {}).get("tty") or None, "process": bool((agent or {}).get("pid")),
+            "mem_mb": mem.get(sid),
+            "started": _iso(started / 1000) if isinstance(started, (int, float)) else str(t.get("started") or ""),
+            "last_seen": str(t.get("last_seen") or act.get("last_seen") or ""),
+            "last_tool": ps.redact(t.get("last_tool") or act.get("last_tool") or "")[:120],
+            "last_text": ps.redact(act.get("last_text") or "")[-SESSION_TEXT_CAP:],  # redacted first: no half secret
+            "cwd": str(t.get("worktree") or act.get("cwd") or (agent or {}).get("cwd") or ""),
+            "branch": str(t.get("branch") or act.get("branch") or ""),
+            "last_commit": ps.redact(t.get("last_commit") or "")[:160]})
+    rows.sort(key=lambda r: (SESSION_GROUPS.index(r["group"]), r["ref"], r["sid_full"]))
+    counts = {g: sum(r["group"] == g for r in rows) for g in SESSION_GROUPS}
+    return {"counts": {**counts, "total": len(rows)}, "rows": rows}
+
+
+def sessions_block(view: View, agents: list[dict[str, Any]], state: dict[str, Any], live: dict[str, dict[str, Any]],
+                   background: dict[str, str]) -> dict[str, Any]:
+    """CC87: ``desk_session_rows`` with this tick's inputs read: the asks (this tick's own too), the end of each row's
+    transcript and each live process's resident memory."""
+    import prompt_asks as pa
+    import prompt_quote as pqt
+    import prompt_sync as ps
+
+    refs, holders = prompt_holders(view)
+    by_ref = {ref_of(p): p for p in view.prompts}
+    listed, sessions = listed_agents(agents), state.get("sessions") or {}
+    names = {e.get("name") for e in sessions.values()}
+    sids = {str(a["sessionId"]) for a in listed} | {str(e["sid"]) for e in sessions.values() if e.get("sid")}
+    activity = {}
+    for sid in sids:
+        path = pqt.transcript_of(sid)
+        activity[sid] = ps.tail_activity(str(path)) if path else {}
+    mem = {}
+    for a in listed:
+        try:
+            pages = int(Path(f"/proc/{int(a['pid'])}/statm").read_text().split()[1])
+        except (KeyError, TypeError, OSError, ValueError, IndexError):
+            continue
+        mem[str(a["sessionId"])] = pages * os.sysconf("SC_PAGE_SIZE") // 1048576
+    return desk_session_rows(
+        sessions, view.sessions, live, holders, view.now, refs,
+        {r: (str(p.status or ""), str(p.meta.get("updated") or "")) for r, p in by_ref.items()}, background,
+        agents=[a for a in agents if a in listed or a.get("name") in names or a.get("sessionId") in sids],
+        asks=pa.load(), titles={r: ps.redact(p.title or p.name) for r, p in by_ref.items()}, activity=activity, mem=mem)
 
 
 def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:

@@ -1743,11 +1743,23 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   NeuroGenServer's `var/` is the web units' writable data dir, and git ignores it.
 - **`board.json`, out.** Every tick that got its inputs writes it last, with the Artifact sync on or off. A tick that
   exits early writes nothing: another tick holds the lock, or `claude agents` failed. The page shows the board's age.
-  Shape: `{v: 1, written_at, conductor, board, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  Shape: `{v: 1, written_at, conductor, sessions, board, modules, proofs_owed, last_deploy, deploy_ready, results}`.
   - `conductor` (CC84) is the page's top line: `{enabled, auto_start, auto_approve_plans, cap_mode, cap, working,
     cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
     sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
     because the board is hashed for the billed sync.
+  - `sessions` (CC87) is every session: `{counts, rows}`. One row per session `claude agents --json` lists or the
+    conductor holds, with or without a process: `{sid, sid_full, origin (conductor | hand | sync), ref, title, group,
+    why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit}`.
+    - `group` is one of `working` (a turn, its own background work, or a start in progress), `waits_for_you` (an open
+      ask or a dialog), `stalled` (a "stalled: …" ask, or no process and no ask), `idle` (a live process that asked
+      nothing) and `parked`. `why` is one plain sentence. `counts` has the five groups and `total`.
+    - The tracker record wins. The end of the transcript fills the rest: a conductor session has no tracker record.
+      `last_tool` is a tool's description, never its command.
+    - It is beside `board`, not in it: it moves every turn, and `board` is hashed for the billed sync. It never goes to
+      the Artifact. `board.working` is unchanged.
+    - The file stays under 700 KB: `last_text` (600 characters, its end) is shortened first, then `why` and `title`.
+      Rows are left out only past 200 (`rows_cut` says how many; `counts` stay true). A failed block is `null`.
   - `board` is the same board the Artifact gets (`sync_board`, built once per tick).
   - `modules` is `project_summaries`, the `cc status` lines.
   - `proofs_owed` is `proofs_owed()`, which reads `owed_rows`.
@@ -1789,7 +1801,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
   nothing and takes nothing in.
 
-Tests: `tests/test_prompt_desk.py`, plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
 
 ## Auto-approve plans (CC77, 2026-11-29)

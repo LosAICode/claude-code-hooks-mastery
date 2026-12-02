@@ -37,6 +37,8 @@ RESULTS_CAP = 50
 KEEP_DAYS = 14
 KEEP_CAP = 500
 TEXT_CAP = 4000
+FILE_MAX = 700_000  # CC87: board.json's size, in bytes
+ROWS_KEPT = 200
 KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -264,8 +266,33 @@ def conductor(board: dict[str, Any], auto_start: bool, stops: list[str]) -> dict
 
 
 def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], results: list[dict[str, Any]],
-        conductor: dict[str, Any] | None = None) -> dict[str, Any]:
-    """The ``board.json`` document."""
-    return {"v": 1, "written_at": _iso(now), "conductor": conductor, "board": board,
-            **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready")},
-            "results": results[-RESULTS_CAP:]}
+        conductor: dict[str, Any] | None = None, sessions: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The ``board.json`` document. CC87: ``sessions`` is beside ``board``, not in it: it moves every turn, and
+    ``board`` is hashed for the billed sync."""
+    return fit_sessions({"v": 1, "written_at": _iso(now), "conductor": conductor, "sessions": sessions, "board": board,
+                         **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready")},
+                         "results": results[-RESULTS_CAP:]})
+
+
+def _size(doc: Any) -> int:
+    """The bytes ``_atomic`` writes for ``doc``, redacted (json escapes non-ASCII, so characters are bytes)."""
+    return len(json.dumps(redacted(doc), indent=1, default=str)) + 1
+
+
+def fit_sessions(doc: dict[str, Any]) -> dict[str, Any]:
+    """CC87: keep the file under ``FILE_MAX`` (the page refuses one over 1 MB): shorten every ``last_text`` (its end
+    stays: the question is there), then ``why`` and ``title``; only then, past ``ROWS_KEPT`` rows, leave out the last
+    rows and say how many (``rows_cut``; ``counts`` stay true)."""
+    s = doc.get("sessions")
+    if not s or _size(doc) < FILE_MAX:
+        return doc
+    for field, cap in (("last_text", 300), ("last_text", 150), ("last_text", 0), ("why", 60), ("title", 60)):
+        rows = [{**r, field: r[field][max(0, len(r[field]) - cap):] if field == "last_text" else r[field][:cap]}
+                for r in s["rows"]]
+        doc = {**doc, "sessions": {**s, "rows": rows}}
+        s = doc["sessions"]
+        if _size(doc) < FILE_MAX:
+            return doc
+    if len(s["rows"]) > ROWS_KEPT:
+        doc = {**doc, "sessions": {**s, "rows": s["rows"][:ROWS_KEPT], "rows_cut": len(s["rows"]) - ROWS_KEPT}}
+    return doc
