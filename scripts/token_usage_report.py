@@ -150,7 +150,7 @@ def scan_all(
 
 
 def week_window(start: datetime) -> tuple[float, float]:
-    """Local first-day 00:00 to the same time 7 days on (DST-safe: both ends are local midnights)."""
+    """The week's first moment to the same local time 7 days on (DST-safe: both ends are local times)."""
     return start.timestamp(), (start + timedelta(days=7)).timestamp()
 
 
@@ -170,7 +170,7 @@ def digest(
     for s in sessions:
         out_by_model.update(s.output_by_model)
     first = datetime.strptime(week_start, "%Y-%m-%d")
-    dates = {(first + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)}
+    dates = {(first + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(8)}  # CC92: the last day up to its hour
     cost_by_model: dict[str, float] | None = None
     if cache and cache.get("week_start") == week_start:
         cost_by_model = {}
@@ -236,7 +236,7 @@ def render_digest(d: dict[str, Any]) -> str:
 def week_digest(
     ucfg: dict[str, Any], start: datetime, cache: dict[str, Any] | None, root: Path | None = None
 ) -> dict[str, Any]:
-    """The digest of the plan week that begins at ``start`` (local midnight), scanned from ``root``."""
+    """The digest of the plan week that begins at ``start`` (local time), scanned from ``root``."""
     root = root or Path(str(ucfg.get("projects_dir") or PROJECTS)).expanduser()
     sessions = scan_all(root, week_window(start))[0]
     return digest(sessions, start.strftime("%Y-%m-%d"), cache, float(ucfg.get("dollars_per_percent") or 21.4))
@@ -260,18 +260,18 @@ def main(argv: list[str] | None = None) -> int:
             ucfg = dict(uc.usage_cfg() or {})
         except Exception:  # no tracker config: the defaults
             ucfg = {}
-        starts = str(ucfg.get("week_starts") or "sunday")
+        starts, hour = uc.week_cfg(ucfg)
         if args.week:
             try:
-                start = datetime.strptime(args.week, "%Y-%m-%d")
+                start = datetime.strptime(args.week, "%Y-%m-%d").replace(hour=hour)
             except ValueError:
                 print(f"--week wants YYYY-MM-DD, got {args.week!r}", file=sys.stderr)
                 return 2
-            if uc.week_start(start.timestamp() + 43200, starts) != start:
+            if uc.week_start(start.timestamp() + 43200, starts, hour) != start:
                 print(f"--week {args.week} is not the first day of a plan week ({starts})", file=sys.stderr)
                 return 2
         else:
-            start = uc.week_start(time.time(), starts)
+            start = uc.week_start(time.time(), starts, hour)
         cache = uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE))
         d = week_digest(ucfg, start, cache, root)
         print(json.dumps(d, indent=1) if args.json else render_digest(d))

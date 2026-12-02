@@ -12,6 +12,10 @@ CC25: with ``prompts.usage.digest`` set (a JSON path), ``refresh`` also writes t
 CC24: ``refresh`` also writes ``sessions``: per live tracker session, its latest call's context and model, its cost
 today (its subagents included) and the code paths it edited this turn (``session_usage``). /cc shows them on the
 Sessions rows; a claim prints ``pace_warning`` when the pace check warns.
+
+CC92: the week starts at ``week_starts_hour`` (the plan resets Saturday 03:00), so the first day's spend before that
+hour is taken out; a fresh ``<tracker>/plan-meter.json`` (Anthropic's own figure, saved by the status line) wins over
+the dollar estimate.
 """
 from __future__ import annotations
 
@@ -34,17 +38,25 @@ DEFAULT_CCUSAGE = "/root/.bun/bin/ccusage"
 DEFAULT_MEMORY_MD = "~/.claude/projects/-opt-claude-code-hooks-mastery/memory/MEMORY.md"
 DEFAULT_PROJECTS = "~/.claude/projects"
 STALE_S = 30 * 60
+METER_FRESH_S = 30 * 60
 PACE_WARN_POINTS = 10
 DIGEST_EVERY_S = 55 * 60  # cron runs */15: the digest is rebuilt on the first run an hour after the last one
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
 
-def week_start(now: float, starts: str = "sunday") -> datetime:
-    """Local midnight of the plan week's first day (naive local time, like ``ccusage`` periods)."""
-    day = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+def week_start(now: float, starts: str = "sunday", hour: int = 0) -> datetime:
+    """The plan week's first moment: the latest ``starts`` day at ``hour``:00 (naive local time, like ``ccusage``)."""
+    at = datetime.fromtimestamp(now)
+    day = at.replace(hour=hour, minute=0, second=0, microsecond=0)
     first = WEEKDAYS.index(starts.lower()) if str(starts).lower() in WEEKDAYS else WEEKDAYS.index("sunday")
-    back = (day.weekday() - first) % 7
-    return day - timedelta(days=back)
+    start = day - timedelta(days=(day.weekday() - first) % 7)
+    return start if start <= at else start - timedelta(days=7)
+
+
+def week_cfg(ucfg: dict[str, Any]) -> tuple[str, int]:
+    """``week_start``'s (day, hour) from the config; an hour that is not 0-23 is midnight."""
+    hour = ucfg.get("week_starts_hour")
+    return str(ucfg.get("week_starts") or "sunday"), hour if isinstance(hour, int) and 0 <= hour <= 23 else 0
 
 
 def _parse(text: str) -> float | None:
@@ -110,7 +122,8 @@ def write_atomic(path: Path, data: dict[str, Any]) -> None:
 
 def refresh(ucfg: dict[str, Any], now: float) -> int:
     """Rebuild the cache. A failing ccusage leaves the old cache alone (the line then goes stale) and returns 1."""
-    start = week_start(now, str(ucfg.get("week_starts") or "sunday"))
+    start = week_start(now, *week_cfg(ucfg))
+    path = Path(os.path.expanduser(str(ucfg.get("cache") or DEFAULT_CACHE)))
     try:
         raw = fetch(os.path.expanduser(str(ucfg.get("ccusage") or DEFAULT_CCUSAGE)), start)
     except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -121,20 +134,23 @@ def refresh(ucfg: dict[str, Any], now: float) -> int:
              "models": {str(m.get("modelName")): float(m.get("cost") or 0) for m in d.get("modelBreakdowns") or []}}
             for d in raw["daily"] if str(d.get("period") or d.get("date") or "") >= first]
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    today_models = next((dict(d["models"]) for d in days if d["date"] == today), {})  # whole day: session_usage splits it
+    today_cost = round(sum(d["cost"] for d in days if d["date"] == today), 4)
+    early = drop_early(days, start, ucfg, load(str(path)), now) if start.hour else None
     cache = {"fetched": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
              "week_start": first, "today": today,
              "week_cost": round(sum(d["cost"] for d in days), 4),
-             "today_cost": round(sum(d["cost"] for d in days if d["date"] == today), 4),
+             "today_cost": today_cost,
              "days": days,
              "hygiene": hygiene(str(ucfg.get("memory_md") or DEFAULT_MEMORY_MD),
                                 str(ucfg.get("projects_dir") or DEFAULT_PROJECTS))}
+    if early:
+        cache["early"] = early
     try:  # CC24: a failing session scan never fails the plan-room cache
-        today_models = next((d["models"] for d in days if d["date"] == today), {})
         cache["sessions"] = session_usage(Path(os.path.expanduser(str(ucfg.get("projects_dir") or DEFAULT_PROJECTS))),
                                           live_sessions(now), today_models, now)
     except Exception as e:
         print(f"usage_cache: session scan failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
-    path = Path(os.path.expanduser(str(ucfg.get("cache") or DEFAULT_CACHE)))
     write_atomic(path, cache)
     print(f"{cache['fetched']} usage_cache: week ${cache['week_cost']:,.0f} today ${cache['today_cost']:,.0f} -> {path}")
     if ucfg.get("digest"):
@@ -304,6 +320,48 @@ def live_sessions(now: float) -> set[str]:
     return set(pc.live_session_ids(pc.load_sessions(d) if d.is_dir() else [], now))
 
 
+def early_share(projects: Path, start: datetime) -> dict[str, float]:
+    """CC92: per model, the share (0-1) of the first day's call units spent before the week's first hour."""
+    midnight = start.replace(hour=0)
+    windows = ((midnight.timestamp(), start.timestamp()),
+               (start.timestamp(), (midnight + timedelta(days=1)).timestamp()))
+    units: tuple[dict[str, float], dict[str, float]] = ({}, {})
+    seen: tuple[set[tuple[Any, Any]], set[tuple[Any, Any]]] = (set(), set())
+    for p in sorted(projects.glob("*/*.jsonl")) + sorted(projects.glob("*/*/subagents/*.jsonl")):
+        try:
+            if p.stat().st_mtime < windows[0][0]:
+                continue
+            for w, u, s in zip(windows, units, seen):
+                for m, n in read_transcript(p, w, s)["units"].items():
+                    u[m] = u.get(m, 0.0) + n
+        except OSError:
+            continue
+    return {m: n / (n + units[1].get(m, 0.0)) for m, n in units[0].items() if n}
+
+
+def drop_early(days: list[dict[str, Any]], start: datetime, ucfg: dict[str, Any], old: dict[str, Any] | None,
+               now: float) -> dict[str, Any] | None:
+    """CC92: ccusage counts whole days, so take the spend before the week's first hour out of its first day (in place).
+    The share is measured until that day is over, then reused from the old cache (the scan reads GBs)."""
+    first = start.strftime("%Y-%m-%d")
+    early = (old or {}).get("early")
+    if not (isinstance(early, dict) and early.get("week_start") == first and early.get("final")):
+        try:
+            share = early_share(Path(os.path.expanduser(str(ucfg.get("projects_dir") or DEFAULT_PROJECTS))), start)
+        except Exception as e:  # the whole day counts until the next refresh
+            print(f"usage_cache: first-day scan failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr)
+            return None
+        early = {"week_start": first, "share": share,
+                 "final": now >= (start.replace(hour=0) + timedelta(days=1)).timestamp()}
+    for d in days:
+        if d["date"] == first:
+            for m, c in d["models"].items():
+                cut = c * float(early["share"].get(m) or 0)
+                d["models"][m] = c - cut
+                d["cost"] -= cut
+    return early
+
+
 def _now() -> float:
     return datetime.now().timestamp()
 
@@ -341,24 +399,39 @@ def load(path: str | None) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def plan_meter(now: float) -> float | None:
+    """CC92: Anthropic's own weekly percentage from ``<tracker>/plan-meter.json``, or None when it is over 30 min old,
+    from a week that has reset, or unreadable."""
+    from session_tracker import tracker_dir
+
+    d = load(str(tracker_dir() / "plan-meter.json")) or {}
+    try:
+        pct, at, resets = float(d["pct"]), float(d["at"]), float(d["resets_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return pct if 0 <= now - at <= METER_FRESH_S and now < resets else None
+
+
 def summary(cache: dict[str, Any] | None, ucfg: dict[str, Any], now: float) -> dict[str, Any]:
     """The numbers behind the line (``--json`` carries them as ``usage``)."""
     dpp = float(ucfg.get("dollars_per_percent") or 21.4)
-    start = week_start(now, str(ucfg.get("week_starts") or "sunday"))
+    start = week_start(now, *week_cfg(ucfg))
     gone = min(1.0, max(0.0, (now - start.timestamp()) / (7 * 86400)))
     out: dict[str, Any] = {"dollars_per_percent": dpp, "week_start": start.strftime("%Y-%m-%d"),
                            "week_gone_pct": round(gone * 100, 1), "stale": True, "fetched": None,
                            "week_cost": None, "today_cost": None, "pct": None, "left": None, "ahead": False,
-                           "hygiene": None}
+                           "hygiene": None, "source": "estimate"}
     if not cache:
         return out
     fetched = _parse(str(cache.get("fetched") or ""))
     week_cost = float(cache.get("week_cost") or 0)
-    pct = week_cost / dpp
+    real = plan_meter(now)
+    pct = week_cost / dpp if real is None else real
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     out.update(fetched=cache.get("fetched"), week_cost=week_cost, pct=round(pct, 2),
                today_cost=float(cache.get("today_cost") or 0) if cache.get("today") == today else 0.0,
-               left=round(100 * dpp - week_cost, 2), hygiene=cache.get("hygiene"),
+               left=round(100 * dpp - week_cost if real is None else (100 - real) * dpp, 2),
+               source="estimate" if real is None else "anthropic", hygiene=cache.get("hygiene"),
                stale=fetched is None or now - fetched > STALE_S or cache.get("week_start") != out["week_start"],
                ahead=pct - gone * 100 > PACE_WARN_POINTS)
     return out
@@ -369,15 +442,17 @@ def _money(x: float) -> str:
 
 
 def plan_line(cache: dict[str, Any] | None, ucfg: dict[str, Any], now: float) -> str:
-    """``Plan week: $1,816 ≈ 85% used, ~$320 left · today $363`` with ⚠ when used runs more than 10 points ahead
-    of the share of the week gone, and ``(stale: …)`` for a cache over 30 min old or from another plan week."""
+    """``Plan week: $1,816 ≈ 85% used, ~$320 left · today $363`` (``· 85%`` when it is Anthropic's own
+    figure) with ⚠ when used runs more than 10 points ahead of the share of the week gone, and ``(stale: …)`` for a
+    cache over 30 min old or from another plan week."""
     s = summary(cache, ucfg, now)
     stale = " (stale: usage refresher did not run)" if s["stale"] else ""
     if s["week_cost"] is None:
         return "Plan week: no usage cache yet" + stale
     left = s["left"]
     room = f"~{_money(round(left, -1))} left" if left > 0 else f"~$0 left, over by {_money(-left)}"
-    line = f"Plan week: {_money(s['week_cost'])} ≈ {s['pct']:.0f}% used, {room} · today {_money(s['today_cost'])}"
+    sign = "·" if s["source"] == "anthropic" else "≈"
+    line = f"Plan week: {_money(s['week_cost'])} {sign} {s['pct']:.0f}% used, {room} · today {_money(s['today_cost'])}"
     if s["ahead"]:
         line += f" ⚠ ahead of pace (week {s['week_gone_pct']:.0f}% gone)"
     return line + stale

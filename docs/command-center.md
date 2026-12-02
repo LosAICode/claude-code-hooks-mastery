@@ -1076,7 +1076,7 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `repos` | (CC11) other repos a prompt's `commits:` may name: `[{"name", "path", "live_at_merge", "branch"}]` (see Commits in a second repo) |
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
-| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
+| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, week_starts_hour, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |
@@ -1589,8 +1589,13 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
 - The sync runs even when conduct is OFF (cards still show). `--dry-run` prints `Sync · <push|poll|wait|skip|idle>:
   why` and starts nothing. Config `prompts.conduct.sync`: `enabled, page_url, model, dir, poll_fast_s, poll_slow_s,
   fast_window_s, timeout_s, text_cap, sent_hours` (an answered card shows as sent this long while unapplied).
-- **Pace week.** `usage.week_starts` = `saturday` since 2026-11-27 (owner: the plan resets Saturday 03:00; the meter
-  counts whole days, so it clears at Saturday 00:00). The /cc Plan week line and `token_usage_report.py` weeks follow.
+- **Pace week.** `usage.week_starts` = `saturday` since 2026-11-27 and `usage.week_starts_hour` = `3` since CC92
+  (2026-12-02): the plan resets Saturday 03:00. ccusage counts whole days, so `usage_cache.py refresh` takes the first
+  day's spend before that hour out (its share of the day's call units, saved in the cache as `early`). The percentage is
+  Anthropic's own when `status_line_v6.py` saved one to `<tracker>/plan-meter.json` in the last 30 min (`· 49%`, `source:
+  anthropic`); only sessions started in this repo's folder run that status line, so otherwise it is the estimate, dollars /
+  `dollars_per_percent` (`≈ 50%`). The /cc Plan week line, the desk, the conductor's 90% stop and
+  `token_usage_report.py` weeks follow. Tests: `tests/test_usage_week_cc92.py`.
 
 Tests: `tests/test_prompt_sync.py` (pure: redact, cards, fit, hash, due, argv, ingest, sweep; CLI: a page approval
 resumes the session in the tick that reads it, Pause all, a timed-out sync).
