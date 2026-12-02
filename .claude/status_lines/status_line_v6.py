@@ -16,6 +16,7 @@ Visual progress indicator with percentage and session ID; the next: segment (CC5
 import json
 import os
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -111,6 +112,29 @@ def next_segment(now=None):
     return f"{color}{' · '.join(parts)}{RESET}"
 
 
+def save_meter(input_data, now=None):
+    """CC92: keep Anthropic's own weekly figure in <tracker>/plan-meter.json for usage_cache.py. An idle session holds
+    an old figure, so an earlier week or a lower percentage never replaces what is there. Never raises."""
+    tmp = None
+    try:
+        week = input_data["rate_limits"]["seven_day"]
+        pct, resets = float(week["used_percentage"]), float(week["resets_at"])
+        path = Path(os.environ.get("SESSION_TRACKER_DIR") or Path.home() / ".claude" / "session-tracker") / "plan-meter.json"
+        try:
+            old = json.loads(path.read_text())
+            if (float(old["resets_at"]), float(old["pct"])) > (resets, pct):
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".plan-meter.")
+        with os.fdopen(fd, "w") as f:
+            json.dump({"pct": pct, "resets_at": resets, "at": time.time() if now is None else now}, f)
+        os.replace(tmp, path)
+    except Exception:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def generate_status_line(input_data, now=None):
     """Generate the context window usage status line."""
     # Get model name
@@ -162,6 +186,8 @@ def main():
     try:
         # Read JSON input from stdin
         input_data = json.loads(sys.stdin.read())
+
+        save_meter(input_data)
 
         # Generate status line
         status_line = generate_status_line(input_data)
