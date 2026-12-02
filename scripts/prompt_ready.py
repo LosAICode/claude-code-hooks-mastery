@@ -236,6 +236,36 @@ def merge_state(repo: str, run: Any = subprocess.run) -> dict[str, Any]:
     return _check("merge state", not found, f"{', '.join(found)} in {repo}: a merge or rebase is half done" if found else "")
 
 
+DEPLOY_RUN_LOCK = "/run/lock/cc-deploy-run.lock"  # = deploy_windows.DEPLOY_LOCK
+_LANDS = re.compile(r"\bgit\b[^;&|]*\s(?:merge|commit|push|rebase)\b|\bdeploy-run(?!\S)|\brestart_web\.sh\b"
+                    r"|\bsystemctl\s+restart\b")
+
+
+def stop_refusal(sid: str, pid: Any, window: dict[str, Any] | None, lock_files: list[str], repos: list[str]
+                 ) -> str | None:
+    """CC89: why the desk must not stop session ``sid`` (process ``pid``) now, or None. A conductor session has no
+    tracker record, so this reads processes, locks and git, never ``pending_heads``. A restart window or deploy lock
+    whose holder names no session (cron, a detached deploy-run), and a half-done merge, refuse every stop."""
+    if window:
+        owner = _session_of(_int(window.get("pid")) or 0)
+        if owner in (None, sid):
+            return "it holds the restart window" if owner else "a restart window is open and nobody can say whose it is"
+    for f in lock_files:
+        holder = lock_queue(f)["holder"]
+        if holder and holder["session"] in (None, sid[:8]):
+            return f"a deploy is in progress ({os.path.basename(f)} is held)"
+    top = _int(pid)
+    for d in Path("/proc").glob("[0-9]*") if top else []:
+        m = _LANDS.search(_cmdline(int(d.name)) or "")
+        if m and top in _ancestors(int(d.name)):
+            return f"it is running a merge, commit or deploy now ({' '.join(m.group(0).split())[:60]})"
+    for repo in repos:
+        got = merge_state(repo)
+        if not got["ok"]:
+            return got["detail"]
+    return None
+
+
 def dirty_units(repo: str, umap: dict[str, Any], run: Any = subprocess.run) -> dict[str, Any]:
     try:
         p = run(["git", "-C", repo, "status", "--porcelain", "-z"], capture_output=True, text=True, timeout=30)
