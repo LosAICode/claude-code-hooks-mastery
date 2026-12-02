@@ -301,6 +301,61 @@ def final_report(ref: str, sid: str) -> str | None:
         return None
 
 
+NOT_KNOWN = "cause not known"
+_MISSING = re.compile(r"([\w.+-]+): (?:command )?not found")
+_DENIED = re.compile(r"Permission to use (\w+) has been denied because Claude Code is running in don't ask mode")
+_NO_CLAIM = re.compile(r"has no live tracker file|is not a live session|this session holds no prompt")
+
+
+def stall_cause(sid: str | None) -> str:
+    """CC91: why a session stopped without an ask, in one sentence from its transcript's last turn, or ``NOT_KNOWN``.
+    Only error results count (a file that quotes a refusal is no refusal) and never a command's own words. The last
+    refusal wins; a refused claim with failing hooks is the hooks' fault (no hook = no tracker file = no claim)."""
+    path = next(PROJECTS.glob(f"*/{sid}.jsonl"), None) if sid else None
+    try:
+        lines = path.read_text(errors="replace").splitlines() if path else []
+    except OSError:
+        lines = []
+    hooks = denied = claim = ""
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        hook = row.get("attachment") or {}
+        if hook.get("type") == "hook_non_blocking_error" and hook.get("exitCode") == 127:
+            m = _MISSING.search(str(hook.get("stderr") or ""))
+            hooks = f"its hooks could not run (`{m[1]}` was not found)" if m else "its hooks could not run (exit 127)"
+        if row.get("type") != "user":
+            continue
+        content = (row.get("message") or {}).get("content")
+        results = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"] \
+            if isinstance(content, list) else []
+        if not results:  # a new message starts a new turn
+            hooks = denied = claim = ""
+        for b in results:
+            text = str(b.get("content") or "") if b.get("is_error") else ""
+            m = _DENIED.match(text)
+            if m:
+                denied, claim = f"don't-ask mode refused its {m[1]} call", ""
+            elif _NO_CLAIM.search(text):
+                denied, claim = "", "its claim was refused (no tracker file)"
+    if hooks and not denied:
+        return hooks + (", so its claim was refused" if claim else "")
+    return denied or claim or NOT_KNOWN
+
+
+def name_causes(asks: list[dict[str, Any]]) -> None:
+    """CC91: each open "stalled: …" ask with no ``cause`` yet gets it, first in its text (the Desk cuts the text short).
+    The ask stays open: only the owner answers it."""
+    import prompt_asks as pa
+    import prompt_sync as ps
+
+    for a in asks:
+        if not a.get("answer_kind") and not a.get("cause") and str(a.get("text") or "").startswith("stalled: "):
+            pa.set_cause(a["id"], ps.redact(stall_cause(a.get("session_id"))))
+
+
 def session_env(ref: str) -> dict[str, str]:
     """The env of every session the conductor starts or resumes. ``CC_CONDUCTOR_PROMPT`` lets ``cc ask`` work before
     the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28)."""

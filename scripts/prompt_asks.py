@@ -125,6 +125,17 @@ def mark_applied(ask_id: str, now: float | None = None) -> bool:
     return True
 
 
+def set_cause(ask_id: str, cause: str) -> None:
+    """CC91: put why the session stalled in an open "stalled: …" ask, once; an answered ask is left as it was."""
+    with _locked() as path:
+        rows = _read(path)
+        hit = [r for r in rows if r["id"] == ask_id and not r.get("answer_kind") and not r.get("cause")]
+        if hit:
+            rest = str(hit[0].get("text") or "").removeprefix("stalled: ")
+            hit[0].update(cause=cause, text=f"stalled: {cause}; {rest}")
+            _write(path, rows)
+
+
 def review_pending(prompts: Iterable[str]) -> dict[str, dict[str, Any]]:
     """{prompt: its newest review ask} for each of ``prompts`` whose newest review is not approved (unanswered, or
     answered ``change``/``hold``: a re-ask is a newer row and replaces it)."""

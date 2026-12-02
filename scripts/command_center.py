@@ -4224,6 +4224,10 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
             errors = pcd.apply(out, run, view.now, claim)
             pcd.save_state(out["state"])
+            try:  # CC91: a stalled card says why; after save_state, so a failure never loses a launch
+                pcd.name_causes(pa.load())
+            except Exception as e:  # noqa: BLE001 - one part never stops the tick
+                errors.append(f"stalled causes not written: {type(e).__name__}")
         live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
         hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
         writing = dcfg["enabled"] and not args.dry_run

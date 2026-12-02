@@ -1500,6 +1500,13 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
 - **Cron (installed by CC61, 2026-11-27):**
   `*/2 * * * * cd /opt/claude-code-hooks-mastery && CC_CLAUDE_BIN=/root/.local/bin/claude flock -n /run/lock/cc-conduct.lock /usr/bin/python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
 - **`only`** (CC61): a list of refs; when set, only those start (the others show `skip … not in \`only\``).
+- **Hooks need `env.PATH` (CC91, 2026-12-02).** The background daemon that a cron tick starts has cron's
+  `PATH=/usr/bin:/bin`, where `uv` is missing. Every hook exited 127: no tracker file, so every claim was refused, and
+  no PreToolUse gate ran. `conductor-settings.json` sets `env.PATH` for launches and resumes. A background session
+  started any other way under that daemon still gets cron's PATH.
+- **A stalled card says why (CC91).** After `apply`, `name_causes` puts the cause from the session's last turn
+  (`stall_cause`) first in each open "stalled: …" ask, once: hooks that could not run, a don't-ask refusal (the tool's
+  name only), a refused claim, or "cause not known". The ask stays open. Tests: `tests/test_conduct_stalled_cause.py`.
 
 Tests: `tests/test_conduct.py` (a fake `claude` under /dev/shm logs argv and serves `agents --json`; fixed clock).
 
@@ -1759,7 +1766,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     - `group` is one of `working` (a turn, its own background work, or a start in progress), `waits_for_you` (an open
       ask or a dialog), `stalled` (a "stalled: …" ask, or no process and no ask), `idle` (a live process that asked
       nothing) and `parked`. `why` is one plain sentence. `counts` has the five groups and `total`.
-    - The tracker record wins. The end of the transcript fills the rest: a conductor session has no tracker record.
+    - The tracker record wins. The end of the transcript fills the rest: a conductor session started before CC91 has no tracker record.
       `last_tool` is a tool's description, never its command.
     - It is beside `board`, not in it: it moves every turn, and `board` is hashed for the billed sync. It never goes to
       the Artifact. `board.working` is unchanged.
