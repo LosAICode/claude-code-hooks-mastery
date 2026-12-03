@@ -42,7 +42,7 @@ TEXT_CAP = 4000
 FILE_MAX = 700_000  # CC87: board.json's size, in bytes
 ROWS_KEPT = 200
 KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve", "stop",
-         "message")
+         "message", "accept", "drop", "merge")  # CC78: the last three answer a prompt a session filed
 SID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -127,11 +127,12 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
             return "missing ask_id"
         if got.get("answer_kind") not in ps.ANSWER_KINDS:
             return "answer_kind must be approve, change or hold"
-    elif kind in ("start", "cancel", "remove"):
-        if not (isinstance(got.get("ref"), str) and got["ref"]):
-            return "missing ref"
-        if not known_ref(got["ref"]):
-            return "ref names no prompt"
+    elif kind in ("start", "cancel", "remove", "accept", "drop", "merge"):
+        for k in ("ref", "into") if kind == "merge" else ("ref",):
+            if not (isinstance(got.get(k), str) and got[k]):
+                return f"missing {k}"
+            if not known_ref(got[k]):
+                return f"{k} names no prompt"
     elif kind == "queue" and got.get("text") not in ("close", "open"):
         return "queue text must be close or open"
     elif kind in ("auto_approve", "auto_start") and got.get("text") not in ("on", "off"):
@@ -158,12 +159,16 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
           pause_off: Callable[[], Any], queue_op: Callable[[str, str], str],
           auto_approve: Callable[[bool], Any] | None = None, resume_on: Callable[[], Any] | None = None,
           auto_start: Callable[[bool], Any] | None = None, stop: Callable[[str], tuple[bool, str]] | None = None,
-          message: Callable[[str, str], tuple[bool, str]] | None = None) -> tuple[bool, str]:
+          message: Callable[[str, str], tuple[bool, str]] | None = None,
+          filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None) -> tuple[bool, str]:
     """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates.
     CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls;
     CC84: ``resume_on`` is ``cc conduct on``'s and ``auto_start`` ``cc conduct auto-start on|off``'s;
-    CC89: ``stop`` and ``message`` are ``command_center.desk_stop`` and ``desk_message``."""
+    CC89: ``stop`` and ``message`` are ``command_center.desk_stop`` and ``desk_message``;
+    CC78: ``filed(kind, ref, into)`` calls what ``cc accept|drop|merge`` call."""
     kind = got["kind"]
+    if kind in ("accept", "drop", "merge"):
+        return filed(kind, got["ref"], got.get("into")) if filed else (False, f"{kind}: not available here")
     if kind == "stop":
         return stop(got["sid"]) if stop else (False, "stop: not available here")
     if kind == "message":
@@ -199,7 +204,8 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
             known_ref: Callable[[str], bool], auto_approve: Callable[[bool], Any] | None = None,
             resume_on: Callable[[], Any] | None = None, auto_start: Callable[[bool], Any] | None = None,
             stop: Callable[[str], tuple[bool, str]] | None = None,
-            message: Callable[[str, str], tuple[bool, str]] | None = None) -> dict[str, int]:
+            message: Callable[[str, str], tuple[bool, str]] | None = None,
+            filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
     ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick)."""
     d = Path(directory)
@@ -236,7 +242,7 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
     for _, fid, path, got in sorted(good, key=lambda g: (g[0], g[1])):
         try:
             ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start,
-                             stop, message)
+                             stop, message, filed)
         except Exception as e:  # noqa: BLE001 - the file stays; the next tick tries again
             rows = [r for r in rows if r.get("id") != fid]  # one row per waiting press, not one per tick
             rows.append(_row(fid, got["kind"], got["at"], now, False, f"not applied, kept: {type(e).__name__}: {e}"))

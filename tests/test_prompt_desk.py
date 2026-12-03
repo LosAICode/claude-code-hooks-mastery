@@ -310,6 +310,56 @@ def test_conductor_block_names_why_nothing_starts(over, cfg, why):
     assert pdesk.doc(T, board, {}, [], got)["conductor"] == got
 
 
+def test_accept_drop_merge_kinds_call_the_same_functions(tmp_path, cbox, monkeypatch, capsys):
+    """CC78: the three presses reach ``filed_accept`` / ``filed_drop`` / ``filed_merge``, the ones ``cc`` calls."""
+    import command_center as cc
+
+    calls = []
+    monkeypatch.setattr(cc, "filed_accept", lambda v, ref: calls.append(("accept", ref)) or "ok")
+    monkeypatch.setattr(cc, "filed_drop", lambda v, ref: calls.append(("drop", ref)) or "ok")
+
+    def merge(v, ref, into):
+        calls.append(("merge", ref, into))
+        raise ValueError("into is closed")
+    monkeypatch.setattr(cc, "filed_merge", merge)
+    desk = tmp_path / "desk"
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"].update(desk={"enabled": True, "dir": str(desk)}, cap=0)
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    press(desk, "a", "accept", at="2026-10-30T15:01:00-04:00", ref="ops/CC99")
+    press(desk, "b", "drop", at="2026-10-30T15:02:00-04:00", ref="ops/CC99")
+    press(desk, "c", "merge", at="2026-10-30T15:03:00-04:00", ref="ops/CC99", into="agents/A1")
+    press(desk, "d", "merge", at="2026-10-30T15:04:00-04:00", ref="ops/CC99")
+    press(desk, "e", "accept", at="2026-10-30T15:05:00-04:00", ref="ops/NOPE")
+    assert run("conduct") == 0
+    assert calls == [("accept", "ops/CC99"), ("drop", "ops/CC99"), ("merge", "ops/CC99", "agents/A1")]
+    got = {r["id"]: (r["ok"], r["text"]) for r in results(desk)}
+    assert got["a"][0] and got["b"][0] and got["c"] == (False, "merge: into is closed")
+    assert "into" in got["d"][1] and got["e"] == (False, "malformed: ref names no prompt")
+    assert run("accept", "ops/CC99") == 0 and calls[-1] == ("accept", "ops/CC99")
+
+
+def test_board_filed_rows_are_redacted_and_capped(tmp_path, cbox):
+    desk = tmp_path / "desk"
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"].update(desk={"enabled": True, "dir": str(desk)}, cap=0)
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2"
+    meta = {"status": "pending", "cost": "0 credits", "filed_by": "s-abc", "accepted": "no"}
+    write_prompt(cbox, "ops/Ops-F1-X.md", {"id": "F1", **meta},
+                 f"# Fix\n\n## Evidence\nkey {token} jane@customer.com " + "x" * 30000 + "\n")
+    write_prompt(cbox, "ops/Ops-F2-X.md", {"id": "F2", **meta},
+                 "# Fix\n\n## Evidence\nred\n\n## Tests\nFails first: `tests/test_x.py::test_y`\n")
+    write_prompt(cbox, "ops/Ops-F3-X.md", {"id": "F3", **meta, "filed_by": "s-def", "accepted": "yes"})
+    assert run("conduct") == 0
+    rows = {r["ref"]: r for r in json.loads((desk / "board.json").read_text())["board"]["filed"]}
+    assert set(rows) == {"ops/F1", "ops/F2"}
+    assert set(rows["ops/F1"]) == {"ref", "title", "filed_by", "at", "evidence", "cost", "auto"}
+    ev = rows["ops/F1"]["evidence"]
+    assert token not in ev and "jane@" not in ev and len(ev) <= 4000
+    assert rows["ops/F1"]["auto"] == "" and rows["ops/F2"]["auto"] == "auto: bug fix with a repro test"
+
+
 def test_pause_press_turns_the_conductor_off(tmp_path):
     r = Rec()
     press(tmp_path, "p", "pause")

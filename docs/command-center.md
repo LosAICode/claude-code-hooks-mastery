@@ -31,6 +31,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory), each problem with its `fix:`; exit 1 on any FAIL | no |
 | `/cc where` | CC57: the config file in use, the project repo, its prompts folder, README and CLAUDE.md | no |
 | `/new-prompt <task>` / `/new-project <idea>` | CC57 (Fable): session-sized prompt files by the README rules, one issue each, the `run /full/path` lines / a plan, its modules and prompts | yes (prompts) |
+| `/cc accept <ref>`, `drop <ref>`, `merge <ref> --into <ref2>` | CC78, the owner's answer to a prompt a session filed: it may start / skipped / superseded by an open one | yes |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
 | `/deploy` | The owner's restart: deploy-run with the owner's OK, detached | restarts |
 | `/sessions` | Every session the hooks have seen (state, task, worktree, last commit) | no |
@@ -86,6 +87,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
+| `filed_by`, `accepted` | CC78: the id of the session that filed this fix prompt, and `no` until `cc accept` writes `yes` (absent = `no`). The conductor does not start it before that, but for one exception (see "Fix prompts a session files") |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
 
@@ -115,6 +117,7 @@ python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # at
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
 python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py accept <ref> | drop <ref> | merge <ref> --into <ref2>  # the owner's answer to a prompt a session filed (CC78)
 python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
@@ -1786,6 +1789,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   name. Write it as `<id>.json.tmp` and rename it: a `.tmp` name is never read. Kinds:
   - `answer`: `ask_id`, `answer_kind` approve, change or hold, and `text`;
   - `start`, `cancel`, `remove`: `ref`, a prompt;
+  - `accept`, `drop`: `ref`; `merge`: `ref` and `into` (CC78, a prompt a session filed);
   - `queue`: `text` close or open;
   - `pause`: the conductor goes off; `resume`: it goes back on (CC84). Both write `enabled` only;
   - `auto_start`: `text` on or off (CC84, the same setter as `cc conduct auto-start`);
@@ -1873,3 +1877,48 @@ Everything else still waits for the owner.
 
 Tests: `tests/test_conduct_auto_approve.py`, plus
 `tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter`.
+
+## Fix prompts a session files (CC78, 2026-12-02)
+
+A session that sees a fault may file its own fix prompt. Auto start does not run it until the owner answers.
+
+**The rule.**
+- A session may file a fix prompt **only for something it saw itself**: a failing test, an error line, a wrong value. The
+  evidence is quoted in the prompt, under `## Evidence` (the command and its output, or the file and line).
+- It goes in the module that owns the area, after a duplicate check: `cc prompts pending --module <module>` and
+  `gh issue list --search "<words>"`.
+- At most **2 per session**. Never a paid prompt. One GitHub issue each.
+- Frontmatter: `filed_by: <session id>` and `accepted: no`.
+- It does not start until the owner accepts it, with one exception: a 0-credit bug fix whose prompt names a failing repro
+  test, with no migration and no restart or deploy.
+
+**The gate** (`prompt_conduct.filed_gate`, called in `decide`). A prompt with no `filed_by` is never gated. A filed one is
+skipped with "filed by a session: waits for your Accept". This holds in auto and fixed mode, and for a ref in the queue:
+`cc conduct add` or Start does not open it, only Accept does. The exception (`auto: bug fix with a repro test`) needs all
+of these:
+1. `needs_owner` is "no" or absent, and the prompt is free (`paid_reason`);
+2. `## Tests` names a test node (`tests/….py::test_…`) on a line that says it fails, or in the list under such a line;
+3. the prompt's text mentions nothing in `prompt_conduct.RISKY` (migration, restart or deploy, data deletion, a build).
+   Like CC77's rail, this does not read negations: "no restart" also waits;
+4. its session filed at most `FILED_CAP` (2) prompts, counting `Pending/` and `Completed/`.
+
+**The owner's answers.** They are for the owner, or a session acting on the owner's words. A session never accepts a
+prompt it filed. Each command refuses a prompt with no `filed_by`, or one already closed. No file is deleted.
+- `cc accept <ref>` writes `accepted: yes`, the only key it changes. Nothing else writes that key.
+- `cc drop <ref>` sets it `skipped` ("dropped by the owner") and closes its issue.
+- `cc merge <ref> --into <ref2>` sets it `superseded` with the note `superseded by <ref2's path>`, closes its issue, and
+  adds one comment with its evidence (redacted) to ref2's issue. ref2 must be open.
+
+**Where they show.** `cc asks` ("Filed for you"), Needs you on the landing (kind `filed`; one that starts by itself is left
+out), and the board: `filed: [{ref, title, filed_by, at, evidence, cost, auto}]`, redacted, evidence capped at 4000
+characters. `auto` is "" for one that waits. Desk inbox kinds: `accept` (`ref`), `drop` (`ref`), `merge` (`ref`, `into`).
+They call the same functions as the commands. A refusal is a result row with `ok: false`. The page's buttons are CC75.
+
+**`cc audit`** flags an open filed prompt with no text under `## Evidence`, a paid one, one with no issue, one whose
+frontmatter passes 4096 bytes, and a session over the cap.
+
+**The weekly digest** (`token_usage_report.py --week`) prints how many were filed, accepted, merged and dropped, with
+refs. Filed and accepted come from git history, merged and dropped from the prompt's `stages`.
+
+Tests: `tests/test_conduct_filed_gate.py`, `tests/test_cc_filed_commands.py`, `tests/test_cc_audit_filed.py`,
+`tests/test_token_usage_week.py`, plus two in `tests/test_prompt_desk.py`.

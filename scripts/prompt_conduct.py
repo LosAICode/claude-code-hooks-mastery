@@ -135,6 +135,45 @@ def risky_group(text: str) -> str:
     return next((group for group, rx in _RISKY_RX if rx.search(text or "")), "")
 
 
+# --- CC78: prompts a session filed ------------------------------------------------------------------------------------
+
+FILED_WAITS = "filed by a session: waits for your Accept"
+FILED_AUTO = "auto: bug fix with a repro test"
+FILED_CAP = 2  # per session, Pending/ and Completed/ alike
+_REPRO_NODE = re.compile(r"\btests/[\w./-]+\.py::test_\w+")
+_FAILS = re.compile(r"\bfail(?:s|ed|ing)?\b", re.IGNORECASE)
+
+
+def section(text: str, title: str) -> str:
+    """The text under ``## <title>`` up to the next ``## `` heading, stripped ("" = no such section)."""
+    m = re.search(rf"^##[ \t]+{re.escape(title)}\b[^\n]*\n(.*?)(?=^##[ \t]|\Z)", text or "", re.MULTILINE | re.DOTALL)
+    return m.group(1).strip() if m else ""
+
+
+def has_repro_test(text: str) -> bool:
+    """``## Tests`` names a test node on a line that says it fails, or in the list under such a line."""
+    fails = False
+    for line in section(text, "Tests").splitlines():
+        item = line.lstrip().startswith(("-", "*")) or line[:1].isspace()
+        fails = bool(_FAILS.search(line)) or (fails and item)
+        if fails and _REPRO_NODE.search(line):
+            return True
+    return False
+
+
+def filed_gate(cand: dict[str, Any]) -> tuple[bool, str]:
+    """CC78: may ``cand`` start, and why. A prompt with no ``filed_by`` is never gated; a filed one waits for the
+    owner's Accept (``accepted: yes``), but for a free bug fix that needs nothing from the owner, names a failing
+    repro test and mentions nothing in ``RISKY``, from a session within ``FILED_CAP``."""
+    if not cand.get("filed_by") or cand.get("accepted") == "yes":
+        return True, ""
+    text = str(cand.get("text") or "")
+    if (cand.get("needs_owner") or paid_reason(cand.get("cost")) or cand.get("filed_over_cap")
+            or not has_repro_test(text) or risky_group(text)):
+        return False, FILED_WAITS
+    return True, FILED_AUTO
+
+
 def auto_approvable(ask: dict[str, Any], cost: Any, needs_owner: str, plan_text: str | None, whole: bool,
                     entry: dict[str, Any] | None) -> tuple[bool, str]:
     """CC77: (True, "") when the tick may approve ``ask`` for the owner, else (False, why in plain words). Every rail
@@ -556,9 +595,12 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         ref = cand["ref"]
         holder = inp["holder"].get(ref)
         paid = paid_reason(cand.get("cost")) if auto and ref not in queued and ref not in sessions else ""
+        ok, filed = filed_gate(cand)  # CC78: a Start or the queue does not open a filed prompt, only its Accept does
+        cand = {k: v for k, v in cand.items() if k != "text"}  # the body is the gate's input, not a row's
         why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
                "not in `only`" if c.get("only") and ref not in c["only"] and ref not in sessions else
                "costs credits: waits on your Start" if paid else
+               filed if not ok and ref not in sessions else
                "auto start is off: waits for your Start" if not c["auto_start"] and ref not in queued
                and ref not in sessions else
                f"tracked ({sessions[ref]['state']})" if ref in sessions else
@@ -570,7 +612,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             why = "parked"
         if why:
             out["next"].append({**cand, "verdict": "skip", "why": why})
-            owner = why in ("parked", "not in `only`") or why.startswith(("needs owner", "costs credits"))
+            owner = why in ("parked", "not in `only`") or why.startswith(("needs owner", "costs credits", FILED_WAITS))
             if owner and len(out["ready_waits"]) < room:  # it would start now but for the owner
                 out["ready_waits"].append({"ref": ref, "why": why})
             continue
@@ -581,7 +623,8 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                          "launched_at": now, "stage_at": now, "retired": [], "path": cand["path"]}
         working += 1
         out["next"].append({**cand, "verdict": "start", "why": f"next in `cc next` order ({working}/{cap}"
-                                                                + (f" of max {c['cap_max']})" if auto else ")")})
+                                                                + (f" of max {c['cap_max']})" if auto else ")")
+                                                                + (f" · {filed}" if filed else "")})
     return out
 
 
