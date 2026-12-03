@@ -3877,15 +3877,21 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
 
 
 def conduct_candidates(view: View, umap: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The prompts a tick may start (``next_prompts``' start rows), each with its open ``needs_owner`` and cost."""
+    """The prompts a tick may start (``next_prompts``' start rows), each with its open ``needs_owner`` and cost.
+
+    CC86: when only queued prompts may start, they go first, so an unqueued one never holds a queued one by overlap.
+    With ``only`` set, ``owner_starts`` does not count: ``decide`` skips a ref outside ``only``."""
+    import prompt_conduct as pcd
     import prompt_plan as pp
 
+    c = pcd.config(view.spec)
+    first = frozenset(c["only"] or (c["owner_starts"] if not c["auto_start"] else []) or [])  # "none" is no ref
     by_rel = {p.rel: p for p in view.prompts}
     repo = Path(os.path.expanduser(str(view.spec["repo"])))
     return [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": open_needs(by_rel[row["rel"]]),
              "cost": meta_str(by_rel[row["rel"]], "cost"),  # CC68: a paid prompt waits on the owner's Start
              **filed_fields(view, by_rel[row["rel"]])}
-            for row in pp.next_prompts(view, umap, True)["start"] if row["rel"] in by_rel]
+            for row in pp.next_prompts(view, umap, True, first)["start"] if row["rel"] in by_rel]
 
 
 # --- CC78: prompts a session filed ---------------------------------------------------------------------------------

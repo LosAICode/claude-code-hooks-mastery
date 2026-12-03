@@ -1460,7 +1460,9 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   changes (absent = on). Off: only prompts you queued start (`only`, `owner_starts`, an adopt); any other candidate is
   skipped as "auto start is off: waits for your Start". Answered sessions still resume and running ones go on. It
   never writes `enabled`, `only` or `owner_starts`. `conduct on|off` (Pause all) is the other control and never writes
-  `auto_start`. A paid prompt waits for your Start either way.
+  `auto_start`. A paid prompt waits for your Start either way. With Auto start off or a limited queue, queued prompts
+  are placed first, so an unqueued one naming the same file never holds one back; a Start press counts for this from
+  the next tick, 2 minutes later (CC86).
 - **Start priority (owner 11-29).** `cc priority set <pattern>...` writes `prompts.conduct.priority` (the only key
   it changes): `cc next` sorts matching prompts first, in pattern order (a case-insensitive `module/ID` glob such
   as `ops/CC*`, or a module name such as `crm`), then the rest by module and order. The conductor walks `cc next`

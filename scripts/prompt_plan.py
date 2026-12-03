@@ -599,7 +599,8 @@ def priority_of(spec: dict[str, Any] | None) -> list[str]:
     return [str(x) for x in pats if str(x).strip()] if isinstance(pats, list) else []
 
 
-def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict[str, list[dict[str, Any]]]:
+def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool,
+                 first: frozenset[str] = frozenset()) -> dict[str, list[dict[str, Any]]]:
     """Pending prompts that can start now, and why each other pending one waits.
 
     Held: a ``depends_on``/``after`` prompt not finished; run last while another prompt of its module is running or
@@ -611,6 +612,7 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
     tool still holds). A prompt's paths are the backticked files its body names (``resolve_mentions``); a name that
     matches two or more files is listed in the row's ``unresolved``. Without ``parallel``: the first startable per
     module. Order: the owner's ``prompts.conduct.priority`` patterns first (``priority_rank``), then module, order.
+    ``first`` (CC86): ``module/ID`` refs ranked ahead of all that, so they win a "listed to start" overlap.
     """
     spec = view.spec
     repo, root = str(spec["repo"]), str(spec["root"]).strip("/")
@@ -637,7 +639,8 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool) -> dict
     # A file without frontmatter (evidence or notes filed in a module folder) is no prompt: never offer it.
     pats = priority_of(spec)  # owner 11-29: listed patterns first, so they also win a "listed to start" overlap
     cands = sorted((p for p in view.prompts if status[p.rel] == "pending" and not p.legacy and p.has_frontmatter),
-                   key=lambda p: (priority_rank(pats, p.module, p.id), p.module, pc._order_key(p.order), p.name))
+                   key=lambda p: (f"{p.module}/{p.id or p.name}" not in first, priority_rank(pats, p.module, p.id),
+                                  p.module, pc._order_key(p.order), p.name))
     start: list[dict[str, Any]] = []
     held: list[dict[str, Any]] = []
     starting: list[tuple[pc.Prompt, set[str]]] = []
