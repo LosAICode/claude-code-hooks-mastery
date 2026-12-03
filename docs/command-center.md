@@ -1586,6 +1586,10 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   claim until a tick later, so its `cc ask` was refused. Every launch and resume now sets
   `CC_CONDUCTOR_PROMPT=<ref>` (`prompt_conduct.session_env`), and `ask` uses it when a `CC_CONDUCTOR=1` session
   holds no claim.
+- **The variable does not reach the session (CC95, 12-02).** The daemon runs the session, not the launching process:
+  only `CC_CONDUCTOR=1` arrives (from the settings file's `env`). Without the variable, `ask` finds the session's own
+  entry in `conductor.json` (`prompt_conduct.ref_of_session`): by its id, else by the `-n` name in
+  `$CLAUDE_JOB_DIR/state.json` when that file is this session's. No entry or several: refused as before.
 - **A landing without a review ask gets one (11-28, FP16).** FP16 landed on main and asked for no review (its proof
   runs after the restart), so the next window would have shipped it unsigned. When a tracked session's prompt
   reaches `on-main` with no review ask since its launch, the conductor files one itself. The card's file is the

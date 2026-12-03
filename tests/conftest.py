@@ -32,7 +32,7 @@ def no_real_claude(monkeypatch):
     ``conduct`` prefers it over PATH; no test launches the real one, so the tests' fake ``claude`` on PATH wins.
     CC65: the session also inherits ``CC_CONDUCTOR``/``CC_CONDUCTOR_PROMPT`` (``cc ask`` reads them) and adopt's
     ``CC_SS_BIN``; no test sees them unless it sets them."""
-    for k in ("CC_CLAUDE_BIN", "CC_CONDUCTOR", "CC_CONDUCTOR_PROMPT", "CC_SS_BIN"):
+    for k in ("CC_CLAUDE_BIN", "CC_CONDUCTOR", "CC_CONDUCTOR_PROMPT", "CC_SS_BIN", "CLAUDE_JOB_DIR"):
         monkeypatch.delenv(k, raising=False)
 
 
