@@ -373,8 +373,27 @@ def name_causes(asks: list[dict[str, Any]]) -> None:
 
 def session_env(ref: str) -> dict[str, str]:
     """The env of every session the conductor starts or resumes. ``CC_CONDUCTOR_PROMPT`` lets ``cc ask`` work before
-    the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28)."""
+    the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28).
+    CC95: the daemon runs the session and does not pass this env on, so ``cc ask`` falls back to ``ref_of_session``."""
     return {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": ref}
+
+
+def ref_of_session(sid: str | None) -> str | None:
+    """CC95: the ref of the one conductor entry that is session ``sid``: by its id, else (an entry's ``sid`` is null
+    until the next tick) by the ``-n`` name in the session's own job file. None when no entry or several match."""
+    if not sid:
+        return None
+    sessions = load_state()["sessions"]
+    hits = [r for r, e in sessions.items() if sid == e.get("sid") or sid in (e.get("retired") or [])]
+    job_dir = os.environ.get("CLAUDE_JOB_DIR")
+    if not hits and job_dir:
+        try:
+            job = json.loads((Path(job_dir) / "state.json").read_text())
+        except (OSError, ValueError):
+            return None
+        if isinstance(job, dict) and job.get("name") and job.get("sessionId") == sid:
+            hits = [r for r, e in sessions.items() if e.get("name") == job["name"]]
+    return hits[0] if len(hits) == 1 else None
 
 
 def short_id(sid: Any) -> str:
