@@ -289,7 +289,8 @@ def legacy_item(row: dict[str, Any]) -> dict[str, Any]:
         detail = f"{row['id']} · {row['stale']} · {CC.request_facts(row)}"
         action = f'requests --close {row["id"]} --owner "<your words>"'
     elif k == "waiting":
-        detail, action = f"{row['session']} · {_waiting_what(row)}", f"answer in session {row['session']}"
+        detail = f"{row['session']} · {_waiting_what(row)}"
+        action = row.get("attach") or f"answer in session {row['session']}"  # owner 12-03: the line that opens it
     elif k == "held":
         detail, action = f'held by the owner ("{row["quote"]}")', f'unhold {row["ref"]} --owner "<your words>"'
     elif k == "blocked":
@@ -302,6 +303,9 @@ def legacy_item(row: dict[str, Any]) -> dict[str, Any]:
         detail = (f"({row['status']}) " if row["status"] != "pending" else "") + row["ask"]
         action = (f"answer in session {row['session']}" if row.get("session")
                   else f'set {row["ref"]} --needs-owner "answered: <your words>"')
+    elif k == "filed":  # CC78
+        detail = f"{row['title']} (filed by session {row['filed_by'][:8]})"
+        action = f"accept {row['ref']} (or drop {row['ref']}, merge {row['ref']} --into <ref2>)"
     elif k == "memory":
         detail = (f'MEMORY.md {row["kb"]:.0f} KB > {row["cap"]:.0f} KB: move the oldest "Current work" lines to '
                   "memory_index_more.md")
@@ -341,7 +345,7 @@ def needs_you_lines(items: list[dict[str, Any]], ref_w: int, total: str | None =
 def _kinds(items: list[dict[str, Any]]) -> dict[str, int]:
     return {kind: sum(it["kind"] == kind for it in items)
             for kind in ("verify", "restart plan", "deploy request", "stale request", "waiting", "held", "blocked",
-                         "decision", "owner-todo", "memory")}
+                         "decision", "owner-todo", "filed", "memory")}
 
 
 def _needs_counts(items: list[dict[str, Any]], short: bool = False) -> str:
@@ -352,12 +356,14 @@ def _needs_counts(items: list[dict[str, Any]], short: bool = False) -> str:
                          (k["deploy request"], "request", "requests"), (k["waiting"], "waiting", "waiting"),
                          (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
                          (k["decision"], "decision", "decisions"), (k["owner-todo"], "to-do", "to-dos"),
+                         (k["filed"], "filed", "filed"),
                          (k["stale request"], "stale", "stale"), (k["memory"], "MEMORY.md", "MEMORY.md")])
     return _counted([(k["verify"], "verify to run", "verify to run"),
                      (k["restart plan"], "restart plan", "restart plans"),
                      (k["deploy request"], "deploy request", "deploy requests"), (k["waiting"], "waiting", "waiting"),
                      (k["held"], "held", "held"), (k["blocked"], "blocked", "blocked"),
                      (k["decision"], "decision", "decisions"), (k["owner-todo"], "owner to-do", "owner to-dos"),
+                     (k["filed"], "filed prompt", "filed prompts"),
                      (k["stale request"], "stale request", "stale requests"),
                      (k["memory"], "MEMORY.md over cap", "MEMORY.md over cap")])
 
@@ -374,11 +380,13 @@ def _fit_parts(parts: list[tuple[str, bool]], w: int) -> str:
 
 
 def disk_header(rep: dict[str, Any], now: float, extra: list[str] | None = None) -> str:
-    """``Disk · / 74% · /tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /tmp >= 90 %; a report older than 36 h says so),
-    then CC23's hygiene parts (MEMORY.md, ~/.claude/projects) from the usage cache."""
+    """``Disk · / 74% · /var/tmp 96% ⚠ · report 04:30`` (⚠ at / >= 85 %, /var/tmp >= 80 %; a report older than 36 h
+    says so), then CC23's hygiene parts (MEMORY.md, ~/.claude/projects) from the usage cache. /var/tmp and /tmp are
+    one disk: a report from before CC80 has only ``/tmp``."""
     parts = []
+    df = rep.get("df") or {}
     for mount, warn in CC.DISK_WARN.items():
-        d = (rep.get("df") or {}).get(mount)
+        d = df.get(mount) or (df.get("/tmp") if mount == "/var/tmp" else None)
         if d:
             parts.append(f"{mount} {d['pct']:.0f}%" + (" ⚠" if d["pct"] >= warn else ""))
     when = pc._parse_iso(str(rep.get("generated") or ""))
@@ -468,6 +476,7 @@ _HINTS = {
     "blocked": "Blocked → answer in its session, or paste its run line after your OK",
     "decision": 'Decisions → set <ref> --needs-owner "answered: <your words>" (or answer in its session)',
     "owner-todo": 'Owner to-do ({n}) → do the item; then a session records it (set <ref> done --no-deploy …)',
+    "filed": "Filed for you ({n}) → accept <ref> | merge <ref> --into <ref2> | drop <ref>",
     "memory": "MEMORY.md → a session moves the oldest \"Current work\" lines (/cc never edits memory)",
 }
 
@@ -550,6 +559,8 @@ def needs_you_block(s: dict[str, Any], w: int, on: bool) -> tuple[list[str], set
             body = (f"{it['ref']} · " + (f"({it['status']}) " if it["status"] != "pending" else "") + it["ask"]
                     + (f" · in {sid}" if sid and sid not in sids else ""))
             sids.update([sid] if sid else [])
+        elif k == "filed":
+            body = f"{it['ref']} · {it['title']} · filed by {it['filed_by'][:8]}"
         elif k == "memory":
             body = f'MEMORY.md {it["kb"]:.0f} KB > {it["cap"]:.0f} KB'
         else:

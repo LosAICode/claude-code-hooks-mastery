@@ -28,10 +28,31 @@ MIN_AVAILABLE_KB = int(1.5 * 1024 * 1024)
 MAX_PSI_AVG10 = 20.0
 TIMEOUT_RC = 75  # as affected_tests.py's LOCK_TIMEOUT_RC (flock -E)
 HELD_ENV = "NEUROGEN_SLOT_HELD"
+SCRATCH = "/var/tmp"  # CC80: the sandbox's Postgres + Redis + frozen copy live here (= /tmp, one 12 GB loop disk)
+MIN_SCRATCH_FREE = int(1.5e9)
+DISK_FULL_RC = 28  # ENOSPC
 
 
 class SlotTimeout(Exception):
     pass
+
+
+class DiskFull(Exception):
+    pass
+
+
+def scratch_free_bytes():
+    return shutil.disk_usage(os.environ.get("NEUROGEN_SLOT_SCRATCH", SCRATCH)).free
+
+
+def disk_reason():
+    """CC80: why a sandbox may not start (waiting frees nothing: the janitor runs at 04:30), or None."""
+    free_b = scratch_free_bytes()
+    if free_b >= MIN_SCRATCH_FREE:
+        return None
+    return (f"disk full: {os.environ.get('NEUROGEN_SLOT_SCRATCH', SCRATCH)} has {free_b / 1e9:.2f} GB free "
+            f"(< {MIN_SCRATCH_FREE / 1e9:g} GB): a sandbox would die in initdb. Free finished test scratch with "
+            "python3 /opt/claude-code-hooks-mastery/scripts/test_scratch_janitor.py --apply, then rerun")
 
 
 def _lock_dir():
@@ -242,6 +263,10 @@ def acquire(cls, wait=None):
     """Hold one slot of ``cls`` for the block (a no-op when this process already holds one)."""
     if os.environ.get(HELD_ENV):
         return contextlib.nullcontext()
+    if cls == "sandbox":
+        why = disk_reason()
+        if why:
+            raise DiskFull(why)
     return _held(cls, lambda: _wait_for([cls], wait, False))
 
 
@@ -341,6 +366,9 @@ def main(argv=None):
     except SlotTimeout as e:
         print(f"slots: gave up after {a.wait:g} s: {e}", flush=True)
         return TIMEOUT_RC
+    except DiskFull as e:
+        print(f"slots: stopped: {e}", flush=True)
+        return DISK_FULL_RC
 
 
 if __name__ == "__main__":

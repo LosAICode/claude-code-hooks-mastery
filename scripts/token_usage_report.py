@@ -150,7 +150,7 @@ def scan_all(
 
 
 def week_window(start: datetime) -> tuple[float, float]:
-    """Local first-day 00:00 to the same time 7 days on (DST-safe: both ends are local midnights)."""
+    """The week's first moment to the same local time 7 days on (DST-safe: both ends are local times)."""
     return start.timestamp(), (start + timedelta(days=7)).timestamp()
 
 
@@ -170,7 +170,7 @@ def digest(
     for s in sessions:
         out_by_model.update(s.output_by_model)
     first = datetime.strptime(week_start, "%Y-%m-%d")
-    dates = {(first + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)}
+    dates = {(first + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(8)}  # CC92: the last day up to its hour
     cost_by_model: dict[str, float] | None = None
     if cache and cache.get("week_start") == week_start:
         cost_by_model = {}
@@ -230,13 +230,64 @@ def render_digest(d: dict[str, Any]) -> str:
                      + (f" · ${d['dollars_per_1m_output']:,.0f} per 1M output"
                         if d["dollars_per_1m_output"] is not None else ""))
         lines += [f"    {m:28s} ${c:,.2f}" for m, c in d["cost_by_model"].items()]
+    if d.get("filed"):
+        lines.append(render_filed(d["filed"]))
     return "\n".join(lines)
+
+
+FILED_KINDS = ("filed", "accepted", "merged", "dropped")
+
+
+def filed_counts(rows: list[dict[str, Any]], log: str, lo: float, hi: float) -> dict[str, list[str]]:
+    """CC78: the prompts sessions filed this week, and what the owner did with them. ``rows``: every prompt's {ref,
+    name, filed_by, stages}; ``log``: the week's ``git log --name-status --format=%x00%s`` (a filed prompt's first
+    commit adds its file; an Accept has its own subject). Merged and dropped go by the prompt's ``stages`` time."""
+    added = {line.rsplit("/", 1)[-1] for line in log.splitlines() if line.startswith("A\t")}
+    subjects = {part.split("\n", 1)[0] for part in log.split("\0")}
+
+    def reached(r: dict[str, Any], status: str) -> bool:
+        try:
+            return lo <= datetime.fromisoformat(str((r.get("stages") or {}).get(status))).timestamp() < hi
+        except ValueError:
+            return False
+
+    mine = [r for r in rows if r.get("filed_by")]
+    return {"filed": [r["ref"] for r in mine if r["name"] in added],
+            "accepted": [r["ref"] for r in mine if f"docs(prompts): {r['ref']} accepted by the owner" in subjects],
+            "merged": [r["ref"] for r in mine if r["status"] == "superseded" and reached(r, "superseded")],
+            "dropped": [r["ref"] for r in mine if r["status"] == "skipped" and reached(r, "skipped")]}
+
+
+def render_filed(got: dict[str, list[str]]) -> str:
+    return "  prompts sessions filed  " + " · ".join(
+        f"{len(got[k])} {k}" + (f" ({', '.join(got[k])})" if got[k] else "") for k in FILED_KINDS)
+
+
+def filed_week(lo: float, hi: float) -> dict[str, list[str]] | None:
+    """``filed_counts`` of the tracker config's prompts; None when they or git cannot be read."""
+    import subprocess
+
+    try:
+        import prompt_center as pc
+        from session_tracker import load_config
+
+        cfg = load_config()
+        spec = pc.prompts_cfg(cfg)
+        rows = [{"ref": f"{p.module}/{p.id or p.name}", "name": p.path.name, "filed_by": p.meta.get("filed_by"),
+                 "status": p.status, "stages": p.meta.get("stages") if isinstance(p.meta.get("stages"), dict) else {}}
+                for p in pc.scan(cfg)]
+        r = subprocess.run(["git", "-C", str(spec["repo"]), "log", "-M", "--name-status", "--format=%x00%s",
+                            f"--since=@{int(lo)}", f"--until=@{int(hi)}", "--", str(spec["root"])],
+                           capture_output=True, text=True, timeout=60, check=True)
+    except Exception:  # noqa: BLE001 - the digest never fails for this line
+        return None
+    return filed_counts(rows, r.stdout, lo, hi)
 
 
 def week_digest(
     ucfg: dict[str, Any], start: datetime, cache: dict[str, Any] | None, root: Path | None = None
 ) -> dict[str, Any]:
-    """The digest of the plan week that begins at ``start`` (local midnight), scanned from ``root``."""
+    """The digest of the plan week that begins at ``start`` (local time), scanned from ``root``."""
     root = root or Path(str(ucfg.get("projects_dir") or PROJECTS)).expanduser()
     sessions = scan_all(root, week_window(start))[0]
     return digest(sessions, start.strftime("%Y-%m-%d"), cache, float(ucfg.get("dollars_per_percent") or 21.4))
@@ -260,20 +311,23 @@ def main(argv: list[str] | None = None) -> int:
             ucfg = dict(uc.usage_cfg() or {})
         except Exception:  # no tracker config: the defaults
             ucfg = {}
-        starts = str(ucfg.get("week_starts") or "sunday")
+        starts, hour = uc.week_cfg(ucfg)
         if args.week:
             try:
-                start = datetime.strptime(args.week, "%Y-%m-%d")
+                start = datetime.strptime(args.week, "%Y-%m-%d").replace(hour=hour)
             except ValueError:
                 print(f"--week wants YYYY-MM-DD, got {args.week!r}", file=sys.stderr)
                 return 2
-            if uc.week_start(start.timestamp() + 43200, starts) != start:
+            if uc.week_start(start.timestamp() + 43200, starts, hour) != start:
                 print(f"--week {args.week} is not the first day of a plan week ({starts})", file=sys.stderr)
                 return 2
         else:
-            start = uc.week_start(time.time(), starts)
+            start = uc.week_start(time.time(), starts, hour)
         cache = uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE))
         d = week_digest(ucfg, start, cache, root)
+        filed = filed_week(*week_window(start))  # CC78
+        if filed is not None:
+            d["filed"] = filed
         print(json.dumps(d, indent=1) if args.json else render_digest(d))
         return 0
 

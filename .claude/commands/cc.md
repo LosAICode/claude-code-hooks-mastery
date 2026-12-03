@@ -1,5 +1,5 @@
 ---
-description: Prompt progress per module (done, on main, running and by whom, pending, blocked on owner); status [module] (each project: run next, held back and why); work (stalled, next, proofs owed, parked), --full (every old section), --module M, --all, --board, --html, set, migrate, deploy-plan, deploy-ready (is a deploy safe now), deploy-run (the owner-OK'd restarts, proven), hold/unhold (the owner's holds), request/requests (the deploy-request queue), park (archive a parked worktree), sbx-path
+description: Prompt progress per module (done, on main, running and by whom, pending, blocked on owner); status [module] (each project: run next, held back and why); work (stalled, next, proofs owed, parked), --full (every old section), --module M, --all, --board, --html, set, migrate, deploy-plan, deploy-ready (is a deploy safe now), deploy-run (the owner-OK'd restarts, proven), hold/unhold (the owner's holds), request/requests (the deploy-request queue), park (archive a parked worktree), sbx-path, next-cache (CC56: rewrite next.json for the status line's next: and push owner changes once), doctor (CC57: PASS/WARN/FAIL for this install, each problem with its fix), where (the config in use, the project repo and its prompts folder), ask/asks (CC59: what background sessions need from the owner: plan, question, cost, review)
 allowed-tools: Bash(python3 /opt/claude-code-hooks-mastery/scripts/command_center.py:*)
 ---
 
@@ -14,6 +14,9 @@ The `Projects` block has one line per project (CC48); `status <module>` shows on
 Can also start now, Held back and why (`held: crm first` is the project order), Waiting on land/deploy/proof/owner.
 `proofs --carry-candidates` lists proven prompts that wait only on an owner item; `set <ref> done --carry "<owner
 item>" --proof "<the proven part>"` closes one and opens its Owner to-do (a session reviews each; never automatic).
+
+`doctor` takes about two minutes on this box (its `audit` call): run it with a 300000 ms Bash timeout, and after
+the output name each FAIL with its `fix:` line (CC57).
 
 Do nothing else, unless $ARGUMENTS starts with one of the subcommands below.
 

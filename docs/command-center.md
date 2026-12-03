@@ -28,6 +28,10 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
 | `/cc request(s)`, `deploy-plan`, `deploy-ready`, `deploy-check`, `deploy-run`, `hold`/`unhold` | The deploy queue and the one restart path (owner OK only) | `deploy-run` restarts |
 | `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
+| `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory, server), each problem with its `fix:`; exit 1 on any FAIL | no |
+| `/cc where` | CC57: the config file in use, the project repo, its prompts folder, README and CLAUDE.md | no |
+| `/new-prompt <task>` / `/new-project <idea>` | CC57 (Fable): session-sized prompt files by the README rules, one issue each, the `run /full/path` lines / a plan, its modules and prompts | yes (prompts) |
+| `/cc accept <ref>`, `drop <ref>`, `merge <ref> --into <ref2>` | CC78, the owner's answer to a prompt a session filed: it may start / skipped / superseded by an open one | yes |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
 | `/deploy` | The owner's restart: deploy-run with the owner's OK, detached | restarts |
 | `/sessions` | Every session the hooks have seen (state, task, worktree, last commit) | no |
@@ -83,6 +87,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
+| `filed_by`, `accepted` | CC78: the id of the session that filed this fix prompt, and `no` until `cc accept` writes `yes` (absent = `no`). The conductor does not start it before that, but for one exception (see "Fix prompts a session files") |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
 
@@ -111,6 +116,9 @@ python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # clai
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py accept <ref> | drop <ref> | merge <ref> --into <ref2>  # the owner's answer to a prompt a session filed (CC78)
+python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
 python3 scripts/command_center.py deploy-check [--module M] [--json] [--apply [--no-commit]]
 python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]
@@ -1071,11 +1079,12 @@ The `prompts` block of `~/.claude/session-tracker/config.json` (template: `.clau
 | `repos` | (CC11) other repos a prompt's `commits:` may name: `[{"name", "path", "live_at_merge", "branch"}]` (see Commits in a second repo) |
 | `main_line_days` | (CC11) how far back `audit` and `deploy-ready` look for main fast-forwarded to a branch that merged main (default 3) |
 | `restart_window` | (CC14) the restart-window file `deploy-run` writes and the landing guard reads (live: `/run/lock/neurogen-restart-window`); unset = no window |
-| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
+| `usage` | (CC23) `{cache, dollars_per_percent, week_starts, week_starts_hour, memory_md, projects_dir, memory_md_cap_kb, ccusage, note}`; unset = no Plan week line. (CC25) `digest`: the hourly digest JSON path; unset = no digest, no card |
 | `disk_report` | (CC14) the nightly `disk_report.json` (live: `/var/lib/neurogen-ops/disk_report.json`); unset = no disk header / Parked GB |
 | `sbx_root`, `archive_dir` | (CC14) where `sbx-<module>-<ID>-<n>` copies live (default `/var/tmp`); where `park` writes archives (default `/var/lib/neurogen-ops/archive`) |
 | `worktree_root` | (CC15) where new worktrees must be named `<module>-<id>-…` or `scratch-…` (live: `/var/lib/neurogen-worktrees`); unset = no name gate |
 | `project_order` | (CC48) `[{"first": "crm", "then": "engine", "only": ["EC2", …], "until": ["CRM12", …]}]`: `next`, `top`, `status` and the module's Next hold the `then` prompts named in `only` (the whole module when omitted) as `held: crm first (n of m open)` until every `until` prompt of `first` (all of them when omitted) is done or deployed; a prompt an open `until` prompt waits on is never held (`not held: crm needs it (CRM16)`). It also orders `status` and the landing's Projects |
+| `notify_cmd` | (CC56) the command that gets each owner push, as an argv list (`["curl", "-s", "-d", "@-", "https://ntfy.example/topic"]`), the message on stdin; exit 0 = sent. Unset or failing: the owner inbox (`<tracker>/inbox/owner-inbox.jsonl`) |
 | `prod_revision` | `deploy-plan`: a read-only shell query printing prod's `alembic_version` head(s), e.g. `psql -h 127.0.0.1 -U postgres -d neurogenserver -tAc 'SELECT version_num FROM alembic_version'`; unset = "alembic_version unread" |
 
 ## Migration
@@ -1311,3 +1320,668 @@ were in `/cc` itself:
   stage header counts them (`⚠ N late`). `status` Waiting rows carry the same mark (`prompt_plan.LATE_S`, `is_late`).
 
 Tests: `tests/test_command_center_cc55.py`.
+
+## A live "what's next": the status line and one push per change (CC56, 2026-11-27)
+
+The owner sees what's next without typing `/cc-status` (each call costs a turn of context) and without opening the
+page (a file on the server).
+
+- **The cache.** `prompt_next.refresh` writes `<tracker>/next.json` atomically (tmp + `os.replace`): `next` (the
+  full path of the morning's first Top pick), `next_ref`, `runnable` (`next --parallel`'s Can start now) and `runnable_paths` (ref → full path, the push's `run <path>`), `proofs_owed`
+  (the morning's count), `deploy` (`next` window `HH:MM`, None when windows are off; `last` window record: window,
+  start, result, needs, why), `requests_waiting` (open restart requests), `night` (last finished night: date,
+  new_failures, known, files), `updated`, `sent` (push keys, last 200).
+- **Writers.** Every command that refreshes the page (`set`, `claim`/`run`, `request`, `deploy-run`, `night-fixes`,
+  `tidy`, …; never a `--dry-run`) as a bounded tail step; `command_center.py next-cache` from cron every 10 min, after
+  each deploy window's record (`deploy_windows.refresh_next`) and last in the night chain (`night_launch.sh`).
+  `CC_NEXT_CACHE=0` turns the tail step off (the tests' conftest sets it).
+- **The status line.** `.claude/status_lines/status_line_v6.py` `next_segment` reads `next.json` only (no git, no
+  command center import) and appends `next: <prompt> · N proofs owed · deploy HH:MM OK|WAIT|FAILED [· night N red]`;
+  the deploy word is how the last window ended. Over 30 min old: `next: stale`. No file: no segment.
+- **Push.** Each owner fact is a key: `runnable:<ref>`, `window:<start>:<result>` (a window that WAITs, fails or needs
+  the owner), `request:<id>`, `night:<date>:new-failures`. A key not in the previous cache's `sent` is sent once, via
+  `notify_cmd` or the owner inbox (`prompt_inbox`, id `owner-inbox`), and kept in `sent`. The first cache ever written
+  only records what is true (no flood). Messages carry refs, paths, counts and commands only: never a secret or a
+  customer name.
+
+Tests: `tests/test_command_center_cc56.py`.
+
+## Doctor, `where`, `/new-prompt`, `/new-project` (CC57, 2026-11-27)
+
+Owner 11-27: "any features should be built internally first and then to Control Tower". These came from Control Tower
+(TW1-TW3, v0.4.0 `8d65e3d`); from now on a feature lands here first and a TW prompt mirrors it.
+
+- **`command_center.py doctor`** (`scripts/cc_doctor.py`): what is wrong with this install, one line per check, PASS,
+  WARN, FAIL or OFF (not set up), every WARN and FAIL followed by its `fix:` line; exit 0 with no FAIL, 1 with any;
+  `--json` for scripts, `--online` adds the GitHub `issues` check. It runs before the config is read, so a broken
+  config is diagnosed, not refused. Read-only (the Command Center checks run `prompts`, `--json` and `audit`, which
+  write nothing). It takes about two minutes here: `audit` is most of it (its limit is 300 s; past that it is a WARN, not a FAIL). Sections: Tools, Install, Settings, Hooks,
+  Version, Command Center (misfiled, stalled, audit, issues, next.json), Coordinator, Optional (unit map, nightly, deploy windows,
+  test runner), Memory; Server (earlyoom, CC98).
+- **Not a Control Tower install.** A clone without `VERSION` (this one) turns the install-only checks OFF: version,
+  unmerged `.ct-new` updates, and the project CLAUDE.md `<...>` holes (NeuroGen's CLAUDE.md has `<module>/<ID>` as
+  documentation). The project folder grant is read from the local, project and user settings; missing, it is a
+  WARN here (sessions edit the project in auto mode), a FAIL on a Control Tower install.
+- **Key files** are found in the clone or under HOME: `/verify` and `fable-plans-opus-codes` are user-level on this
+  box (`~/.claude/commands/verify.md`, `~/.claude/skills/`); `install_update.py` counts only on a Control Tower install.
+- **Cron lines.** next.json is checked only when this clone's `command_center.py next-cache` is in the crontab (the
+  CC56 line); the nightly is on when `nightly.test_cmd` is set or this clone's `scripts/night_launch.sh` is in it.
+  So a worktree's doctor shows both OFF; the live tree's shows them.
+- **Coordinator** (CC62, from Control Tower TW5 `5f3b5d3`): conduct cron (this clone's `command_center.py conduct`
+  line, uncommented; OFF without it), `claude_bin` (`prompts.conduct.claude_bin`, `CC_CLAUDE_BIN`, else `claude` on
+  PATH), conductor settings (a `permissions.deny` list), approval page (`prompts.conduct.sync.page_url`, a claude.ai
+  link), sync folder (outside `~/.claude`, writable; a `~` dir is expanded by `prompt_sync.config`) and trusted folder
+  (the conduct cwd itself accepted in `~/.claude.json`: a trusted parent does not count, `claude --bg` refuses it).
+  A missing `claude` or settings file is a FAIL only while the cron line runs.
+- **Conductor hooks** (CC94, section Hooks; OFF when the conductor holds no session). "conductor transcripts": the 5
+  newest conductor sessions' transcripts hold no hook exit 127 since the session's last start or resume (a resumed
+  copy repeats older rows); a FAIL names the missing program, and the clean sessions are listed either way.
+  "conductor tracker files": every conductor session with a live process, past its first 2 minutes, has
+  `<tracker>/<sid>.json`. An unreadable `claude agents` list is a WARN.
+- **Stalled prompts** come from `--json`'s `work_queue.counts` (`stalled` beside it is the list of rows).
+- **Test runner.** The probe asks the project's `venv/bin/python` (else `python3`) to `import pytest` from `/`:
+  never `pytest` with the project as cwd, which would load its conftest (in the live tree that boots production: NeuroGen CLAUDE.md §1).
+- **`command_center.py where`**: `config:`, `repo:`, `prompts:`, `readme:`, `project_guide:`, one per line. The
+  planning commands start with it, so a second project (`SESSION_TRACKER_CONFIG=<its config>`) gets its own paths.
+- **`/new-prompt <task>`** and **`/new-project <idea>`** (`.claude/commands/`, `model: fable`): plan only. They read
+  the README rules, ask at most three (eight) questions, write prompts with the README frontmatter, a
+  `` Paste: `run /full/path` `` line, Goal / Context / Do / Done when (one `live:` bullet) / Tests / Proof, open one
+  GitHub issue per prompt (duplicate check first), run `--board`, commit with a pathspec, check `audit --module`, and
+  reply with the full `run` lines. How to ask for a good prompt: `docs/writing-prompts.md`.
+
+Tests: `tests/test_cc_doctor.py` (a temp copy of this repo with its own HOME, config and project; never the live
+config).
+
+## Owner asks from background sessions (CC59, 2026-11-27)
+
+Part 1 of the coordinator (`docs/superpowers/specs/2026-11-27-coordinator-design.md`). A session the coordinator
+launches (`CC_CONDUCTOR=1`) cannot stop at a dialog, so it records what it needs from the owner and ends its turn
+(the README's Start rule; hand-run sessions are unchanged).
+
+- **`command_center.py ask <plan|question|cost|review> (--text T | --file F) [--cost N]`**: the prompt and session
+  come from this session's claim (no claim, or two, is refused with exit 2); `cost` needs `--cost` (credits); a
+  `--file` must exist and is stored as an absolute path. Prints `written: ask <id> <module/ID> <kind>`.
+- **`command_center.py asks [--open] [--json]`**: every ask, oldest first, `open` or `<answer kind>: <answer>`.
+- **Store** (`scripts/prompt_asks.py`, the `prompt_inbox.py` pattern): `<tracker>/asks.jsonl`, fcntl lock, tmp +
+  replace, a reader that never raises (a torn line is skipped). Row: `id, at, prompt, session_id, kind, text, file,
+  cost_credits, answer, answer_kind (approve|change|hold), answered_at, applied_at`. Asks are keyed by the prompt,
+  not the session: approving a plan resumes into a copy with a new session id (CC58). Nothing is pruned.
+- **No command answers an ask.** A page answer is not an owner quote (CC42 is unchanged) and no session clears its
+  own review gate; `prompt_asks.answer()` is the coordinator page's helper (CC61) and the tests'.
+- **Review pending (deploy-ready).** Owner 11-27: sign-off comes before shipping. For each prompt the plan would ship
+  (on main, units waiting), its NEWEST review ask decides: unanswered → `WAIT: <module/ID> review pending (asked
+  HH:MM)`; answered `change` → `WAIT: <module/ID> review: changes asked` (the session re-asks, a newer row); `approve`
+  clears it. A prompt that ships nothing never WAITs. It is not an owner hold (`hold`/`unhold` never see it) and not
+  in the deploy windows' retryable set: a window WAITs on it, as on a hold.
+
+Tests: `tests/test_prompt_asks.py`.
+
+## The conductor: prompts start themselves (CC60, 2026-11-27)
+
+Part 2 of the coordinator (`docs/superpowers/specs/2026-11-27-coordinator-design.md`). Each prompt gets a brand-new
+background session that only ever works on that prompt; the owner answers its asks (CC59) and the conductor carries
+the answer back. CC61 (below) added the owner's page and the sync, and turned it on at cap 1 (2026-11-27).
+
+- **`command_center.py conduct`**: one tick, under a non-blocking lock (`<tracker>/conductor.lock`: a second tick
+  prints "another tick is running" and does nothing). State: `<tracker>/conductor.json`, one entry per prompt it
+  launched (name `cc-<module>-<ID>`, session id, stage plan|build, state working|waiting_owner|parked, the ids a
+  resume retired). Session states come from `claude agents --json --all`.
+  - **Answered ask, not yet applied** → `prompt_asks.mark_applied` (check-and-set: exactly once), `claude stop
+    <sid>`, then `claude --bg --resume <sid> -n <name> --model M --permission-mode P --settings <conductor settings>
+    "<text>"`. Plan approved → build stage, `claude-opus-5-5`, `dontAsk` (owner 11-27), text `Approved. Go ahead.`;
+    plan change → plan stage again (Fable, plan mode) with the owner's words; any other answer → the same stage with
+    the answer's text; `hold` → parked (no resume, the session is stopped). A failed resume becomes a question ask.
+    **CC96 (2026-12-02):** a resume waits like a start: state `queued`, its ask unapplied, until the slots guard, the
+    floor (auto) and the cap allow it. Oldest answer first; in auto one resume OR start per tick. The week's pace does
+    not hold it, `cap: 0` still resumes one at a time, and the tick's report says why each one waits.
+  - **The copy.** A resume with new flags starts a COPY with a new session id (CC58). The next tick finds it by name
+    (newest row not retired) and re-claims the prompt for it (`claim <ref> --session <new>`): its first message is no
+    `run` line, so the hook does not claim.
+  - **Open ask** → waiting on the owner: does not count toward the cap.
+  - **Busy past its stage limit** (`stage_minutes`, default plan 45 / build 180) → one `question` ask `stalled: …`
+    per stage. **Ended its turn with no ask** and the prompt not finished → `stalled: …` (the page offers Retry /
+    Park). **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else
+    a question naming what it waits for.
+  - **Finished** (on-main, deployed, done, skipped, superseded, blocked) with no ask left → `claude stop`, entry
+    dropped (one task per session). An ask comes first: a review asked at on-main is answered into the session.
+  - **Starts** while working < `cap` (default 4), `slots.guard_reason()` is None and the week's pace
+    (`usage_cache.summary`'s `pct`) is under `pace_stop_pct` (90 since CC68, was 80; no usage data = no start). Order and rules are
+    `prompt_plan.next_prompts(view, umap, parallel=True)`, the `cc next --parallel` list (deps, project holds,
+    run-last, overlaps, live holders); it also skips `needs_owner` prompts and any it already tracks (parked ones
+    too). Launch: `CC_CONDUCTOR=1 claude --bg -n cc-<module>-<ID> --model claude-fable-5-2 --permission-mode plan
+    --settings .claude/conductor-settings.json "run <full path>"`, from `/opt/claude-code-hooks-mastery` (`--bg` needs
+    a trusted directory). The session claims itself (the `run` hook), plans, and stops at its plan dialog. A failed
+    launch is not tracked and the tick exits 1.
+- **`conduct --dry-run`**: the same decisions printed (Sessions, Next with start/skip and why, Actions), none run,
+  state not written; the only command it runs is `claude agents --json`. It ignores the switch and says so when off.
+- **`conduct on|off`**: writes `prompts.conduct.enabled` in the tracker config, the only key it changes (locked,
+  tmp + replace). Off: a tick reports and does nothing.
+- **Auto start (CC84, owner 11-29).** `conduct auto-start on|off` writes `prompts.conduct.auto_start`, the only key it
+  changes (absent = on). Off: only prompts you queued start (`only`, `owner_starts`, an adopt); any other candidate is
+  skipped as "auto start is off: waits for your Start". Answered sessions still resume and running ones go on. It
+  never writes `enabled`, `only` or `owner_starts`. `conduct on|off` (Pause all) is the other control and never writes
+  `auto_start`. A paid prompt waits for your Start either way. With Auto start off or a limited queue, queued prompts
+  are placed first, so an unqueued one naming the same file never holds one back; a Start press counts for this from
+  the next tick, 2 minutes later (CC86).
+- **Start priority (owner 11-29).** `cc priority set <pattern>...` writes `prompts.conduct.priority` (the only key
+  it changes): `cc next` sorts matching prompts first, in pattern order (a case-insensitive `module/ID` glob such
+  as `ops/CC*`, or a module name such as `crm`), then the rest by module and order. The conductor walks `cc next`
+  in that order, so it starts them first, and a listed prompt wins a "listed to start" file overlap. `cc priority`
+  shows it; `cc priority clear` empties it. It ranks; it never holds (holds are `project_order`).
+- **Queue a prompt (CC64).** `cc conduct add <module/ID|file|path>` puts it in `prompts.conduct.only` (the only key
+  it writes, under the same lock; stored as module/ID; an unknown ref or a finished one, `on-main` and later, is
+  refused; adding twice is a no-op). `cc conduct remove <ref>` takes it out. CC66: removing the LAST one CLOSES
+  the queue (`only: ["none"]`, "queue: closed (nothing starts)"), because an EMPTY queue means "anything in
+  `cc next`"; only `remove --open` empties it. `cc conduct close` closes it at any time. `"none"` is a sentinel,
+  never a prompt (`find_prompt` refuses it); `prompt_conduct.decide` is unchanged, since "not in `only`" already
+  skips every ref; `add` on a closed queue drops the sentinel. `cc conduct --queue` prints it (a
+  finished ref is marked "never starts"), and each tick's head line names it. Or press **Start** on the Approval
+  Desk (below). A queued prompt still waits for the cap and the week's pace, files its plan card and waits for
+  Approve, and files its cost ask when it needs credits.
+- **Enhanced Auto Mode (CC68, owner 11-28).** `cap_mode: "auto"` makes the cap follow memory instead of `cap`:
+  - a tick starts at most ONE more session (MemAvailable lags a launch; the next tick re-reads it), only while
+    MemAvailable >= `mem_floor_gb` (2.5 GB, 1 GB above the slots guard) and the pace is under `pace_stop_pct`, up to
+    `cap_max` (4). Effective cap = `min(cap_max, working + 1)`, else `working`: it never stops a running session.
+    Below the floor the tick says "Memory is X GB, below the 2.5 GB floor".
+  - **Paid prompts wait on the owner.** A candidate whose `cost` line names a dollar amount, credits, cents or a
+    build (`prompt_conduct.paid_reason`; "0 credits", "no build", "only to build", "rides the next owner-approved
+    … build" and "a paid live proof goes to the owner first" are free) is skipped as "costs credits: waits on your
+    Start". A Start (page or `conduct add`) on the open queue writes `owner_starts` (the queue stays open) and lets
+    it through. `needs_owner` prompts never auto-start, Start or not. This is also what keeps a NeuroGen AI build
+    from auto-starting.
+  - **Ready, waits on you.** Each candidate skipped only for the owner (needs owner, costs credits, parked, not in
+    a closed/limited queue), at most `cap_max - working` of them and never by memory, is in the board's
+    `ready_waits`. Its card or Needs-you row (a `ready` row when it has none) carries `ready: true`, as does every
+    conductor session's plan card. The page ranks ready rows first and heads the list "Needs you · N · K could
+    run now if you answer" (no clause at 0).
+  - **What still wins:** Pause all / `conduct off`, and a closed queue (`only: ["none"]`) start nothing in auto too.
+  - **Back to fixed:** `cap_mode: "fixed"` (the default) is the CC60-CC67 behaviour with `cap`.
+  - The board's `conduct` gains `mode`, `cap_max`, `mem_gb` (and `cap` is the effective cap); `board_hash` leaves
+    out `mem_gb`, and `cap` in auto, so memory never relaunches a billed sync.
+  - `cc conduct --dry-run --mem-floor GB` decides as if the floor were GB (refused without `--dry-run`).
+- **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (90), `cap_mode`
+  (fixed), `mem_floor_gb` (2.5), `cap_max` (4), `owner_starts` ([]), `auto_start` (true, CC84), `stage_minutes`,
+  `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
+  `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
+  set it for cron, whose PATH is short).
+- **`.claude/conductor-settings.json`**: `env.CC_CONDUCTOR=1` (in case `--bg` does not pass the environment), an
+  allow-list seeded from the sessions' commands in the week to 11-27, and a deny list: the owner-quote commands
+  (`hold`, `unhold`, `deploy-run`, `requests … --close`, `proofs --legacy … --close`, `park --archive`), every
+  `systemctl` start/stop/restart/reload/kill, `restart_web.sh`, `deploy_windows.py run`, `Skill(deploy)` and
+  `AskUserQuestion` (a conductor session asks with `cc ask`). Deny beats allow in every mode. **Limit:** a restart
+  hidden in `python3 -c` or a heredoc is not matched by a rule; the restart hooks still guard it.
+- **Cron (installed by CC61, 2026-11-27):**
+  `*/2 * * * * cd /opt/claude-code-hooks-mastery && CC_CLAUDE_BIN=/root/.local/bin/claude flock -n /run/lock/cc-conduct.lock /usr/bin/python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
+- **`only`** (CC61): a list of refs; when set, only those start (the others show `skip … not in \`only\``).
+- **Hooks need `env.PATH` (CC91, 2026-12-02).** The background daemon that a cron tick starts has cron's
+  `PATH=/usr/bin:/bin`, where `uv` is missing. Every hook exited 127: no tracker file, so every claim was refused, and
+  no PreToolUse gate ran. `conductor-settings.json` sets `env.PATH` for launches and resumes. A background session
+  started any other way under that daemon still gets cron's PATH.
+- **The daemon's own PATH (CC94).** The daemon inherits the environment of whoever starts it, and a running daemon
+  keeps that PATH until it exits: a changed crontab reaches only the next daemon. **Never stop the daemon from a
+  session**: every background session runs under it. The conduct line with a PATH, proposed to the owner 2026-12-02
+  (the crontab changes only on their OK; the line above is the installed one until then):
+  `*/2 * * * * cd /opt/claude-code-hooks-mastery && PATH=/usr/bin:/bin:/usr/sbin:/usr/local/bin:/root/.local/bin CC_CLAUDE_BIN=/root/.local/bin/claude flock -n /run/lock/cc-conduct.lock /usr/bin/python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
+  The PATH is on this one line, not crontab-wide: a crontab-wide one would change every other job.
+- **A stalled card says why (CC91).** After `apply`, `name_causes` puts the cause from the session's last turn
+  (`stall_cause`) first in each open "stalled: …" ask, once: hooks that could not run, a don't-ask refusal (the tool's
+  name only), a refused claim, or "cause not known". The ask stays open. Tests: `tests/test_conduct_stalled_cause.py`.
+- **Every launch and resume text ends with `DONT_ASK_NOTE` (CC93).** Claude Code's own checks refuse some forms in
+  don't-ask mode whatever `allow` says (`cd <other dir> && git`, `VAR=x cmd`, `$(…)`, `env`, `>` to a file, `cp -f`,
+  EnterWorktree with `path`); the note gives the form that passes. No rule was widened. Evidence:
+  `reports/dont-ask-refusals-2026-12-02.md`. Tests: `tests/test_conduct_dont_ask.py`.
+
+Tests: `tests/test_conduct.py` (a fake `claude` under /dev/shm logs argv and serves `agents --json`; fixed clock).
+
+## The approval page and its sync (CC61, 2026-11-27)
+
+Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai page, **Approval Desk**
+(https://claude.ai/artifact/LQeuzmTHsELwb8mu9C1yFj, source `docs/pages/cc-approvals.html`, tracker config
+`prompts.conduct.sync.page_url`). Capabilities `db` (root rule: read owner, write owner), `user`, `assets`.
+
+- **Page.** A sticky strip shows working now, need you, blocked, done today, the week's pace (bar, stop line and how
+  much of the week is gone), conduct Running/Paused and cap. The cards are grouped Reviews, Plans, Questions, Costs. A
+  review whose prompt is on main says "holds the HH:00 deploy window" and sorts first. Each card has a 6-line preview
+  and "Show me" (the full plan or report text, screenshots), plus Approve / Change (text box) / Hold. Stalled cards
+  are labelled Retry / Reply / Park, and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
+  A tap writes `answers/<ask id>` `{kind, text, at, prompt}` once, and the card then reads "sent". **Pause all**
+  writes `control/pause` `{paused, at}`. The page can only pause: `cc conduct on` stays in the terminal. A viewer
+  who is not the owner gets a read-only page. **Start next** (CC64) lists up to 8 startable prompts from the tick's
+  `cc next` (ref, title, cost, needs-you) and the queue; **Start** writes `starts/<ref with / as _>` `{ref, at}`, and
+  the row reads "Start sent HH:MM" until the tick applies it, then "Queued". It sits above the card groups (owner
+  11-28). CC66: the same doc is rewritten with `op`: **Cancel** on a "Start sent" row (`op: "cancel"`), **Remove**
+  on a queued row (`op: "remove"`; a queued prompt that is not startable now gets its own row). The queue line
+  reads "Queued: …", "Closed: nothing starts" or "Open: anything in cc next"; **Start nothing** writes
+  `starts/_queue` `{ref: "_queue", at, op: "close"}`, and **Open the queue** needs a second press ("Confirm: start
+  anything in cc next") before it writes `op: "open"`. A row whose ask is open reads "won't start until you
+  answer: <ask>": `decide` skips it before any other check, and a Start is never that answer.
+- **db layout.** `state/board` (one document, written by the sync: `conduct, pace, working, next, blocked,
+  done_today, stops, pause_applied_at, queue, queue_closed, start[], start_applied_at, cards[]`; `queue` = the
+  refs, None when open, `[]` with `queue_closed` when closed), `answers/*` (the page), `control/pause` (the page),
+  `starts/*` (the page, CC64: `{ref, at, op}`, op `start` (default) | `cancel` | `remove`; `starts/_queue` op
+  `close` | `open`, CC66).
+- **Why a `claude --bg` session.** The page cannot reach this server, and `claude -p` is never offered the Artifact
+  tools (CC58). Each sync is a short `claude --bg -n cc-sync-<n> --model claude-haiku-5-5 --setting-sources ""
+  --permission-mode dontAsk --allowedTools "ArtifactData,Artifact,<ARTIFACT_TOOLS>,Read(//<dir>/**),Edit(//<dir>/**)"
+  -- "<steps>"` (CC71b: `ARTIFACT_TOOLS` = the `mcp__claude-artifacts__` upload_asset, delete_asset, db_get, db_list and
+  db_write tools).
+  It runs with hooks off, so it never claims anything, and Bash and every other tool are refused (probed 11-27). The
+  `--` matters, because the variadic `--allowedTools` swallows a prompt that follows it. The folder
+  (`prompts.conduct.sync.dir`, default `/var/lib/neurogen-ops/cc-sync`) must be outside `~/.claude`: Claude Code
+  refuses Edit/Write there even with an allow rule. Per sync `<n>` the folder holds `payload-<n>.json` (`board` +
+  `uploads`), `board-<n>.json` (CC82: the board alone, since the sync has no Bash to cut it out of the payload.
+  CC71b: from 2026-12-01 17:31 the db write took inline data only, no `file_path`, and 76 pushes failed. Step 3 now
+  runs `upload_asset` on the board by its path, then `db_write set state/board` with a small pointer `{asset_url,
+  asset_id, n}`, and deletes the previous board asset, the one `sync.json` `board_asset` names, once the set succeeds.
+  The page fetches the board from that `/_blob/` url) and `out-<n>.json` → `.done`/`.bad`;
+  the newest 200 syncs are kept.
+- **The tick** (`cc conduct`, `scripts/prompt_sync.py`): (1) **ingest** `out-<n>.json` from the last sync. Each
+  answer to a still-open ask becomes `prompt_asks.answer`, so the resume happens in the same tick. A pause newer
+  than `pause_applied_at` runs `conduct off`. The `starts/*` docs are folded per ref to the newest `at` (CC66: a
+  Start then Cancel before a sync is never queued); each newer than `start_applied_at` (one mark for every op, one
+  ordered stream) is applied oldest first: start = `conduct add`, cancel/remove = `conduct remove` (the last one
+  closes the queue; one never queued is a message), close/open on `_queue`. A refused one is a message too; a start
+  applied here can start in the same tick; every message lands in
+  `/var/log/cc-conduct.log`. Screenshot asset URLs are kept. The file becomes `.done`, so it is
+  taken in exactly once; an unreadable one becomes `.bad`. CC82: the sync writes `"board_set": true|false`. When it
+  is false (or missing and the `error` names the board), the saved hash is cleared, so the next tick pushes again,
+  and the log says `sync <n>: board not set: <error>: pushed again next tick`. The Sync line shows
+  `last push failed: sync <n>: …` until a sync sets the board. Answers, starts, needs and pause in that file still
+  count. CC83: a sync that writes no out file within `timeout_s` is stopped the same way: the hash is cleared, so
+  the next tick pushes again, and the log says `sync <n>: timed out: pushed again next tick`. (2) The conductor
+  decides and acts. (3) The **board** is
+  rebuilt (texts capped at `text_cap` 20 KB, everything through `redact()`: keys, tokens, `password=` values, URL
+  credentials, and any email that is not `@neurogen.invalid`). Then **`due`**: push when the board changed (the pace
+  numbers do not count), else while a card waits poll every `poll_fast_s` 300 for `fast_window_s` 2 h after the
+  newest card or answer, then every `poll_slow_s` 1800; with no card waiting it still polls every `poll_slow_s` while conduct is on and the board offers Start rows (CC64: a Start is read within 30 min). Idle = no session. Never two at once: past `timeout_s` 600 the
+  running one is stopped and the next tick starts again. Finished `cc-sync-*` sessions are stopped.
+- **`claude stop` takes the short id** (`claude agents --json` `id`, the sessionId's first block); a full
+  sessionId gets "No session matching" (found 11-27 on the first live sync: CC60's stops had the same bug, so every
+  stop before a resume, park or finish left the old process running). `prompt_conduct.short_id`; `--resume` takes the
+  full id. The tests' fake `claude stop` now refuses a full id the same way.
+- **The first live run (FP20, 11-28) and its two fixes.** (1) Don't-ask refuses even an allowed command whose
+  file sits outside the session's working directories. Every session runs from the hooks repo, so `grep`/`sed` on
+  the prompt or the worktree, `cd <worktree> && … venv/bin/python …`, and a Write to `/var/tmp` were all refused.
+  `.claude/conductor-settings.json` `permissions.additionalDirectories` now adds `/opt/neurogenserver`,
+  `/var/lib/neurogen-worktrees` and `/var/tmp`, and allows `EnterWorktree`/`ExitWorktree` and a worktree's venv
+  python. A dontAsk probe passed all five. `$VAR`, `$(…)` and `for` loops stay refused: no allow rule helps, and the
+  prompts README tells conductor sessions to write literal values. (2) A resumed copy has a new id and holds no
+  claim until a tick later, so its `cc ask` was refused. Every launch and resume now sets
+  `CC_CONDUCTOR_PROMPT=<ref>` (`prompt_conduct.session_env`), and `ask` uses it when a `CC_CONDUCTOR=1` session
+  holds no claim.
+- **The variable does not reach the session (CC95, 12-02).** The daemon runs the session, not the launching process:
+  only `CC_CONDUCTOR=1` arrives (from the settings file's `env`). Without the variable, `ask` finds the session's own
+  entry in `conductor.json` (`prompt_conduct.ref_of_session`): by its id, else by the `-n` name in
+  `$CLAUDE_JOB_DIR/state.json` when that file is this session's. No entry or several: refused as before.
+- **A landing without a review ask gets one (11-28, FP16).** FP16 landed on main and asked for no review (its proof
+  runs after the restart), so the next window would have shipped it unsigned. When a tracked session's prompt
+  reaches `on-main` with no review ask since its launch, the conductor files one itself. The card's file is the
+  session's last report (`<tracker>/reviews/<module>-<ID>-<sid8>.md`, `prompt_conduct.final_report`), and
+  `deploy-ready` WAITs on it as on any review.
+- Open (follow-up): no conductor-launched session has a tracker file, so `run`/`claim` inside one is refused ("no
+  live tracker file"), and /cc shows the prompt as unheld.
+- The sync runs even when conduct is OFF (cards still show). `--dry-run` prints `Sync · <push|poll|wait|skip|idle>:
+  why` and starts nothing. Config `prompts.conduct.sync`: `enabled, page_url, model, dir, poll_fast_s, poll_slow_s,
+  fast_window_s, timeout_s, text_cap, sent_hours` (an answered card shows as sent this long while unapplied).
+- **Pace week.** `usage.week_starts` = `saturday` since 2026-11-27 and `usage.week_starts_hour` = `3` since CC92
+  (2026-12-02): the plan resets Saturday 03:00. ccusage counts whole days, so `usage_cache.py refresh` takes the first
+  day's spend before that hour out (its share of the day's call units, saved in the cache as `early`). The percentage is
+  Anthropic's own when `status_line_v6.py` saved one to `<tracker>/plan-meter.json` in the last 30 min (`· 49%`, `source:
+  anthropic`); only sessions started in this repo's folder run that status line, so otherwise it is the estimate, dollars /
+  `dollars_per_percent` (`≈ 50%`). The /cc Plan week line, the desk, the conductor's 90% stop and
+  `token_usage_report.py` weeks follow. Tests: `tests/test_usage_week_cc92.py`.
+
+Tests: `tests/test_prompt_sync.py` (pure: redact, cards, fit, hash, due, argv, ingest, sweep; CLI: a page approval
+resumes the session in the tick that reads it, Pause all, a timed-out sync).
+
+## Hand sessions on the Approval Desk (CC63, 2026-11-28)
+
+The owner, 11-28: a laptop restart lost every SSH terminal, and nothing showed which sessions were waiting on them.
+The desk's ask cards come only from `cc ask` (conductor sessions). A session the owner starts by hand asks in its own
+terminal. So each conduct tick now also puts one **hand card** on the desk for each hand session waiting on the
+owner. Hand cards go in the group "In a terminal", after the ask groups: permission waits first, then lost
+terminals, then turn-end waits.
+
+- **What counts.** A tracker file (`~/.claude/session-tracker/<sid>.json`) in state `waiting_on_owner`:
+  - **Permission waits** are shown at once. They block on a dialog: `waiting_reason` "Claude needs your
+    permission …", or a question.
+  - **Turn-end waits** ("Claude is waiting for your input") are shown only after `prompts.conduct.sync.hand_wait_min`
+    minutes (default 30).
+- **Lost terminals (owner 11-28).** An SSH drop does not leave a session waiting: Claude Code runs SessionEnd with
+  reason `other`, and the tracker records `ended` and clears the wait. On 11-27, each of the owner's drops at
+  19:33–19:52 ("Read error … Connection timed out") ended a session within seconds. So a session that ended with
+  reason `other` and still **holds an open prompt** (the prompt's `session_id`, status not done, deployed,
+  superseded or skipped) gets a card: "terminal hung up" plus its resume line. The card names the prompt the session
+  holds, which can differ from the one its tracker file last named. It drops off once another session takes the
+  prompt, the prompt is finished, or the session runs again. It is shown however old it is (on 11-28, Security-I's
+  holder had hung up 17 days earlier).
+- **Left out:**
+  - the conductor's own sessions: the conduct state's `sessions[*].sid` and `retired`, whose asks are cards already;
+  - `cc-sync-*` sessions;
+  - every other session that is not waiting (idle, working, or ended any other way: `prompt_input_exit`, `clear`,
+    or a hang-up that holds no open prompt);
+  - tracker files not written for 7 days (`TRACKER_SKIP_S`), unless an open prompt names the session.
+- **Where to answer.** Each card says one of two things:
+  - **"Running on pts/N: answer it in that terminal."** The process still runs: its pid comes from
+    `~/.claude/sessions/<pid>.json`, matched by `procStart`, and its tty from one `ps -o pid=,tty=` call. A session
+    that is live by `last_seen` but has no session file shows "terminal not known".
+  - **"The terminal is gone"** (or "hung up" for a lost one) plus `/resume <sid>` with a Copy button, and the folder
+    the session started in. The owner pastes it into the Claude Code session they are already in (owner 11-28), one
+    opened in that folder: transcripts are kept per project folder. This appears only when no process runs, because a
+    second process on a live session would fork it.
+- **The card** shows the session's name (or sid8), its prompt (found by file name, so a prompt moved to
+  `Completed/` still resolves) or its first message, the wait reason and its age. "Last message" is the session's last
+  assistant text. It is read from the transcript's last 256 KB only (`prompt_sync.last_text`), passed through
+  `redact()` and capped at `text_cap` from its **end**, because the question is at the end. `fit()` also cuts a hand
+  card from its start.
+- **Read-only.** A hand card has no answer buttons and is never polled for answers: `due()` leaves it out of
+  "waiting". A new card or a change still pushes the board. No field changes while a wait lasts (the page computes
+  the age), so a waiting card does not push the board every tick.
+- **The tick.** `cc conduct` prints "Hand sessions waiting on you (N: …)" with one line per session: wait kind
+  (`permission`, `lost`, `input`), sid8, prompt, age, and where to answer. It does so in dry runs and real ticks
+  (the cron log), with sync on or off, and `--json` has a `hand` list. The page "Need you" count includes hand cards.
+- **What to do with one.** If it is running, open that terminal (`w` lists the ttys). If it is gone, paste
+  `/resume <sid>` into a Claude Code session opened in the folder the card names, or hand it to the conductor with
+  `cc adopt <sid8>` (CC65, below), which the card shows beside the resume line.
+
+Tests: `tests/test_prompt_sync.py` (pure tests of `hand_cards`, including lost terminals, `last_text`, `due` and
+`fit`; CLI tests: the dry run lists running, lost and gone sessions, and a tick puts hand cards after the ask cards).
+
+## Adopting a stuck prompt (CC70, 2026-11-29)
+
+The owner, 11-29: the Approval Desk should run prompts "automated here, instead of me running them in a session here
+manually". A prompt started by hand that is left on-branch when its session ends used to wait for the owner to resume
+it (security/M22W4 sat "landing 23h"). CC65 adopts a *session*; CC70 adopts a *prompt*.
+
+- **Where.**
+  - On the page, the "Stuck, no session" block under Working now: each on-branch (or stalled running) prompt with no
+    live holder that no session works on. It shows ref, title, branch and idle time, and an **Adopt** button.
+  - In the terminal: `cc conduct adopt <ref> [--dry-run]`.
+  - The press writes the same `starts/<id>` doc with `op: adopt` (`{ref, at, op}`). The sync carries it like a Start,
+    and Cancel takes it back before a tick applies it.
+- **What it writes.** The ref goes into the `adopt` list in `conductor.json`. It is checked first, so a refusal is
+  said at once. The next tick's `decide` applies `prompt_conduct.adopt_prompt_plan`, then one of two paths:
+  - **Resume.** If the prompt's newest session (its `session_id`, `previous_sessions` or any tracker record naming its
+    file) has a transcript in the conductor's folder, the tick resumes it through CC65's `adopt_plan`. The entry gets
+    `retired: [sid]` and `adopted: true`.
+  - **Fresh.** Otherwise it launches a fresh plan-mode session: `run <path>` plus one line naming the branch and
+    worktree, and saying to land and prove it and rebuild nothing. The branch and worktree come from the prompt's
+    notes and its sessions' worktrees, else a worktree named `<module>-<id>-…`.
+
+  Either way its asks come to the desk as cards.
+- **Gates.**
+  - The `only` queue does not apply: the owner named this ref, and a closed queue still starts nothing else.
+  - The stops (pace, memory, guard) and the cap do apply. A waiting adopt stays in the list and its row says why.
+  - The press is the owner's Start for a paid prompt. Nothing is adopted without a press.
+- **Refused, with the reason:**
+  - an unknown prompt;
+  - one that is not on-branch or running (a pending one starts with Start);
+  - a live holder (named, with its terminal);
+  - a ref the conductor tracks already.
+
+## Adopting a hand session; hand sessions in tmux (CC65, 2026-11-29)
+
+The owner, 11-28: "my laptop accidentally restarted and lost all the sessions, so I would have to resume all in
+Command Tower". Hand sessions run as `sshd → sshd-session → bash → claude`, so they end with the SSH link. Two fixes:
+
+- **`cc adopt <sid|prefix> [--force "<words>"] [--dry-run]`** hands a hand session whose terminal is gone to the
+  conductor. It goes on as `claude --bg --resume <sid> -n cc-<module>-<ID>`, from the conductor's `cwd`, with
+  `--settings .claude/conductor-settings.json` and the env `CC_CONDUCTOR=1`, `CC_CONDUCTOR_PROMPT=<ref>`. The resume
+  text says the conductor adopted it and that owner questions go through `cc ask` now. A laptop restart no longer
+  touches it, and its asks reach the Approval Desk.
+  - **What it writes.** One `sessions[ref]` entry in `conductor.json` (under the tick lock), shaped like a launch's
+    entry: `retired: [old sid]`, `sid: null`, `adopted: true`. The next tick finds the resumed copy by name. If
+    `claude agents` already lists the copy under the old id, the entry keeps that id instead. The stage comes from the
+    prompt: `plan` when the prompt is pending, or running with no plan file naming the sid; `build` otherwise. An
+    adopted session counts toward the cap like any working one, and adopt itself never waits on the cap.
+  - **No open prompt.** The entry is `adopt/<sid8>` with stage `question`. `cc ask` files under that ref
+    (`CC_CONDUCTOR_PROMPT=adopt/<sid8>`, accepted only while the conductor tracks it), and the tick's turn-end
+    "stalled" question covers the rest. Hold on its card parks it.
+  - **The process.** It is stopped first only if it is still running:
+    - The SSH peer must be gone (its `sshd-session` holds no established socket) or dead (`ss -tnpoi`: retransmitting
+      3+ times and nothing ACKed for 60 s+). Otherwise `--force "<the owner's words>"` is needed, checked against the
+      owner's messages like `--owner-ok` (CC42). Owed: `.claude/conductor-settings.json` should deny
+      `Bash(*command_center.py adopt*--force*)` beside the other owner-quote commands. A conductor session's resume
+      texts sit in its transcript as user turns, and the CC65 session could not edit that file (protected settings).
+    - Then it sends SIGTERM to exactly the pid in `~/.claude/sessions/<pid>.json`, after re-checking that the file
+      still names the sid and that `procStart` matches. It waits 30 s. Still running: it stops there and resumes
+      nothing. It never sends SIGKILL (that is the owner's) and never kills by pattern.
+  - **The 2 h blind spot.** sshd has `ClientAliveInterval 0` and the kernel keepalive is 7200 s. An idle session sends
+    nothing, so a dead laptop behind it reads as "answers" for up to about 2 h 11 min. That is why the force words exist.
+  - **Refused, each with a line saying why:**
+    - a session that is the conductor's already, or a background one;
+    - a prompt the conductor tracks already, or a session holding more than one open prompt;
+    - a session started in another folder (transcripts are per folder: resume it there by hand);
+    - more than one process holding the sid;
+    - a running session whose peer answers, or that does not run under SSH (tmux: attach to it);
+    - the caller's own session.
+  - **A failed resume** writes nothing and prints the error (exit 1).
+- **tmux.** Start hand sessions inside tmux on the server (`tmux new -s <name>`, then `claude`). After a disconnect,
+  `tmux attach -t <name>`: the session never noticed. `cc doctor` WARNs, under "Sessions", for each `claude` process
+  with an `sshd-session` ancestor and no tmux one, with that fix. When tmux is not installed (11-29: it is not),
+  the fix starts with `dnf install -y tmux`. Background sessions run under the `claude` daemon, not sshd, so the check
+  never flags them.
+
+Tests:
+- `tests/test_conduct.py`: `adopt_plan`, `ssh_tmux` and `peer_state` (pure); the CLI dry run, adopt, a kept id, a
+  failed resume, the refusals, and that `_adopt_stop` signals only the recorded process.
+- `tests/test_cc_doctor.py`: the tmux check against a fake process tree.
+- `tests/test_prompt_sync.py` and `tests/test_cc_approvals_page.py`: the card's adopt line.
+- `tests/conftest.py` clears `CC_CLAUDE_BIN`/`CC_CONDUCTOR*`. A suite run from a conductor session inherited the cron
+  line's `CC_CLAUDE_BIN` and ran the real `claude` instead of the fake.
+
+## Desk files: board.json and the inbox (CC72, 2026-11-29)
+
+The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admin/cc` (owner, 11-29; plan:
+`Documentation/Command-Center-Desk-Plan-2026-11-29.md`, pages CC73-CC75). The page and the conductor tick exchange
+**files only**, with no model session in between. A press reaches the conductor at the next tick (2 minutes at most).
+`scripts/prompt_desk.py` holds the file side. The page imports nothing from this repo.
+
+- **The switch.** `prompts.conduct.desk = {"enabled": true, "dir": "/opt/neurogenserver/var/cc-desk"}` in the tracker
+  config. If it is unset or `enabled` is false, nothing is written or read. `dir` defaults to that path:
+  NeuroGenServer's `var/` is the web units' writable data dir, and git ignores it.
+- **`board.json`, out.** Every tick that got its inputs writes it last, with the Artifact sync on or off. A tick that
+  exits early writes nothing: another tick holds the lock, or `claude agents` failed. The page shows the board's age.
+  Shape: `{v: 1, written_at, conductor, sessions, board, needs_all, done_recent, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  - `conductor` (CC84) is the page's top line: `{enabled, auto_start, auto_approve_plans, cap_mode, cap, working,
+    cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
+    sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
+    because the board is hashed for the billed sync.
+  - `sessions` (CC87) is every session: `{counts, rows}`. One row per session `claude agents --json` lists or the
+    conductor holds, with or without a process: `{sid, sid_full, origin (conductor | hand | sync), ref, title, group,
+    why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit}`.
+    - `group` is one of `working` (a turn, its own background work, or a start in progress), `waits_for_you` (an open
+      ask or a dialog), `stalled` (a "stalled: …" ask, or no process and no ask), `idle` (a live process that asked
+      nothing) and `parked`. `why` is one plain sentence. `counts` has the five groups and `total`.
+    - The tracker record wins. The end of the transcript fills the rest: a conductor session started before CC91 has no tracker record.
+      `last_tool` is a tool's description, never its command.
+    - It is beside `board`, not in it: it moves every turn, and `board` is hashed for the billed sync. It never goes to
+      the Artifact. `board.working` is unchanged.
+    - The file stays under 700 KB: `last_text` (600 characters, its end) is shortened first, then `why` and `title`.
+      Rows are left out only past 200 (`rows_cut` says how many; `counts` stay true). A failed block is `null`.
+  - `needs_all` (CC99) is every Needs-you row, as many as `board.needs_total`: the board's row with `text` (whole,
+    redacted) in place of `why`, and `parts: [{n, text, how, quick, recommend}]`. `parts` is `[]` when the row asks no question.
+    - `prompt_sync.question_parts` splits a `needs_owner` text at `(1)`, `(2)` …, at its start or after punctuation, numbers
+      rising. Any other text is one part. `how` is `here`, `hands` or `artifact`, by `answer_where`'s rules for that part.
+      `recommend` is the answer after `Suggest:`, up to " (" or ";"; it is never invented.
+    - `dup: true` marks a ready row whose prompt has its own row too: draw one of them.
+    - `write_needs_answer(view, ref, {n: words})` answers parts. The others stay open with their numbers. Each answer
+      goes into the notes, up to 1000 characters. `answered: …` is written when no part is left.
+  - `done_recent` (CC99) is the prompts set `done` in the last 7 days by `updated`, newest first: `{ref, title, at, commit}`.
+  - Both are beside `board`, like `sessions`, and a failed one is `null`. If the file is still over 700 KB after `sessions` is
+    shortened, the oldest `done_recent` rows go first (`done_recent_cut`), then `needs_all` texts are shortened (`cut`
+    characters each).
+  - Every command on the board is `/cc …`, pasted into Claude Code (CC99: in a shell `cc` is the C compiler), and a `set`
+    line carries the prompt's status.
+  - `board` is the same board the Artifact gets (`sync_board`, built once per tick).
+  - `modules` is `project_summaries`, the `cc status` lines.
+  - `proofs_owed` is `proofs_owed()`, which reads `owed_rows`.
+  - `last_deploy` is `prompt_run.last_deploy_record()`.
+  - `deploy_ready` is `deploy_ready_cheap()`: `{ok, waits, line}` from the cheap checks only, the line `/cc` prints.
+  - `results` holds the last 50 presses.
+
+  The file is written to a temp file in the same folder, then `os.replace`d, with mode 0600. Every string passes
+  `prompt_sync.redact`. A part that fails is `null` and is named on the `desk:` line; it never stops the write.
+- **`inbox/<id>.json`, in.** The page writes one file per press, at most 16 KB:
+  `{v: 1, id, kind, ref | ask_id | sid, answer_kind, text, at, by}`. `id` (`[A-Za-z0-9_-]{1,64}`) must match the file
+  name. Write it as `<id>.json.tmp` and rename it: a `.tmp` name is never read. Kinds:
+  - `answer`: `ask_id`, `answer_kind` approve, change or hold, and `text`;
+  - `start`, `cancel`, `remove`: `ref`, a prompt;
+  - `accept`, `drop`: `ref`; `merge`: `ref` and `into` (CC78, a prompt a session filed);
+  - `queue`: `text` close or open;
+  - `pause`: the conductor goes off; `resume`: it goes back on (CC84). Both write `enabled` only;
+  - `auto_start`: `text` on or off (CC84, the same setter as `cc conduct auto-start`);
+  - `auto_approve`: `text` on or off (CC77, the same setter as `cc conduct auto-approve`);
+  - `stop` (CC89): `sid`, the full session id. One `claude stop <short id>` for a **background** session the tick
+    lists. Its conductor entry becomes `parked` in the same step, so it is not relaunched, and its open plan, question and
+    cost asks are closed with "stopped by the owner". A `review` ask stays open: closed, the landed prompt would never
+    ship. The prompt's status, worktree, branch and transcript stay. An entry whose process already ended is only parked.
+    - **Refused, nothing runs** (`prompt_ready.stop_refusal` for the last three): a session not on the board, a hand
+      terminal ("close it in its terminal"), a `cc-sync-*` session; one that holds the restart window or a deploy lock
+      (when the holder names no session, every stop is refused until it closes); one with a `git merge`, `commit`, `push`
+      or `rebase`, a deploy-run or a restart running under it; and every one while a main repo has a half-done merge.
+    - A failed `claude stop` is a result row with `ok: false`; the entry is not parked and the press is not retried.
+  - `message` (CC89): `sid` and `text`. It goes to the session's inbox (`prompt_inbox`, kind `owner`), marked as the
+    owner's words from the desk. Hand terminals can get one, `cc-sync-*` sessions cannot. A busy session reads it at its
+    next Bash call; any other one at its next prompt, answer or resume. It wakes nobody. It is **not an owner OK** for a
+    restart, a cost or a delete: `prompt_quote` reads only what the owner typed in that session.
+
+  `start` (or the Artifact's adopt) of a **parked** prompt resumes its own conversation (CC89, `unpark`): it records one
+  answered ask, and `decide` resumes it as it does any answer. Before CC89 a parked entry could not come back.
+
+  No kind restarts a unit or spends credits. The only command a kind runs itself is `stop`'s one `claude stop`.
+- **Taken in once.** Each tick takes in the inbox before `decide`, so an answer resumes its session in the same tick,
+  as an Artifact answer does. The Artifact's out file is taken in first. Files are applied oldest `at` first, through
+  the same functions as `prompt_sync.ingest`: `apply_answers`, `apply_pause`, `apply_queue_op`. Then:
+  - **Applied** → renamed `<id>.done`. An `id` that already has a `.done` file is `.bad` and is never applied again.
+  - **Malformed** → `<id>.bad`, never applied. That covers a file that is not JSON or not an object, a wrong `v`, an
+    id that does not match the file name, an unknown kind, a missing field, a file over 16 KB, a bad `at`, or a ref
+    that names no prompt.
+  - **Refused** → `.done` with `ok: false`. That is an answer to an ask that is no longer open (the first answer wins:
+    the Artifact's, or an earlier press), or a queue press the queue refuses (a finished prompt, one never queued).
+  - **Failed** (the apply raised, for example the config could not be written) → the file stays in `inbox/`. Its
+    result row names the reason, and the next tick tries again. Presses after it in the same tick still apply.
+
+  Inbox presses never read or move the Artifact's `start_applied_at` mark. They are ordered by their own `at` and are
+  once-only by rename, so an Artifact press older than an inbox press is never dropped. `.done` and `.bad` files
+  older than 14 days are removed, and at most 500 are kept.
+- **`results.json`** keeps the last 50 presses: `{id, kind, at, applied_at, ok, text}`, texts redacted. The board
+  carries them, so the page can show "applied", "no longer open" or "not applied, kept: …".
+- **The tick's line.** `cc conduct` prints one `desk:` line: `off`, `dry run: nothing written, nothing taken in`, or
+  `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
+  nothing and takes nothing in.
+
+Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+`tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
+
+## Auto-approve plans (CC77, 2026-11-29)
+
+The owner, 11-29: "build a toggle to auto-approve plans, more risky, but I rarely turn plans down". With the toggle on,
+the tick approves a waiting **plan** for the owner, as if they had pressed Approve, when every guard rail below holds.
+Everything else still waits for the owner.
+
+- **The key.** `prompts.conduct.auto_approve_plans`. It is off by default, and a missing key means off. Only
+  `set_auto_approve_plans(on)` writes it: `cc conduct auto-approve on|off`, or a desk press `{kind: "auto_approve",
+  text: "on"|"off"}`. **The off switch** is `cc conduct auto-approve off`. `cc conduct off` also stops it, because
+  auto-approve only runs while the conductor is on.
+- **When it runs.** In `cmd_conduct`, after the Artifact's answers and the desk inbox, before `decide`. It only writes
+  the answer: `prompt_asks.answer(id, "answered: auto-approved (owner toggle)", "approve")`. The resume is then the
+  usual path in the same tick: `_resume_for` gives `("build", APPROVED)`, and `apply` stops the session and resumes it
+  on Opus. An answer the owner gave in that tick wins, because only unanswered asks are looked at.
+- **The rails** (`prompt_conduct.auto_approvable`). An ask is approved only when all of these hold:
+  1. it is a `plan` ask, not answered, from a tracked session that is at its plan (`question`, `cost` and `review`
+     asks always wait);
+  2. the prompt is free (`paid_reason(cost)` is empty) and its `needs_owner` is "no" or absent;
+  3. the plan file can be read and fits whole in the sync's `text_cap` (20 000 characters);
+  4. the plan text (and the ask's text) mentions none of `prompt_conduct.RISKY`, matched case-insensitive from the
+     start of a word, with -s, -d, -ed, -ing or -ment endings. The groups are: a database migration (`migration`,
+     `alembic`); a restart or deploy (`restart`, `deploy`); deleting data (`drop table`, `delete from`, `truncate`,
+     `rm -rf`, `delete user`); a site build (the internal build words). "redeployment" does not match. Note that a
+     plan which only *says* "no restart" or "no migration" also waits: this list does not read negations;
+  5. this session has had no auto-approval yet. It is one per session, read from the session's `auto_approved` entry
+     and from any earlier ask of the session already answered this way. A changed plan, asked a second time, waits.
+  6. the conductor is on (`enabled`).
+
+  A plan the rails hold waits for the owner, as before. The tick prints `auto-approve holds <ref> plan <id>: <why>`.
+  With the toggle on, its card gets `auto_wait: "<why>"`. The why names the group in plain words, never the codename.
+- **Where approved plans are kept.** Each approval is a row `{ref, title, at, ask_id, text}` (title and text
+  redacted, text capped at `text_cap`). The last 20 rows are kept in the conductor's state file
+  (`<tracker>/conductor.json` › `plans_approved`). The board carries them as `plans_approved` (`board.json` and the
+  Artifact; `prompt_sync.fit` shrinks their texts like the cards'), with `conduct.auto_approve_plans`. `cc asks`
+  prints the toggle in its header and marks each such row `auto-approved (owner toggle)`.
+- **The tick's lines.** The `Conduct ·` header ends with `auto-approve plans ON|OFF`. Each approval prints
+  `auto-approved <ref> plan <id>`. `--dry-run` answers nothing and prints `would auto-approve …` or `auto-approve
+  holds …`. `--json` has an `auto_approve` key: `{on, lines, waits, approved}`.
+
+Tests: `tests/test_conduct_auto_approve.py`, plus
+`tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter`.
+
+## Fix prompts a session files (CC78, 2026-12-02)
+
+A session that sees a fault may file its own fix prompt. Auto start does not run it until the owner answers.
+
+**The rule.**
+- A session may file a fix prompt **only for something it saw itself**: a failing test, an error line, a wrong value. The
+  evidence is quoted in the prompt, under `## Evidence` (the command and its output, or the file and line).
+- It goes in the module that owns the area, after a duplicate check: `cc prompts pending --module <module>` and
+  `gh issue list --search "<words>"`.
+- At most **2 per session**. Never a paid prompt. One GitHub issue each.
+- Frontmatter: `filed_by: <session id>` and `accepted: no`.
+- It does not start until the owner accepts it, with one exception: a 0-credit bug fix whose prompt names a failing repro
+  test, with no migration and no restart or deploy.
+
+**The gate** (`prompt_conduct.filed_gate`, called in `decide`). A prompt with no `filed_by` is never gated. A filed one is
+skipped with "filed by a session: waits for your Accept". This holds in auto and fixed mode, and for a ref in the queue:
+`cc conduct add` or Start does not open it, only Accept does. The exception (`auto: bug fix with a repro test`) needs all
+of these:
+1. `needs_owner` is "no" or absent, and the prompt is free (`paid_reason`);
+2. `## Tests` names a test node (`tests/….py::test_…`) on a line that says it fails, or in the list under such a line;
+3. the prompt's text mentions nothing in `prompt_conduct.RISKY` (migration, restart or deploy, data deletion, a build).
+   Like CC77's rail, this does not read negations: "no restart" also waits;
+4. its session filed at most `FILED_CAP` (2) prompts, counting `Pending/` and `Completed/`.
+
+**The owner's answers.** They are for the owner, or a session acting on the owner's words. A session never accepts a
+prompt it filed. Each command refuses a prompt with no `filed_by`, or one already closed. No file is deleted.
+- `cc accept <ref>` writes `accepted: yes`, the only key it changes. Nothing else writes that key.
+- `cc drop <ref>` sets it `skipped` ("dropped by the owner") and closes its issue.
+- `cc merge <ref> --into <ref2>` sets it `superseded` with the note `superseded by <ref2's path>`, closes its issue, and
+  adds one comment with its evidence (redacted) to ref2's issue. ref2 must be open.
+
+**Where they show.** `cc asks` ("Filed for you"), Needs you on the landing (kind `filed`; one that starts by itself is left
+out), and the board: `filed: [{ref, title, filed_by, at, evidence, cost, auto}]`, redacted, evidence capped at 4000
+characters. `auto` is "" for one that waits. Desk inbox kinds: `accept` (`ref`), `drop` (`ref`), `merge` (`ref`, `into`).
+They call the same functions as the commands. A refusal is a result row with `ok: false`. The page's buttons are CC75.
+
+**`cc audit`** flags an open filed prompt with no text under `## Evidence`, a paid one, one with no issue, one whose
+frontmatter passes 4096 bytes, and a session over the cap.
+
+**The weekly digest** (`token_usage_report.py --week`) prints how many were filed, accepted, merged and dropped, with
+refs. Filed and accepted come from git history, merged and dropped from the prompt's `stages`.
+
+Tests: `tests/test_conduct_filed_gate.py`, `tests/test_cc_filed_commands.py`, `tests/test_cc_audit_filed.py`,
+`tests/test_token_usage_week.py`, plus two in `tests/test_prompt_desk.py`.
+
+## earlyoom: the last line against running out of memory (CC98, 2026-12-03)
+
+CC96 queues resumes; earlyoom (EPEL 1.7) covers what no queue sees: before the server freezes it ends a background
+session, a test run or a render, not a customer-facing service. The owner approved these arguments; any change to them
+goes back to the owner. `/etc/default/earlyoom` (the packaged file is kept beside it as `earlyoom.rpm-orig-cc98`):
+
+```
+EARLYOOM_ARGS="-m 10,5 -s 10,5 -r 3600 --prefer '^(2[.][0-9]+[.][0-9]+|chrome|chrome-headless|headless_shell|python|conda)$' --avoid '^(python3|celery|postmaster|postgres|redis-server|mariadbd|httpd|php-fpm|sshd|sshd-session|systemd|systemd-.*|dockerd|containerd.*|pdns_server|exim|dovecot|firewalld|tmux.*|claude)$'"
+```
+
+- **When it acts:** only when available memory AND free swap are both at or below 10 % (about 768 MB and 1.28 GB): TERM;
+  KILL at 5 %. It logs the memory and swap it reads every hour (`-r 3600`): `journalctl -u earlyoom`.
+- **Whom it picks:** the highest `oom_score` by process NAME (`/proc/<pid>/comm`); `--prefer` adds 300, `--avoid` takes
+  300 off (a lower rank, not an exemption). Scored 2026-12-02: preferred 967-978, unlisted 666-672, NeuroGen units 384
+  and lower. A background Claude session is named by its version (`2.1.335`), a terminal `claude`. A session it ended
+  keeps its transcript and can be resumed. `chrome` is preferred, so a customer's render can be ended too.
+- **`[.]`, not `\.`:** systemd drops the backslashes when it splits `$EARLYOOM_ARGS`. Check what really arrived in
+  `/proc/<pid>/cmdline`.
+- **Dry run:** as `nobody` with `--dryrun` and `-m 99,98 -s 99,98` it names its first choice and kills nothing. Never
+  test by filling the server's memory.
+- **`cc doctor`**, section Server: PASS active, WARN installed but not active, OFF not installed.
+- **Undo:** `systemctl disable --now earlyoom`.
+
+Tests: `tests/test_cc_doctor.py::test_earlyoom_line`.

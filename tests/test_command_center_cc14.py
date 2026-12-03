@@ -392,7 +392,7 @@ def report(box, tmp_path):
 def test_cc_shows_the_disk_header_and_parked_gb_by_prompt_oldest_first(report, capsys):
     assert run("--full") == 0
     out = capsys.readouterr().out
-    assert "Disk · / 74% · /tmp 96% ⚠ · report 10-30 04:30" in out.splitlines()
+    assert "Disk · / 74% · /var/tmp 96% ⚠ · report 10-30 04:30" in out.splitlines()  # CC80: an old report's /tmp
     assert "Parked, 3.5 GB (worktrees with unmerged commits, untouched 7 d+;" in out
     tail = out[out.index("Parked, 3.5 GB"):]
     assert tail.index("Agents-A1-X.md") < tail.index("/w/a12-old") < tail.index("/w/a12-newer") < tail.index(
@@ -461,3 +461,19 @@ def test_park_archives_uncommitted_edits_and_stray_files_too(box, parked_wt, cap
     assert run("park", str(parked_wt), "--archive", "--owner", "park it") == 0
     files = json.loads((tmp_path / "archive" / "old-idea.json").read_text())["files"]
     assert set(files) == {"patch", "uncommitted", "untracked"} and not parked_wt.exists()
+
+
+def test_cc80_var_tmp_warns_at_80_percent():
+    """CC80: /var/tmp (= /tmp, one 12 GB loop disk) reached 99% on 11-29; the header warns from 80%."""
+    import cc_render as cr
+    rep = {"generated": "2026-11-29T04:30:00", "df": {"/": {"pct": 50.0}, "/var/tmp": {"pct": 81.0},
+                                                       "/tmp": {"pct": 81.0}}}
+    now = pc._parse_iso("2026-11-29T05:00:00")
+    assert cr.disk_header(rep, now) == "Disk · / 50% · /var/tmp 81% ⚠ · report 11-29 04:30"
+    rep["df"]["/var/tmp"]["pct"] = 79.0
+    assert "/var/tmp 79% ·" in cr.disk_header(rep, now)
+
+
+def test_cc80_work_shows_the_disk_line(report, capsys):
+    assert run("work") == 0
+    assert "Disk · / 74% · /var/tmp 96% ⚠" in capsys.readouterr().out
