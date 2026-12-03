@@ -47,6 +47,9 @@ def inp(**over):
     return {**base, **over}
 
 
+NOTE = f"\n\n{pcd.DONT_ASK_NOTE}"  # CC93: ends every launch and resume text
+
+
 def launched(out):
     return [a["ref"] for a in out["actions"] if a["do"] == "launch"]
 
@@ -58,7 +61,7 @@ def test_starts_in_next_order_up_to_the_cap():
     assert any("cap 2" in r["why"] for r in out["next"] if r["ref"] == "ops/CC3")
     a = out["actions"][0]
     assert a["argv"][1:7] == ["--bg", "-n", "cc-ops-CC1", "--model", "claude-fable-5-2", "--permission-mode"]
-    assert a["argv"][7] == "plan" and a["argv"][-1] == "run /r/docs/Prompts/ops/Ops-CC1-X.md"
+    assert a["argv"][7] == "plan" and a["argv"][-1] == "run /r/docs/Prompts/ops/Ops-CC1-X.md" + NOTE
     assert a["env"] == {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC1"}  # `cc ask` works before any claim
     assert set(out["state"]["sessions"]) == {"ops/CC1", "ops/CC2"}
 
@@ -188,7 +191,7 @@ def test_an_approved_plan_resumes_as_build_on_opus_in_dontask():
     assert a["ask_id"] == "a1" and a["stop"] == "s9"
     assert a["argv"][1:4] == ["--bg", "--resume", "s9"]
     assert ["--model", "claude-opus-5-5"] == a["argv"][6:8] and ["--permission-mode", "dontAsk"] == a["argv"][8:10]
-    assert a["argv"][-1] == "Approved. Go ahead."
+    assert a["argv"][-1] == "Approved. Go ahead." + NOTE
     e = out["state"]["sessions"]["ops/CC9"]
     assert (e["stage"], e["state"], e["retired"], e["stage_at"]) == ("build", "working", ["s9"], T)
 
@@ -199,7 +202,7 @@ def test_a_plan_change_stays_in_plan_mode_with_the_owners_words():
                              asks=[answered("plan", "change", "split step 3")]))
     (a,) = [a for a in out["actions"] if a["do"] == "resume"]
     assert "claude-fable-5-2" in a["argv"] and a["argv"][a["argv"].index("--permission-mode") + 1] == "plan"
-    assert a["argv"][-1] == "split step 3"
+    assert a["argv"][-1] == "split step 3" + NOTE
 
 
 def test_hold_parks_without_a_resume():
@@ -276,7 +279,7 @@ def cbox(box, fakebin, tmp_path, monkeypatch):
 
 def argv_lines(tmp_path):
     f = tmp_path / "state" / "claude-argv"
-    return [x for x in f.read_text().splitlines() if not x.startswith("agents")] if f.exists() else []
+    return [x for x in f.read_text().replace(NOTE, "").splitlines() if not x.startswith("agents")] if f.exists() else []
 
 
 def set_agents(tmp_path, rows):
@@ -421,7 +424,7 @@ def test_a_review_asked_at_on_main_is_answered_into_the_session_before_it_is_dro
     out = pcd.decide(st, inp(**common, asks=[review]))
     assert out["actions"] == [] and out["rows"][0]["state"] == "waiting_owner"
     out = pcd.decide(st, inp(**common, asks=[answered("review", "approve")]))
-    assert [a["do"] for a in out["actions"]] == ["resume"] and out["actions"][0]["argv"][-1] == "Approved. Go ahead."
+    assert [a["do"] for a in out["actions"]] == ["resume"] and out["actions"][0]["argv"][-1] == "Approved. Go ahead." + NOTE
 
 
 def test_an_answered_needs_owner_starts_and_an_open_one_is_skipped(cbox, tmp_path, capsys):
@@ -761,7 +764,7 @@ def test_adopt_stops_the_pid_then_resumes_when_the_peer_is_dead():
     stop, resume = out["actions"]
     assert stop == {"do": "stop", "pid": 4242, "sid": H}
     assert resume["argv"][1:8] == ["--bg", "--resume", H, "-n", "cc-ops-CC99", "--model", "claude-fable-5-2"]
-    assert resume["argv"][-1] == pcd.ADOPTED and "the conductor adopted you (CC65)" in pcd.ADOPTED
+    assert resume["argv"][-1] == pcd.ADOPTED + NOTE and "the conductor adopted you (CC65)" in pcd.ADOPTED
     assert resume["env"] == {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": "ops/CC99"}
 
 
@@ -989,7 +992,7 @@ def test_adopt_prompt_resumes_the_last_session_through_cc65_when_its_transcript_
     assert out["how"] == "resume" and [a["do"] for a in out["actions"]] == ["resume"]
     a = out["actions"][0]
     assert a["argv"][1:4] == ["--bg", "--resume", H] and a["adopt"] is True and a["ref"] == "ops/CC98"
-    assert a["argv"][-1] == pcd.ADOPTED  # adopt_plan's own action, not a copy
+    assert a["argv"][-1] == pcd.ADOPTED + NOTE  # adopt_plan's own action, not a copy
     e = out["entry"]
     assert e["adopted"] is True and e["stage"] == "build" and e["retired"] == [H] and e["sid"] is None
 
