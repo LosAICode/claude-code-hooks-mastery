@@ -7,8 +7,8 @@ import json
 import pytest
 
 import prompt_conduct as pcd
-from test_command_center_cc9 import box, fakebin, run  # noqa: F401
-from test_conduct import T, agent, auto, cand, cbox, entry, inp, launched  # noqa: F401
+from test_command_center_cc9 import box, commit_file, fakebin, run, write_prompt  # noqa: F401
+from test_conduct import T, agent, auto, cand, cbox, conductor_state, entry, inp, launched  # noqa: F401
 
 OFF = "auto start is off"
 
@@ -60,6 +60,55 @@ def test_absent_key_behaves_as_today(mode):
 def test_on_leaves_a_paid_prompt_waiting():
     out = pcd.decide({}, inp(cfg=auto(auto_start=True), mem_gb=4.0, candidates=[cand(1, cost="about 40 credits")]))
     assert launched(out) == [] and out["next"][0]["why"] == "costs credits: waits on your Start"
+
+
+def overlapping(box, tmp_path, *ids, **conduct):
+    """CC86: pending ops prompts in ``ids`` order, all naming one tracked file, and the conduct keys set."""
+    sha = commit_file(box, "scripts/shared.py", "x = 1\n", "shared", when="2026-10-30T11:30:00")
+    for i in ids:
+        write_prompt(box, f"ops/Ops-{i}-X.md", {"id": i, "order": f'"{i[2:]}"', "status": "pending"},
+                     "# x\nEdit `scripts/shared.py`.\n")
+    path = tmp_path / "config.json"
+    c = json.loads(path.read_text())
+    c["prompts"]["conduct"].update(conduct)
+    path.write_text(json.dumps(c, indent=2))
+    return sha
+
+
+def started(tmp_path):
+    return list((conductor_state(tmp_path) or {}).get("sessions") or {})
+
+
+def test_off_a_queued_prompt_is_not_hidden_by_an_unqueued_overlap(cbox, tmp_path):
+    overlapping(cbox, tmp_path, "CC95", "CC96", auto_start=False, only=[], owner_starts=["ops/CC96"])
+    assert run("conduct") == 0
+    assert started(tmp_path) == ["ops/CC96"]
+
+
+def test_a_limited_queue_is_not_hidden_by_an_unqueued_overlap(cbox, tmp_path):
+    overlapping(cbox, tmp_path, "CC95", "CC96", only=["ops/CC96"])
+    assert run("conduct") == 0
+    assert started(tmp_path) == ["ops/CC96"]
+
+
+def test_a_limited_queue_ignores_owner_starts_outside_it(cbox, tmp_path):
+    """``decide`` skips an owner start that is not in ``only``, so it must not hide one that is."""
+    overlapping(cbox, tmp_path, "CC95", "CC96", only=["ops/CC96"], owner_starts=["ops/CC95"])
+    assert run("conduct") == 0
+    assert started(tmp_path) == ["ops/CC96"]
+
+
+def test_on_with_an_open_queue_keeps_todays_order(cbox, tmp_path):
+    overlapping(cbox, tmp_path, "CC95", "CC96", auto_start=True, only=[], owner_starts=["ops/CC96"])
+    assert run("conduct") == 0
+    assert started(tmp_path) == ["ops/CC95", "ops/CC99"]
+
+
+def test_a_queued_prompt_still_waits_for_a_running_overlap(cbox, tmp_path):
+    sha = overlapping(cbox, tmp_path, "CC96", auto_start=False, only=[], owner_starts=["ops/CC96"])
+    write_prompt(cbox, "ops/Ops-CC94-X.md", {"id": "CC94", "status": "on-branch", "commit": f'"{sha[:9]}"'})
+    assert run("conduct") == 0
+    assert started(tmp_path) == []
 
 
 def test_switch_writes_only_auto_start(cbox, tmp_path, capsys):
