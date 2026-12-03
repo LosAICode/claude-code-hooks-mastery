@@ -1752,19 +1752,19 @@
   "severity": ""
  },
  "blueprints/features/file_processor.py::cancel_file_processing::/api/process/cancel/<task_id>::Task::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-files",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "file-processing task id of another account (uuid)",
    "method": "POST",
-   "note": "current 403; guard denies before cancel_task, nothing runs",
+   "note": "was 403; guard denies before cancel_task, nothing runs",
    "read_only": false,
    "safe": true,
    "url": "/api/process/cancel/<task_id>"
   },
-  "reason": "file_processor.py:8293-8310 deny_unless_owner: missing -> 404 but another's task -> 403 (oracle, M15-15). Task ids uuid4 (:8524): not walkable. Load at celery_integration:340 is after the guard [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 53b0cfe0f (Permissions P1-Files, OF-8): a task the caller cannot see (another account's, unowned, or another member's run row) answers the same 404 TASK_NOT_FOUND as a missing id, before cancel_task; test_permissions_p1_files_one_404.py. Was: deny_unless_owner 403 vs missing 404 (oracle, M15-15)",
+  "severity": ""
  },
  "blueprints/features/file_processor.py::detect_path::/api/detect-path::(path)::1": {
   "by": "review-b8-integrations-files",
@@ -6042,8 +6042,8 @@
   "severity": ""
  },
  "blueprints/features/user_files_trash_bp.py::permanent_delete_from_trash::/api/files/trash/permanent/<item_id>::MagnusProject::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-files",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "trashed MagnusProjectPage of another account",
@@ -6053,8 +6053,8 @@
    "safe": false,
    "url": "/api/files/trash/permanent/<page_id>?item_type=website_page"
   },
-  "reason": "user_files_trash_bp.py:837-842 website_page permanent delete: missing -> 404, another's trashed page -> 403 (oracle M15-15). ids uuid4 [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by efa7fbb6b (Security L28, OF-10): website_page permanent delete loads through _owned_trashed_page, one 404 for missing and not-yours; test_security_l28_myfiles_trash_2026_11_13.py. Was: 403 vs 404 (oracle, M15-15)",
+  "severity": ""
  },
  "blueprints/features/user_files_trash_bp.py::restore_from_trash::/api/files/trash/restore/<item_id>::MagnusDeployment::1": {
   "by": "review-b8-integrations-files",
@@ -6063,19 +6063,19 @@
   "severity": ""
  },
  "blueprints/features/user_files_trash_bp.py::restore_from_trash::/api/files/trash/restore/<item_id>::MagnusProject::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-files",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "trashed MagnusProjectPage of another account",
    "method": "POST",
-   "note": "current 403; denied before restore. Compare with a random uuid (404)",
+   "note": "was 403; denied before restore. Compare with a random uuid (404)",
    "read_only": false,
    "safe": true,
    "url": "/api/files/trash/restore/<page_id>?item_type=website_page"
   },
-  "reason": "user_files_trash_bp.py:475-480 website_page: page by id, missing/live -> 404, another account's trashed page -> 403 (oracle M15-15). ids uuid4: not walkable [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by efa7fbb6b (Security L28, OF-10): website_page restore loads through _owned_trashed_page (page joined to MagnusProject.user_id == caller in the query), one 404 for missing and not-yours; test_security_l28_myfiles_trash_2026_11_13.py. Was: 403 vs 404 (oracle, M15-15)",
+  "severity": ""
  },
  "blueprints/features/voice_agent_routes.py::inbound_call_webhook::/api/voice-agent/inbound-webhook::AIAssistant::1": {
   "by": "review-b6-agents-flow",
@@ -6150,8 +6150,8 @@
   "severity": ""
  },
  "blueprints/features/web_scraper.py::scrape2_status::/api/scrape2/status/<task_id>::(path)::1": {
-  "by": "review-b8-integrations-files",
-  "class": "GAP",
+  "by": "permissions-p1-files",
+  "class": "OK",
   "probe": {
    "fixed": "404",
    "item": "scraper task id of another account",
@@ -6161,8 +6161,8 @@
    "safe": true,
    "url": "/api/scrape2/status/<task_id>"
   },
-  "reason": "path is safe (current_user.id + task's server session_id :2621); but scrape2_status missing task -> 404, other's -> 403 (web_scraper.py:2565/:2576, oracle). uuid task ids [severity P1 per the P1 scale: cross-account existence]",
-  "severity": "P1"
+  "reason": "fixed by 53b0cfe0f (Permissions P1-Files, OF-9): another account's scraper task answers the same 404 as a missing id; path stays current_user.id + the task's server session_id; test_permissions_p1_files_one_404.py. Was: 403 vs 404 (oracle, M15-15)",
+  "severity": ""
  },
  "blueprints/features/webhook_hub.py::create_integration::/api/assistant/<assistant_id>/integrations::AIAssistant::1": {
   "by": "permissions-p1-assistants",
