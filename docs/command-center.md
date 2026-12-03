@@ -28,7 +28,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
 | `/cc request(s)`, `deploy-plan`, `deploy-ready`, `deploy-check`, `deploy-run`, `hold`/`unhold` | The deploy queue and the one restart path (owner OK only) | `deploy-run` restarts |
 | `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
-| `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory), each problem with its `fix:`; exit 1 on any FAIL | no |
+| `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory, server), each problem with its `fix:`; exit 1 on any FAIL | no |
 | `/cc where` | CC57: the config file in use, the project repo, its prompts folder, README and CLAUDE.md | no |
 | `/new-prompt <task>` / `/new-project <idea>` | CC57 (Fable): session-sized prompt files by the README rules, one issue each, the `run /full/path` lines / a plan, its modules and prompts | yes (prompts) |
 | `/cc accept <ref>`, `drop <ref>`, `merge <ref> --into <ref2>` | CC78, the owner's answer to a prompt a session filed: it may start / skipped / superseded by an open one | yes |
@@ -1357,7 +1357,7 @@ Owner 11-27: "any features should be built internally first and then to Control 
   config is diagnosed, not refused. Read-only (the Command Center checks run `prompts`, `--json` and `audit`, which
   write nothing). It takes about two minutes here: `audit` is most of it (its limit is 300 s; past that it is a WARN, not a FAIL). Sections: Tools, Install, Settings, Hooks,
   Version, Command Center (misfiled, stalled, audit, issues, next.json), Coordinator, Optional (unit map, nightly, deploy windows,
-  test runner), Memory.
+  test runner), Memory; Server (earlyoom, CC98).
 - **Not a Control Tower install.** A clone without `VERSION` (this one) turns the install-only checks OFF: version,
   unmerged `.ct-new` updates, and the project CLAUDE.md `<...>` holes (NeuroGen's CLAUDE.md has `<module>/<ID>` as
   documentation). The project folder grant is read from the local, project and user settings; missing, it is a
@@ -1958,3 +1958,28 @@ refs. Filed and accepted come from git history, merged and dropped from the prom
 
 Tests: `tests/test_conduct_filed_gate.py`, `tests/test_cc_filed_commands.py`, `tests/test_cc_audit_filed.py`,
 `tests/test_token_usage_week.py`, plus two in `tests/test_prompt_desk.py`.
+
+## earlyoom: the last line against running out of memory (CC98, 2026-12-03)
+
+CC96 queues resumes; earlyoom (EPEL 1.7) covers what no queue sees: before the server freezes it ends a background
+session, a test run or a render, not a customer-facing service. The owner approved these arguments; any change to them
+goes back to the owner. `/etc/default/earlyoom` (the packaged file is kept beside it as `earlyoom.rpm-orig-cc98`):
+
+```
+EARLYOOM_ARGS="-m 10,5 -s 10,5 -r 3600 --prefer '^(2[.][0-9]+[.][0-9]+|chrome|chrome-headless|headless_shell|python|conda)$' --avoid '^(python3|celery|postmaster|postgres|redis-server|mariadbd|httpd|php-fpm|sshd|sshd-session|systemd|systemd-.*|dockerd|containerd.*|pdns_server|exim|dovecot|firewalld|tmux.*|claude)$'"
+```
+
+- **When it acts:** only when available memory AND free swap are both at or below 10 % (about 768 MB and 1.28 GB): TERM;
+  KILL at 5 %. It logs the memory and swap it reads every hour (`-r 3600`): `journalctl -u earlyoom`.
+- **Whom it picks:** the highest `oom_score` by process NAME (`/proc/<pid>/comm`); `--prefer` adds 300, `--avoid` takes
+  300 off (a lower rank, not an exemption). Scored 2026-12-02: preferred 967-978, unlisted 666-672, NeuroGen units 384
+  and lower. A background Claude session is named by its version (`2.1.335`), a terminal `claude`. A session it ended
+  keeps its transcript and can be resumed. `chrome` is preferred, so a customer's render can be ended too.
+- **`[.]`, not `\.`:** systemd drops the backslashes when it splits `$EARLYOOM_ARGS`. Check what really arrived in
+  `/proc/<pid>/cmdline`.
+- **Dry run:** as `nobody` with `--dryrun` and `-m 99,98 -s 99,98` it names its first choice and kills nothing. Never
+  test by filling the server's memory.
+- **`cc doctor`**, section Server: PASS active, WARN installed but not active, OFF not installed.
+- **Undo:** `systemctl disable --now earlyoom`.
+
+Tests: `tests/test_cc_doctor.py::test_earlyoom_line`.

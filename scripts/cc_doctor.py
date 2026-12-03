@@ -782,6 +782,17 @@ def check_hand_sessions(tree: dict[int, tuple[int, str]] | None = None, which=sh
     return out or [Check(s, "hand sessions", "PASS", "none runs over SSH outside tmux")]
 
 
+def check_earlyoom(which=shutil.which, run=_run) -> list[Check]:
+    """CC98: the server's last line against running out of memory (docs/command-center.md › earlyoom)."""
+    s, name = "Server", "earlyoom"
+    if not which("earlyoom"):
+        return [Check(s, name, "OFF", "not installed (optional: ends a test or session before memory runs out)")]
+    rc, o, e = run(["systemctl", "is-active", "earlyoom"], timeout=20)
+    return [Check(s, name, "PASS", "active") if rc == 0 else
+            Check(s, name, "WARN", f"installed, but not active ({_last_line(o or e) or f'exit {rc}'})",
+                  "systemctl enable --now earlyoom")]
+
+
 # run + render ----------------------------------------------------------------------------------------------------
 
 
@@ -803,6 +814,7 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     checks += check_ct_new(clone, project)
     checks += check_key_files(clone, home)
     checks += check_hand_sessions()
+    checks += check_earlyoom()
     if prompts:
         checks += check_command_center(clone, online)
         checks += check_next(clone, tracker, time.time() if now is None else now)

@@ -554,6 +554,18 @@ def test_no_hand_session_outside_tmux_passes():
     assert (c.status, c.name) == ("PASS", "hand sessions")
 
 
+# CC98 (#1507): earlyoom, the server's last line against running out of memory
+@pytest.mark.parametrize("which, active, status, fix", [
+    ("/usr/bin/earlyoom", (0, "active\n", ""), "PASS", ""),
+    ("/usr/bin/earlyoom", (3, "inactive\n", ""), "WARN", "systemctl enable --now earlyoom"),
+    ("/usr/bin/earlyoom", (127, "", "systemctl: not found"), "WARN", "systemctl enable --now earlyoom"),
+    (None, (4, "inactive\n", ""), "OFF", ""),
+])
+def test_earlyoom_line(which, active, status, fix):
+    (c,) = cd.check_earlyoom(which=lambda n: which, run=lambda cmd, **k: active)
+    assert (c.section, c.name, c.status, c.fix) == ("Server", "earlyoom", status, fix)
+
+
 # CC94 (#1503): the conductor sessions' hooks run ---------------------------------------------------------------------
 
 T0 = 1796262361.0  # the session's last start (the conductor's `stage_at`)
