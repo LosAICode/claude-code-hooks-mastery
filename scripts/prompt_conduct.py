@@ -6,7 +6,8 @@ launched (``<tracker>/conductor.json``), what the session's state says, then sta
 - an answered ask (``prompt_asks``) not yet applied → ``claude stop`` + ``claude --bg --resume`` with the answer.
   A resume with new flags starts a COPY with a NEW session id (CC58), found next tick by the session's name and
   re-claimed (the copy's first message is no ``run`` line). Approving a plan resumes the build on Opus in
-  ``dontAsk``, which the owner chose for build turns; ``hold`` parks the prompt (no resume).
+  ``dontAsk``, which the owner chose for build turns; ``hold`` parks the prompt (no resume). A resume waits for
+  memory and the cap like a start (state ``queued``, oldest answer first, its ask unapplied until it resumes).
 - an open ask → waiting on the owner (does not count toward the cap).
 - busy past its stage's time limit, or ended with no ask and the prompt not finished → a ``question`` ask
   "stalled: …" (the page offers Retry / Park); waiting at a dialog → a ``plan`` ask with its plan file, or a question.
@@ -48,6 +49,21 @@ from typing import Any, Callable, Iterator
 
 REPO = Path(__file__).resolve().parents[1]
 APPROVED = "Approved. Go ahead."
+# CC93: the forms Claude Code's own checks refuse in don't-ask mode whatever ``allow`` says, each with the form that
+# passes (probed 2026-12-02: reports/dont-ask-refusals-2026-12-02.md). Text only: it widens nothing.
+DONT_ASK_NOTE = (
+    "(From the conductor, CC93.) The build turn runs in don't-ask mode, which refuses these Bash forms even for an "
+    "allowed command. Use the other form from the start; a refusal is not a reason to end the turn:\n"
+    "- `cd <other dir> && git …`: use `git -C <dir> …`, or a `cd <dir>` call alone, then git in the next call.\n"
+    "- `VAR=x cmd`, `X=…; cmd $X`, `$(…)`, `for` loops, `env`, `printenv`: one plain command per call, with literal "
+    "values. One prefix is allowed: a pure-test command that starts with `NEUROGEN_SKIP_EVENTLET_MONKEYPATCH=1`.\n"
+    "- `>` to a file: use the Write tool or `| tee <file>`. `2>&1` and `2>/dev/null` are fine.\n"
+    "- `\\cp` and `cp -f`: use `cp <from> <to>` with no flag.\n"
+    "- Bash on a path outside the repos, /var/lib/neurogen-worktrees and /var/tmp: use the Read tool. Scratch files go "
+    "in /var/tmp, never under ~/.claude.\n"
+    "- EnterWorktree with `path`: use `git -C <repo> worktree add -b <branch> /var/lib/neurogen-worktrees/<name> main`, "
+    "then a `cd` there alone.\n"
+    "If no allowed form does the job, do not work around the refusal: `cc ask question` with the exact command.")
 FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
@@ -397,8 +413,27 @@ def name_causes(asks: list[dict[str, Any]]) -> None:
 
 def session_env(ref: str) -> dict[str, str]:
     """The env of every session the conductor starts or resumes. ``CC_CONDUCTOR_PROMPT`` lets ``cc ask`` work before
-    the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28)."""
+    the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28).
+    CC95: the daemon runs the session and does not pass this env on, so ``cc ask`` falls back to ``ref_of_session``."""
     return {"CC_CONDUCTOR": "1", "CC_CONDUCTOR_PROMPT": ref}
+
+
+def ref_of_session(sid: str | None) -> str | None:
+    """CC95: the ref of the one conductor entry that is session ``sid``: by its id, else (an entry's ``sid`` is null
+    until the next tick) by the ``-n`` name in the session's own job file. None when no entry or several match."""
+    if not sid:
+        return None
+    sessions = load_state()["sessions"]
+    hits = [r for r, e in sessions.items() if sid == e.get("sid") or sid in (e.get("retired") or [])]
+    job_dir = os.environ.get("CLAUDE_JOB_DIR")
+    if not hits and job_dir:
+        try:
+            job = json.loads((Path(job_dir) / "state.json").read_text())
+        except (OSError, ValueError):
+            return None
+        if isinstance(job, dict) and job.get("name") and job.get("sessionId") == sid:
+            hits = [r for r, e in sessions.items() if e.get("name") == job["name"]]
+    return hits[0] if len(hits) == 1 else None
 
 
 def short_id(sid: Any) -> str:
@@ -420,13 +455,13 @@ def _row_for(e: dict[str, Any], agents: list[dict[str, Any]]) -> dict[str, Any] 
 
 def _argv_launch(c: dict[str, Any], name: str, path: str, note: str = "") -> list[str]:
     return [_bin(c), "--bg", "-n", name, "--model", c["plan_model"], "--permission-mode", "plan",
-            "--settings", c["settings"], f"run {path}" + (f"\n\n{note}" if note else "")]
+            "--settings", c["settings"], f"run {path}" + (f"\n\n{note}" if note else "") + f"\n\n{DONT_ASK_NOTE}"]
 
 
 def _argv_resume(c: dict[str, Any], sid: str, name: str, stage: str, text: str) -> list[str]:
     model, mode = (c["plan_model"], "plan") if stage == "plan" else (c["build_model"], c["build_mode"])
     return [_bin(c), "--bg", "--resume", sid, "-n", name, "--model", model, "--permission-mode",
-            mode, "--settings", c["settings"], text]
+            mode, "--settings", c["settings"], f"{text}\n\n{DONT_ASK_NOTE}"]
 
 
 def _resume_for(e: dict[str, Any], ask: dict[str, Any]) -> tuple[str, str] | None:
@@ -453,6 +488,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     sessions: dict[str, dict[str, Any]] = st.setdefault("sessions", {})
     out: dict[str, Any] = {"actions": [], "rows": [], "next": [], "stops": [], "state": st}
     acts = out["actions"]
+    resumes: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, tuple[str, str]]] = []
     if not c.get("enabled"):
         out["stops"].append("Pause all is on: nothing starts and answered sessions wait until you resume")
         for ref, e in sessions.items():
@@ -488,13 +524,11 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                 acts.append({"do": "park", "ref": ref, "ask_id": ask["id"], "sid": sid,
                              "argv": [_bin(c), "stop", short_id(sid)] if sid else None})
                 e["state"] = "parked"
-            else:
-                stage, text = nxt
-                acts.append({"do": "resume", "ref": ref, "ask_id": ask["id"], "stop": live_sid, "stage": stage,
-                             "argv": _argv_resume(c, live_sid, e["name"], stage, text)})
-                e.update(stage=stage, state="working", stage_at=now, stalled=False,
-                         retired=[*e.get("retired", []), live_sid], sid=None)
-            out["rows"].append({**report, "state": e["state"]})
+            else:  # resumed below, once every session is counted: an answer waits for memory like a start does
+                e["state"] = "queued"
+                resumes.append((ask, e, report, live_sid, nxt))
+            report["state"] = e["state"]
+            out["rows"].append(report)
             continue
         if any(not a.get("answer_kind") for a in mine):
             e["state"] = "waiting_owner"
@@ -540,6 +574,31 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         out["rows"].append({**report, "state": e["state"]})
 
     working = sum(1 for e in sessions.values() if e["state"] == "working")
+    auto = c.get("cap_mode") == "auto"
+    mem = inp.get("mem_gb")
+    # CC68: auto ramps by one per tick (MemAvailable lags a launch, so the next tick re-reads it) and never stops a
+    # running session; ``cap`` = the effective cap, ``room`` = what is free whatever memory says (``ready_waits``)
+    cap = min(c["cap_max"], working + 1) if auto else c["cap"]
+    low = ""  # CC68: auto's next start needs room for a session and its builder
+    if auto and mem is None:
+        low = "Memory could not be read: nothing new starts"
+    elif auto and mem < c["mem_floor_gb"]:
+        low = f"Memory is {mem:.2f} GB, below the {float(c['mem_floor_gb']):.1f} GB floor"
+    # 2026-12-02: 30 answers resumed 25 sessions at once. The oldest answer goes first and counts as this tick's start;
+    # the others stay ``queued`` with their ask unapplied. The week's pace does not hold them (running work finishes).
+    for ask, e, report, live_sid, (stage, text) in sorted(resumes, key=lambda r: _epoch(r[0].get("answered_at"))):
+        why = plain_guard(inp["guard"]) if inp["guard"] else low
+        if not why and working >= max(cap, 1):  # cap 0 = nothing new starts; what runs still finishes, one at a time
+            why = f"cap {cap}" + (f" of max {c['cap_max']}" if auto else "") + f" reached ({working} working)"
+        if why:
+            report["why"] = why
+            continue
+        acts.append({"do": "resume", "ref": report["ref"], "ask_id": ask["id"], "stop": live_sid, "stage": stage,
+                     "argv": _argv_resume(c, live_sid, e["name"], stage, text)})
+        e.update(stage=stage, state="working", stage_at=now, stalled=False,
+                 retired=[*e.get("retired", []), live_sid], sid=None)
+        report["state"] = "working"
+        working += 1
     stop = None
     if inp["guard"]:
         stop = plain_guard(inp["guard"])
@@ -548,20 +607,11 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     elif inp["pace"] >= c["pace_stop_pct"]:
         stop = (f"This week's usage is {inp['pace']:.0f}%, at or over the {c['pace_stop_pct']}% limit: "
                 "running sessions finish, none start")
-    auto = c.get("cap_mode") == "auto"
-    mem = inp.get("mem_gb")
-    if auto and not stop:  # CC68: the next start needs room for a session and its builder
-        if mem is None:
-            stop = "Memory could not be read: nothing new starts"
-        elif mem < c["mem_floor_gb"]:
-            stop = f"Memory is {mem:.2f} GB, below the {float(c['mem_floor_gb']):.1f} GB floor"
+    stop = stop or low or None
     if stop:
         out["stops"].append(stop)
     if not c["auto_start"]:  # CC84: never ``stop`` itself: what the owner queued (or adopted) still starts
         out["stops"].append("auto start is off: only prompts you Start will run")
-    # CC68: auto ramps by one per tick (MemAvailable lags a launch, so the next tick re-reads it) and never stops a
-    # running session; ``cap`` = the effective cap, ``room`` = what is free whatever memory says (``ready_waits``)
-    cap = min(c["cap_max"], working + 1) if auto else c["cap"]
     out.update(mode="auto" if auto else "fixed", cap=cap if auto and not stop else (working if auto else cap),
                ready_waits=[])
     room = (c["cap_max"] if auto else c["cap"]) - working
