@@ -170,3 +170,26 @@ def test_done_recent_holds_seven_days(qbox, tmp_path):
     got = cc.done_recent(view())
     assert [r["ref"] for r in got if r["ref"].startswith("ops/D")] == ["ops/D1", "ops/D6"]
     assert set(got[0]) == {"ref", "title", "at", "commit"} and got[0]["commit"] == "bbb222"
+
+
+def test_a_waiting_conductor_session_gets_its_attach_line(qbox, tmp_path):
+    """Owner 12-03: "In its session's terminal" named no way in; a conductor session's card gives the line that opens it
+    (`claude attach`, from the conductor's folder), a hand session's card does not (attach cannot reach it)."""
+    (tmp_path / "tracker").mkdir(exist_ok=True)
+    (tmp_path / "tracker" / "conductor.json").write_text(json.dumps(
+        {"sessions": {"ops/R25": {"sid": "a49d19ac-0000-4000-8000-000000000000", "name": "cc-ops-R25",
+                                  "retired": ["c0ffee00-0000-4000-8000-000000000000"]}}}))
+    v = view()
+    line = cc.attach_line(v, "a49d19ac")
+    assert line == f"cd {tmp_path} && claude attach a49d19ac"
+    assert cc.attach_line(v, "b0b0b0b0") == "" and cc.attach_line(v, "") == ""
+    assert cc.attach_line(v, "c0ffee00") == ""  # a retired id: the session goes on under its new one
+    rows = [{"kind": "waiting", "ref": "ops/R25", "rel": None, "age_s": 60, "session": "a49d19ac",
+             "waiting_on": "Claude Code needs your approval for the plan", "attach": line},
+            {"kind": "waiting", "ref": "ops/R26", "rel": None, "age_s": 60, "session": "b0b0b0b0",
+             "waiting_on": "Claude Code needs your approval for the plan", "attach": ""}]
+    got = {r["ref"]: r for r in cc.needs_items(rows, v.now, {}, set(), "/r")[0]}
+    assert got["ops/R25"]["do"] == line and got["ops/R25"]["where"] == cc.NEEDS_WHERE["waiting attach"]
+    assert got["ops/R26"]["do"] == "" and got["ops/R26"]["where"] == cc.NEEDS_WHERE["waiting"]
+    assert cc.cc_render.legacy_item(rows[0])["action"] == line
+    assert cc.cc_render.legacy_item(rows[1])["action"] == "answer in session b0b0b0b0"
