@@ -122,6 +122,51 @@ def test_a_conductor_session_without_a_claim_asks_for_the_prompt_it_was_given(bo
     assert run("ask", "question", "--text", "x") == 2 and len(pa.load()) == 1  # only under the conductor
 
 
+NEW_SID, OLD_SID = "cccc3333-0000-0000-0000-000000000003", "dddd4444-0000-0000-0000-000000000004"
+
+
+@pytest.fixture
+def unclaimed(box, tmp_path, monkeypatch, tracker_env):
+    """CC95: a conductor session the daemon runs: no claim and no ``CC_CONDUCTOR_PROMPT``. Returns a writer of its
+    conductor entry and its job file."""
+    monkeypatch.setenv("CLAUDE_SESSION_ID", NEW_SID)
+    monkeypatch.setenv("CC_CONDUCTOR", "1")
+    job = tmp_path / "job"
+    job.mkdir()
+    monkeypatch.setenv("CLAUDE_JOB_DIR", str(job))
+
+    def write(sid=None, retired=(), job_sid=None, refs=("agents/A1",)):
+        entries = {r: {"ref": r, "name": "cc-agents-A1", "sid": sid, "retired": list(retired)} for r in refs}
+        tracker_env.mkdir(parents=True, exist_ok=True)
+        (tracker_env / "conductor.json").write_text(json.dumps({"sessions": entries}))
+        if job_sid:
+            (job / "state.json").write_text(json.dumps({"name": "cc-agents-A1", "sessionId": job_sid}))
+    return write
+
+
+@pytest.mark.parametrize("entry", [{"retired": [OLD_SID], "job_sid": NEW_SID}, {"sid": NEW_SID},
+                                   {"retired": [NEW_SID]}], ids=["by-name", "by-sid", "by-retired-id"])
+def test_an_unclaimed_conductor_session_without_the_variable_asks_under_its_own_prompt(unclaimed, entry):
+    unclaimed(**entry)
+    assert run("ask", "question", "--text", "dontAsk refused the test runner") == 0
+    (row,) = pa.load()
+    assert (row["prompt"], row["session_id"]) == ("agents/A1", NEW_SID)
+
+
+@pytest.mark.parametrize("entry", [{}, {"job_sid": OLD_SID}, {"job_sid": NEW_SID, "refs": ("agents/A1", "agents/A2")}],
+                         ids=["no-match", "another-sessions-job-file", "two-entries"])
+def test_an_unclaimed_conductor_session_the_conductor_cannot_place_is_refused(unclaimed, entry, capsys):
+    unclaimed(**entry)
+    assert run("ask", "question", "--text", "x") == 2
+    assert "holds no prompt" in capsys.readouterr().err and pa.load() == []
+
+
+def test_a_hand_session_is_never_placed_by_its_name(unclaimed, monkeypatch):
+    unclaimed(job_sid=NEW_SID)
+    monkeypatch.delenv("CC_CONDUCTOR")
+    assert run("ask", "question", "--text", "x") == 2 and pa.load() == []
+
+
 def test_ask_cost_needs_a_cost_and_a_file_must_exist(box, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("CLAUDE_SESSION_ID", LIVE_SID)
     assert run("ask", "cost", "--text", "a paid proof") == 2
