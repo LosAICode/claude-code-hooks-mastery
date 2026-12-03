@@ -537,6 +537,9 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
     items[waiting_at:waiting_at] = [d for d in ordered if d["escalated"]]
     items += [d for d in ordered if not d["escalated"]]
     items += sorted(todos, key=lambda t: -(t["age_s"] or 0))  # oldest first
+    for f in filed_rows(view):  # CC78: one that starts by itself needs no tap
+        if not f["auto"] and f["rel"] not in seen:
+            add("filed", f["ref"], pc._parse_iso(f["at"]), f["rel"], title=f["title"], filed_by=f["filed_by"])
     mem = memory_item(view)
     if mem:  # CC37 Do 5: report only; /cc never edits memory
         items.append(mem)
@@ -593,7 +596,7 @@ def _needs_do(row: dict[str, Any], repo: str) -> str:
     k, it = row["kind"], cc_render.legacy_item(row)
     if k == "verify":
         return cc_render.VERIFY_ACTION
-    if k in ("restart plan", "deploy request", "stale request", "held") or (k == "decision" and not row.get("session")):
+    if k in ("restart plan", "deploy request", "stale request", "held", "filed") or (k == "decision" and not row.get("session")):
         return "cc " + it["action"]
     if k == "blocked" and row.get("rel") and not row.get("session"):
         # pasted into a Claude Code session (README "Start"); `cc run` in a shell would claim it for the shell
@@ -607,6 +610,7 @@ NEEDS_WHERE = {
     "restart plan": "In the /cc terminal: a restart is never pressed on this page.",
     "deploy request": "In the /cc terminal.", "stale request": "In the /cc terminal.",
     "held": "In the /cc terminal: lift the hold.",
+    "filed": "In the /cc terminal: accept, merge or drop it.",
     "blocked": "In a Claude Code session: paste the run line.",
     "waiting": "In its session's terminal.",
     "owner-todo": "By your hands, outside this page.",
@@ -2553,6 +2557,35 @@ def cmd_park(view: View, args: argparse.Namespace) -> int:
 STALE_NOTES = re.compile(r"\b(?:queued|pending|waiting|todo|blocked)\b", re.IGNORECASE)
 
 
+def filed_findings(view: View, prompts: list[pc.Prompt]) -> list[str]:
+    """CC78: what a session's filed prompt lacks (open ones), and each session over ``FILED_CAP`` (open or closed)."""
+    import prompt_conduct as pcd
+    import prompt_plan as pp
+
+    out = []
+    by_sid: dict[str, list[str]] = {}
+    for p in view.prompts:
+        sid = meta_str(p, "filed_by").strip()
+        if sid:
+            by_sid.setdefault(sid, []).append(ref_of(p))
+    for p in prompts:
+        sid = meta_str(p, "filed_by").strip()
+        if not sid or p.status in pc.CLOSED:
+            continue
+        paid = pcd.paid_reason(meta_str(p, "cost"))
+        head = p.path.read_bytes()[:pc.HEAD_BYTES]
+        for bad, what in ((not pcd.section(pp.body_of(p), "Evidence"), "no text under ## Evidence"),
+                          (paid, f"paid ({paid}): a session never files a paid prompt"),
+                          (not pi.issues_of(p.meta), "no issue"),
+                          (not re.search(rb"\n---\r?\n", head[3:]), f"its frontmatter passes {pc.HEAD_BYTES} bytes")):
+            if bad:
+                out.append(f"{ref_of(p)}: filed by {sid[:8]}: {what} ({p.rel})")
+    refs = {ref_of(p) for p in prompts}
+    out += [f"filed by {sid}: {len(got)} prompts, over the cap of {pcd.FILED_CAP} per session ({', '.join(got)})"
+            for sid, got in sorted(by_sid.items()) if len(got) > pcd.FILED_CAP and refs & set(got)]
+    return out
+
+
 def audit_findings(view: View, module: str | None = None) -> list[str]:
     import prompt_deploy as pd
     import prompt_plan as pp
@@ -2585,6 +2618,7 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
         if raw == "deployed" and not pp.proof_row(p)["proof"]:
             out.append(f"{pi.label(p)}: deployed with no proof (no `proof:` line, no live bullet under Done when), "
                        "so `proofs` can't say how to close it")
+    out += filed_findings(view, prompts)
     history = pd.history_for(view.spec)
     for p in prompts:
         if str(p.meta.get("status") or "") not in ("on-main", "deployed", "done") or not p.id:
@@ -3595,6 +3629,12 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
     auto = "ON" if pcd.config(view.spec).get("auto_approve_plans") else "OFF"
     print(f"Asks · {len(rows)} {'open' if args.open else 'in all'}, oldest first · auto-approve plans {auto}")
     print("\n".join(ask_line(r) for r in rows) if rows else "  none")
+    filed = filed_rows(view)  # CC78
+    if filed:
+        print(f"\nFiled for you ({len(filed)})")
+        for f in filed:
+            print(f"  {f['ref']} {fit(f['title'], 70)} · filed by {f['filed_by'][:8]}" + (f" · {f['auto']}" if f["auto"] else ""))
+            print("\n".join(f"      → {x}" for x in filed_commands(f["ref"])))
     return 0
 
 
@@ -3784,8 +3824,132 @@ def conduct_candidates(view: View, umap: dict[str, Any] | None) -> list[dict[str
     by_rel = {p.rel: p for p in view.prompts}
     repo = Path(os.path.expanduser(str(view.spec["repo"])))
     return [{"ref": ref_of(by_rel[row["rel"]]), "path": str(repo / row["rel"]), "needs_owner": open_needs(by_rel[row["rel"]]),
-             "cost": meta_str(by_rel[row["rel"]], "cost")}  # CC68: a paid prompt waits on the owner's Start
+             "cost": meta_str(by_rel[row["rel"]], "cost"),  # CC68: a paid prompt waits on the owner's Start
+             **filed_fields(view, by_rel[row["rel"]])}
             for row in pp.next_prompts(view, umap, True)["start"] if row["rel"] in by_rel]
+
+
+# --- CC78: prompts a session filed ---------------------------------------------------------------------------------
+
+FILED_OPEN = ("pending", "blocked")
+
+
+def filed_fields(view: View, p: pc.Prompt) -> dict[str, Any]:
+    """What ``prompt_conduct.filed_gate`` needs of a filed prompt; {} for one with no ``filed_by``."""
+    import prompt_conduct as pcd
+    import prompt_plan as pp
+
+    by = meta_str(p, "filed_by").strip()
+    if not by:
+        return {}
+    n = sum(meta_str(q, "filed_by").strip() == by for q in view.prompts)
+    return {"filed_by": by, "accepted": "yes" if meta_str(p, "accepted").strip().lower() == "yes" else "no",
+            "filed_over_cap": n > pcd.FILED_CAP, "text": pp.body_of(p)}
+
+
+def filed_rows(view: View) -> list[dict[str, Any]]:
+    """The filed prompts not started and not accepted, oldest first: {ref, rel, title, filed_by, at, evidence, cost,
+    auto} (``auto`` = why it starts without an Accept, "" when it waits)."""
+    import prompt_conduct as pcd
+
+    out = []
+    for p in view.prompts:
+        f = filed_fields(view, p) if p.status in FILED_OPEN else {}
+        if not f or f["accepted"] == "yes":
+            continue
+        ok, why = pcd.filed_gate({**f, "cost": meta_str(p, "cost"), "needs_owner": open_needs(p)})
+        since = _since(p)
+        out.append({"ref": ref_of(p), "rel": p.rel, "title": p.title or p.name, "filed_by": f["filed_by"],
+                    "at": _iso(since) if since is not None else "", "evidence": pcd.section(f["text"], "Evidence"),
+                    "cost": meta_str(p, "cost"), "auto": why if ok else ""})
+    return sorted(out, key=lambda r: (r["at"], r["ref"]))
+
+
+def filed_commands(ref: str) -> list[str]:
+    return [f"cc accept {ref}", f"cc merge {ref} --into <ref2>", f"cc drop {ref}"]
+
+
+def filed_prompt(view: View, ref: str) -> pc.Prompt:
+    """The open filed prompt ``ref``, else ValueError."""
+    try:
+        p = find_prompt(view, ref)
+    except LookupError as e:
+        raise ValueError(str(e)) from None
+    if not meta_str(p, "filed_by").strip():
+        raise ValueError(f"{ref_of(p)} has no filed_by: no session filed it, so there is nothing to accept, drop or merge")
+    if p.status in pc.CLOSED:
+        raise ValueError(f"{ref_of(p)} is {p.status}")
+    return p
+
+
+def filed_set(view: View, p: pc.Prompt, status: str, note: str) -> str:
+    """``set <p> <status> --add-note <note>``, closing its issue when it has one; nothing is deleted."""
+    import io
+
+    argv = ["set", p.rel, status, "--add-note", note, *(["--close"] if pi.issues_of(p.meta) else [])]
+    buf, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+        rc = cmd_set(View(view.cfg, view.now), parse_args(argv))
+    if rc not in (0, 1):  # 1 = written, its issue not closed
+        raise ValueError(" ".join(err.getvalue().split())[:160] or f"set exit {rc}")
+    return f"{ref_of(p)}: {p.status} → {status} ({note})" + (" · its issue was NOT closed" if rc else "")
+
+
+def filed_accept(view: View, ref: str) -> str:
+    """Write ``accepted: yes``, the only key it changes: the next tick may start the prompt."""
+    import io
+
+    p = filed_prompt(view, ref)
+    if meta_str(p, "accepted").strip().lower() == "yes":
+        return f"{ref_of(p)}: already accepted"
+    if pc.write_meta(p.path, {"accepted": "yes"}, expect={"filed_by": (p.meta.get("filed_by"),)}) is None:
+        raise ValueError(f"{p.rel} changed while writing; not accepted")
+    with contextlib.redirect_stdout(io.StringIO()):
+        sha = commit_change(view, [p.module], [p.rel], f"docs(prompts): {ref_of(p)} accepted by the owner", False)
+    return f"{ref_of(p)}: accepted; the next tick may start it" + ("" if sha else " · NOT committed (git refused)")
+
+
+def filed_drop(view: View, ref: str) -> str:
+    return filed_set(view, filed_prompt(view, ref), "skipped", "dropped by the owner")
+
+
+def filed_merge(view: View, ref: str, into: str) -> str:
+    """``ref`` becomes superseded by the open prompt ``into``, whose issue gets one comment with its evidence."""
+    import io
+
+    import prompt_conduct as pcd
+    import prompt_plan as pp
+    import prompt_sync as ps
+
+    p = filed_prompt(view, ref)
+    try:
+        q = find_prompt(view, into)
+    except LookupError as e:
+        raise ValueError(str(e)) from None
+    if q.rel == p.rel:
+        raise ValueError(f"{ref_of(p)} cannot be merged into itself")
+    if q.status in pc.CLOSED:
+        raise ValueError(f"{ref_of(q)} is {q.status}: merge into an open prompt")
+    evidence = " ".join(ps.redact(pcd.section(pp.body_of(p), "Evidence")).split())[:600]
+    line = filed_set(view, p, "superseded", f"superseded by {q.rel}")
+    numbers = pi.issues_of(q.meta)
+    if not numbers:
+        return line + f" · {ref_of(q)} has no issue to tell"
+    with contextlib.redirect_stdout(io.StringIO()):
+        told = post_comment(view, str(numbers[0]), f"{ref_of(p)} ({p.title or p.name}) was merged into this one. "
+                                                   f"Its evidence: {evidence or 'none given'}")
+    return line + (f" · #{numbers[0]} told" if told else f" · #{numbers[0]} NOT told")
+
+
+def cmd_filed(view: View, args: argparse.Namespace) -> int:
+    """CC78: ``accept <ref>``, ``drop <ref>``, ``merge <ref> --into <ref2>``: the owner's answers to a filed prompt."""
+    try:
+        print(filed_merge(view, args.ref, args.into) if args.cmd == "merge" else
+              filed_drop(view, args.ref) if args.cmd == "drop" else filed_accept(view, args.ref))
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    return 0
 
 
 def write_needs_answer(view: View, ref: str, words: str) -> str:
@@ -4161,6 +4325,24 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             set_auto_start(on_)
             c["auto_start"] = on_
 
+        def rescan() -> None:
+            view.prompts = pc.scan(view.cfg)
+            try:
+                umap = view.unit_map()
+            except (OSError, ValueError):
+                umap = None
+            inp["candidates"] = conduct_candidates(view, umap)
+            inp["status"] = {ref_of(p): p.status for p in view.prompts}
+
+        def filed(kind: str, ref: str, into: str | None) -> tuple[bool, str]:  # CC78: what `cc accept|drop|merge` call
+            try:
+                line = (filed_merge(view, ref, str(into)) if kind == "merge" else
+                        filed_drop(view, ref) if kind == "drop" else filed_accept(view, ref))
+            except ValueError as e:
+                return False, f"{kind}: {e}"
+            rescan()
+            return True, f"{kind}: {line}"
+
         def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
             try:
                 r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
@@ -4177,12 +4359,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             if sync["msgs"]:
                 inp["asks"] = pa.load()
             if sst.get("needs_applied_at") != applied:  # CC71: this tick decides on, and shows, the answered prompt
-                view.prompts = pc.scan(view.cfg)
-                try:
-                    umap = view.unit_map()
-                except (OSError, ValueError):
-                    umap = None
-                inp["candidates"] = conduct_candidates(view, umap)
+                rescan()
             inp["cfg"] = c
         dcfg = pdesk.config((view.spec or {}).get("conduct"))
         desk: dict[str, Any] = {"enabled": dcfg["enabled"], "dir": dcfg["dir"], "dry_run": bool(args.dry_run)}
@@ -4200,7 +4377,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                                                answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
                                                resume_on=resume_on, auto_start=auto_start,
                                                stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
-                                               message=lambda sid, t: desk_message(view, inp["agents"], sid, t))
+                                               message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
+                                               filed=filed)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -4729,6 +4907,7 @@ def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
 
 
 ADOPTABLE_CAP = 8
+FILED_EVIDENCE_CAP = 4000  # CC78: characters of a filed prompt's evidence on the board
 
 
 def adoptable_rows(view: View, by_ref: dict[str, pc.Prompt], titles: dict[str, str], started: set[str],
@@ -4822,6 +5001,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
                   for x in inp["candidates"] if x["ref"] in by_ref and x["ref"] not in started][:8],
         "start_applied_at": sst.get("start_applied_at"),
         "adoptable": adoptable[:ADOPTABLE_CAP], "adoptable_total": len(adoptable),  # CC70: Stuck, no session
+        "filed": [{**{k: ps.redact(f[k])[:160] for k in ("ref", "title", "filed_by", "at", "cost", "auto")},  # CC78
+                   "evidence": ps.redact(f["evidence"])[:FILED_EVIDENCE_CAP]} for f in filed_rows(view)],
         "cards": cards + list(hand or []),
         "plans_approved": list(out["state"].get("plans_approved") or []),  # CC77: newest last, at most 20
     }
@@ -4867,6 +5048,7 @@ def calm_words(text: str) -> str:
 
 READY_DO = {"needs owner": "answer its needs_owner (cc set <ref> --needs-owner \"answered: …\"); the conductor starts it",
             "costs credits": "press Start in Start next (it spends credits): the conductor starts it next tick",
+            "filed by a session": "cc accept <ref> (or cc drop <ref>, cc merge <ref> --into an open prompt)",
             "not in `only`": "not in the queue: press Start on it, or open the queue",
             "parked": "Start it again: its own session resumes"}
 
@@ -6513,6 +6695,13 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks = sub.add_parser("asks", help="CC59: the asks background sessions recorded, oldest first")
     aks.add_argument("--open", action="store_true", help="only the unanswered ones")
     aks.add_argument("--json", action="store_true")
+    for name, words in (("accept", "let the conductor start a prompt a session filed"),
+                        ("drop", "set a filed prompt skipped (the file stays)"),
+                        ("merge", "set a filed prompt superseded by an open one")):
+        fl = sub.add_parser(name, help=f"CC78, the owner's answer: {words}")
+        fl.add_argument("ref", help="the filed prompt (module/ID, file name or path)")
+        if name == "merge":
+            fl.add_argument("--into", required=True, help="the open prompt that takes it over")
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
     cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-start", "auto-approve",
@@ -6727,7 +6916,7 @@ def _main(argv: list[str] | None = None) -> int:
 
 # CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
 REFRESHING = ("set", "claim", "run", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "land-sweep",
-              "night-fixes", "tidy")
+              "night-fixes", "tidy", "accept", "drop", "merge")
 
 
 def refreshes(args: argparse.Namespace) -> bool:
@@ -6802,6 +6991,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_ask(view, args)
     if args.cmd == "asks":
         return cmd_asks(view, args)
+    if args.cmd in ("accept", "drop", "merge"):
+        return cmd_filed(view, args)
     if args.cmd == "adopt":
         return cmd_adopt(view, args)
     if args.cmd == "conduct":
