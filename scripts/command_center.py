@@ -590,14 +590,19 @@ def held_counts(view: View, umap: dict[str, Any] | None = None) -> dict[str, int
     return {k: len(v) for k, v in held_refs(view, umap).items()}
 
 
-def _needs_do(row: dict[str, Any], repo: str) -> str:
+def _needs_do(row: dict[str, Any], repo: str, status: str = "") -> str:
     """CC67: the line the owner types for a Needs-you row, as ``cc_render.needs_you_block`` words it; "" when the row is
-    answered elsewhere (in its session, by doing the item)."""
+    answered elsewhere (in its session, by doing the item). CC99: it works when pasted into Claude Code: ``/cc`` (a
+    shell's ``cc`` is the C compiler), one command, and ``set`` with the prompt's own ``status`` (it requires one)."""
     k, it = row["kind"], cc_render.legacy_item(row)
     if k == "verify":
-        return cc_render.VERIFY_ACTION
-    if k in ("restart plan", "deploy request", "stale request", "held", "filed") or (k == "decision" and not row.get("session")):
-        return "cc " + it["action"]
+        return cc_render.VERIFY_ACTION.replace("then python3", "then in a terminal: python3")
+    if k == "decision" and not row.get("session"):
+        return f'/cc set {row["ref"]} {status or row["status"]} --needs-owner "answered: <your words>"'
+    if k == "filed":
+        return f"/cc accept {row['ref']}"
+    if k in ("restart plan", "deploy request", "stale request", "held"):
+        return "/cc " + it["action"]
     if k == "blocked" and row.get("rel") and not row.get("session"):
         # pasted into a Claude Code session (README "Start"); `cc run` in a shell would claim it for the shell
         return cc_render.run_line({"repo": repo}, row["rel"]).strip().removeprefix("→ ")
@@ -628,22 +633,25 @@ def needs_answer_fields(kind: str, text: str, ref: str) -> dict[str, Any]:
 
     urls = [ps.redact(u) for u in ps.links(text)]
     how = ps.answer_where(kind, text, urls)
-    where = ARTIFACT_WHERE if how == "artifact" else NEEDS_WHERE.get(kind, "In the terminal: cc") if how == "elsewhere" else ""
+    where = ARTIFACT_WHERE if how == "artifact" else NEEDS_WHERE.get(kind, "In Claude Code: /cc") if how == "elsewhere" else ""
     return {"answer": how, "where": where, "links": urls, "quick": ps.quick(text) if kind == "decision" else [],
             "id": re.sub(r"[^A-Za-z0-9_-]", "_", ref)[:64]}
 
 
 def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str]], hand_sids: set[str], repo: str,
                 titles: dict[str, str] | None = None,
-                hand_refs: set[str] | None = None) -> tuple[list[dict[str, Any]], int]:
+                hand_refs: set[str] | None = None, statuses: dict[str, str] | None = None,
+                whole: list[tuple[dict[str, Any], str]] | None = None) -> tuple[list[dict[str, Any]], int]:
     """CC67: ``needs_you_rows`` as the page's ``board.needs``: {kind, ref, title, why, at, blocks, held_refs, do}, at
     most ``NEEDS_CAP``, and the uncapped count. A waiting row whose session has a hand card is left out (the card is
     it). ``at`` is the minute the wait began (the rows carry only ``age_s``): the same on every tick, so an unchanged
     board hashes the same. ``held``: {ref lower: the refs it holds back} (``held_refs``); a restart plan holds the
-    prompts it ships."""
+    prompts it ships. CC99: ``statuses``: {ref: its frontmatter status}, for the ``set`` line; ``whole`` gets every
+    row before the cap with its uncut text."""
     import prompt_sync as ps
 
     out = []
+    texts: dict[int, str] = {}
     for r in rows:
         if r["kind"] == "waiting" and any(s.startswith(str(r.get("session") or "-")) for s in hand_sids):
             continue
@@ -656,17 +664,68 @@ def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str
         refs = ([x for x in str(r["ref"]).split(", ") if x] if r["kind"] == "restart plan"
                 else held.get(str(r["ref"]).lower(), []))
         n = int(r.get("n") or 0) if r["kind"] == "restart plan" else len(refs)
+        detail = cc_render.legacy_item({**r, "age_s": None})["detail"]
+        ask = str(r.get("ask") or r.get("reason") or "")
         out.append({"kind": r["kind"], "ref": str(r["ref"]), "title": (titles or {}).get(str(r["ref"]), ""),
                     # no age in the words (a deploy request's "30m ago" changed the hash each tick: a billed sync);
                     # the page shows "waited X" from `at`
-                    "why": ps.redact(cc_render.legacy_item({**r, "age_s": None})["detail"])[:200], "at": at,
+                    "why": ps.redact(detail)[:200], "at": at,
                     "blocks": n,
-                    "held_refs": refs[:HELD_REFS_CAP], "do": ps.redact(_needs_do(r, repo)),
-                    **needs_answer_fields(r["kind"], str(r.get("ask") or r.get("reason") or ""), str(r["ref"]))})
+                    "held_refs": refs[:HELD_REFS_CAP], "do": ps.redact(_needs_do(r, repo, (statuses or {}).get(str(r["ref"]), ""))),
+                    **needs_answer_fields(r["kind"], ask, str(r["ref"]))})
+        texts[id(out[-1])] = ask or detail
     # the page's rank before the cap: most held back first, then the oldest wait, an unknown wait last; sorted() is
     # stable, so ties keep needs_you_rows' order and an unchanged board hashes the same
     out = sorted(out, key=lambda i: (-i["blocks"], i["at"] == "", i["at"]))
+    if whole is not None:
+        whole += [(i, texts[id(i)]) for i in out]
     return out[:NEEDS_CAP], len(out)
+
+
+QUESTION_KINDS = ("decision", "blocked", "owner-todo")
+
+
+def needs_all_block(whole: list[tuple[dict[str, Any], str]], extra: list[dict[str, Any]], view: View,
+                    ready_refs: set[str]) -> list[dict[str, Any]]:
+    """CC99: every Needs-you row, uncapped, as many as ``board.needs_total``: the board's row with its whole redacted
+    ``text`` (for ``why``) and its ``parts`` (``prompt_sync.question_parts``; [] when it asks no question). ``extra``:
+    the rows ``mark_ready`` and the failed deploy added. A ready row whose prompt has its own row too is ``dup``
+    (``mark_ready`` looks only at the rows under the cap, and ``needs_total`` counts both)."""
+    import prompt_sync as ps
+
+    by_ref = {ref_of(p).lower(): p for p in view.prompts}
+    own = {i["ref"].lower() for i, _ in whole}
+    out = []
+    for it, text, added in [(i, i["why"], True) for i in extra] + [(i, t, False) for i, t in whole]:
+        ref = it["ref"].lower()
+        kind = it["kind"] if it["kind"] in QUESTION_KINDS else ""
+        if it["kind"] == "ready" and it["why"].startswith("needs owner") and ref in by_ref:
+            kind, text = "decision", open_needs(by_ref[ref])
+        text = ps.redact(text)
+        row = {**{k: v for k, v in it.items() if k != "why"}, "text": text,
+               "parts": ps.question_parts(kind, text) if kind else []}
+        if ref in ready_refs:
+            row["ready"] = True
+        if added and ref in own:
+            row["dup"] = True
+        out.append(row)
+    return out
+
+
+DONE_RECENT_S = 7 * 86400
+
+
+def done_recent(view: View) -> list[dict[str, Any]]:
+    """CC99: the prompts set ``done`` in the last 7 days (by ``updated``), newest first; ``commit`` is the last one."""
+    import prompt_sync as ps
+
+    rows = []
+    for p in view.prompts:
+        at = pc._parse_iso(p.meta.get("updated")) if p.status == "done" else None
+        if at is not None and view.now - at <= DONE_RECENT_S:
+            rows.append((at, {"ref": ref_of(p), "title": ps.redact(p.title or p.name), "at": meta_str(p, "updated"),
+                              "commit": commit_cell(p).split(", ")[-1].strip()[:40]}))
+    return [r for _, r in sorted(rows, key=lambda x: -x[0])]
 
 
 def needs_you(view: View, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -1246,7 +1305,7 @@ def deploy_needs_row(ld: dict[str, Any] | None) -> dict[str, Any] | None:
     if "memory" in str(ld.get("reason") or ""):
         why += " Close idle sessions to free memory before the next window."
     return {"kind": "deploy", "ref": f"deploy {ld.get('id') or ''}".strip(), "title": "The last deploy stopped",
-            "why": why[:200], "at": "", "blocks": 0, "held_refs": [], "do": "cc deploy-ready", "answer": "elsewhere",
+            "why": why[:200], "at": "", "blocks": 0, "held_refs": [], "do": "/cc deploy-ready", "answer": "elsewhere",
             "where": NEEDS_WHERE["deploy"], "links": [], "quick": [], "id": "deploy"}
 
 
@@ -3952,20 +4011,29 @@ def cmd_filed(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
-def write_needs_answer(view: View, ref: str, words: str) -> str:
+def write_needs_answer(view: View, ref: str, words: str | dict[Any, str]) -> str:
     """CC71: ``set <ref> <its status> --needs-owner "answered: <words>"`` for a decision answered on the page; a live
     holder is written over with ``--force`` (the answer lands in its inbox). Refused (ValueError): a closed prompt, or
     one that asks the owner nothing. The words are the owner's own from the page; no quote check is involved (a needs
-    answer is not an owner OK for a restart, CC42 is unchanged)."""
+    answer is not an owner OK for a restart, CC42 is unchanged). CC99: ``words`` may be ``{part number: words}``: the
+    parts it does not name stay open with their numbers, and ``answered: …`` is written when none is left. Each answer
+    also goes into the notes, up to ``NEEDS_TEXT_CAP`` characters. An unknown part or an empty answer is refused."""
     import io
+
+    import prompt_sync as ps
 
     p = find_prompt(view, ref)
     if p.status in pc.CLOSED:
         raise ValueError(f"{ref_of(p)} is {p.status}")
     if not meta_str(p, "needs_owner").strip():
         raise ValueError(f"{ref_of(p)} asks the owner nothing now")
+    if isinstance(words, dict):
+        words, note = part_answers(p, words)
+    else:
+        note = f'owner answered "{fit(meta_str(p, "needs_owner"), 80)}": ' + ps.needs_words(
+            re.sub(r"^answered:\s*", "", words))
     holder = pc.live_holder(p.meta, view.live, own_sid())
-    argv = ["set", p.rel, p.status, "--needs-owner", words,
+    argv = ["set", p.rel, p.status, f"--needs-owner={words}", f"--notes={note}",
             *(["--force", "owner answered on the Approval Desk"] if holder else [])]
     buf, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
@@ -3973,6 +4041,32 @@ def write_needs_answer(view: View, ref: str, words: str) -> str:
     if rc not in (0, 1):  # 1 = written, a comment not posted
         raise ValueError(" ".join(err.getvalue().split())[:160] or f"set exit {rc}")
     return f"{ref_of(p)}: needs_owner {words[:80]}" + (f" (holder {holder[:8]} told)" if holder else "")
+
+
+def part_answers(p: pc.Prompt, words: dict[Any, str]) -> tuple[str, str]:
+    """CC99: (the new ``needs_owner``, the note) once the owner answered the parts ``words`` names."""
+    import prompt_sync as ps
+
+    ask = open_needs(p)
+    lead, parts = ps.split_parts(ask)
+    numbered = bool(parts)
+    if not numbered:
+        lead, parts = "", [(1, lead)] if lead else []
+    try:
+        got = {int(n): ps.needs_words(w) for n, w in words.items()}
+    except (TypeError, ValueError):
+        raise ValueError(f"{ref_of(p)}: an answer names a part by its number") from None
+    unknown = sorted(set(got) - {n for n, _ in parts})
+    if unknown or not got or not all(got.values()):
+        raise ValueError(f"{ref_of(p)} has no open part {unknown[0]}" if unknown else f"{ref_of(p)}: an answer is empty")
+    mark = (lambda n: f"({n}) ") if numbered else (lambda n: "")
+    note = "; ".join(f'owner answered {mark(n)}"{fit(t, 80)}": {got[n]}' for n, t in parts if n in got)
+    left = [(n, t) for n, t in parts if n not in got]
+    if left:
+        return f"{lead} ".lstrip() + "; ".join(f"({n}) {t}" for n, t in left), note
+    earlier = numbered and [n for n, _ in parts] != list(range(1, len(parts) + 1))
+    return ("answered: " + "; ".join(mark(n) + got[n] for n, _ in parts)
+            + (" (the parts answered earlier are in the notes)" if earlier else "")), note
 
 
 def git_worktrees(repo: str | Path) -> list[dict[str, Any]]:
@@ -4413,7 +4507,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
         hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
         writing = dcfg["enabled"] and not args.dry_run
-        built = sync_board(view, c, scfg, sst, inp, out, on, hand, live, bg) if syncing or writing else None
+        beside: dict[str, Any] = {}
+        built = sync_board(view, c, scfg, sst, inp, out, on, hand, live, bg, beside) if syncing or writing else None
         if syncing:
             errors += conduct_sync(view, c, scfg, sst, inp, out, on, bool(args.dry_run), sync, hand, live, bg, built)
         if writing and built:  # CC72: last, every tick that got its inputs, sync on or off
@@ -4423,10 +4518,17 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 sessions = sessions_block(view, inp["agents"], out["state"], live, bg)
             except Exception as e:  # noqa: BLE001 - one part never stops the board
                 desk["part_errors"].append(f"sessions unreadable ({type(e).__name__})")
+            blocks: dict[str, Any] = {"needs_all": None, "done_recent": None}
+            for k, f in (("needs_all", lambda: needs_all_block(beside["whole"], beside["extra"], view, beside["ready_refs"])),
+                         ("done_recent", lambda: done_recent(view))):  # CC99: beside the board too
+                try:
+                    blocks[k] = f()
+                except Exception as e:  # noqa: BLE001 - one part never stops the board
+                    desk["part_errors"].append(f"{k} unreadable ({type(e).__name__})")
             try:
                 pdesk.write_board(dcfg["dir"], pdesk.doc(
                     view.now, built[0], extras, pdesk.load_results(dcfg["dir"]),
-                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions))
+                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions, **blocks))
                 desk["written_at"] = view.now
             except OSError as e:
                 errors.append(f"desk: board.json not written: {type(e).__name__}")
@@ -4938,11 +5040,12 @@ def adoptable_rows(view: View, by_ref: dict[str, pc.Prompt], titles: dict[str, s
 
 def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],
                out: dict[str, Any], on: bool, hand: list[dict[str, Any]] | None = None,
-               live: dict[str, dict[str, Any]] | None = None, background: dict[str, str] | None = None
-               ) -> tuple[dict[str, Any], list[str]]:
+               live: dict[str, dict[str, Any]] | None = None, background: dict[str, str] | None = None,
+               beside: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
     """CC61: the approval page's board (strip + cards) and the screenshots still to upload. CC63: the hand-session
     cards go after the ask cards. CC69: Working now lists every live session (``working_rows``); ``conduct.working``
-    and ``conduct.waiting`` still count only the conductor's (they feed the cap)."""
+    and ``conduct.waiting`` still count only the conductor's (they feed the cap). CC99: ``beside`` gets what
+    ``needs_all_block`` needs (``whole``, ``extra``, ``ready_refs``); the board itself is the same with or without."""
     import prompt_asks as pa
     import prompt_sync as ps
     import usage_cache as uc
@@ -5015,12 +5118,14 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     for card in board["cards"]:
         refs = held.get(str(card.get("ref") or "").lower(), []) if card.get("ref") else []
         card["blocks"], card["held_refs"] = len(refs), refs[:HELD_REFS_CAP]
+    statuses = {r: str(p.status or "") for r, p in by_ref.items()}
+    whole: list[tuple[dict[str, Any], str]] = []
     board["needs"], board["needs_total"] = needs_items(
         needs_you_rows(view), view.now, held, {str(h.get("sid") or "") for h in hand or []}
         | set(background),  # CC69: a turn end that waits on its own background work asks the owner nothing
         str((view.spec or {}).get("repo") or "."), titles,
-        {str(h["ref"]).lower() for h in hand or [] if h.get("ref")})
-    mark_ready(board, out, held, titles)
+        {str(h["ref"]).lower() for h in hand or [] if h.get("ref")}, statuses, whole)
+    extra = mark_ready(board, out, held, titles, statuses)
     import prompt_run as prun  # CC71: the strip's proofs owed and last deploy, and a failed deploy leads Needs you
 
     try:
@@ -5034,6 +5139,9 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     if row:
         board["needs"] = [row, *board["needs"]][:NEEDS_CAP]
         board["needs_total"] += 1
+        extra = [row, *extra]
+    if beside is not None:
+        beside.update(whole=whole, extra=extra, ready_refs={w["ref"].lower() for w in board["ready_waits"]})
     return ps.fit(board), uploads
 
 
@@ -5046,17 +5154,19 @@ def calm_words(text: str) -> str:
     return re.sub(r"Memory is under pressure \([^)]*\)", "Memory is under pressure", text)
 
 
-READY_DO = {"needs owner": "answer its needs_owner (cc set <ref> --needs-owner \"answered: …\"); the conductor starts it",
+READY_DO = {"needs owner": "/cc set <ref> <status> --needs-owner \"answered: <your words>\"",
             "costs credits": "press Start in Start next (it spends credits): the conductor starts it next tick",
-            "filed by a session": "cc accept <ref> (or cc drop <ref>, cc merge <ref> --into an open prompt)",
+            "filed by a session": "/cc accept <ref>",
             "not in `only`": "not in the queue: press Start on it, or open the queue",
             "parked": "Start it again: its own session resumes"}
 
 
-def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[str]], titles: dict[str, str]) -> None:
+def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[str]], titles: dict[str, str],
+               statuses: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """CC68 (owner 11-28: "I don't create bottlenecks"): every prompt the conductor would start now but for the owner
     (``out["ready_waits"]``) and every conductor session's plan card is ``ready``. A ready prompt with no card or
-    Needs-you row gets a row of kind ``ready``. Ready rows go first, before the cap; ``ready_total`` counts them."""
+    Needs-you row gets a row of kind ``ready``. Ready rows go first, before the cap; ``ready_total`` counts them.
+    Returns the rows it added (CC99)."""
     import prompt_sync as ps
 
     waits = list(out.get("ready_waits") or [])
@@ -5081,7 +5191,8 @@ def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[
         why = ps.redact(w["why"])[:200]
         extra.append({"kind": "ready", "ref": w["ref"], "title": titles.get(w["ref"], ""), "why": why, "at": "",
                       "blocks": len(hr), "held_refs": hr[:HELD_REFS_CAP],
-                      "do": next((d for k, d in READY_DO.items() if why.startswith(k)), "").replace("<ref>", w["ref"]),
+                      "do": next((d for k, d in READY_DO.items() if why.startswith(k)), "")
+                      .replace("<ref>", w["ref"]).replace("<status>", (statuses or {}).get(w["ref"]) or "pending"),
                       "ready": True, **needs_answer_fields("ready", why, w["ref"])})
         ready.add(w["ref"].lower())
     if extra:
@@ -5091,6 +5202,7 @@ def mark_ready(board: dict[str, Any], out: dict[str, Any], held: dict[str, list[
     else:
         board["needs"] = sorted(board["needs"], key=lambda i: not i.get("ready"))
     board["ready_total"] = len(ready)
+    return extra
 
 
 def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[str, Any], inp: dict[str, Any],

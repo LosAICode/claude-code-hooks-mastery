@@ -1780,7 +1780,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   NeuroGenServer's `var/` is the web units' writable data dir, and git ignores it.
 - **`board.json`, out.** Every tick that got its inputs writes it last, with the Artifact sync on or off. A tick that
   exits early writes nothing: another tick holds the lock, or `claude agents` failed. The page shows the board's age.
-  Shape: `{v: 1, written_at, conductor, sessions, board, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  Shape: `{v: 1, written_at, conductor, sessions, board, needs_all, done_recent, modules, proofs_owed, last_deploy, deploy_ready, results}`.
   - `conductor` (CC84) is the page's top line: `{enabled, auto_start, auto_approve_plans, cap_mode, cap, working,
     cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
     sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
@@ -1797,6 +1797,20 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
       the Artifact. `board.working` is unchanged.
     - The file stays under 700 KB: `last_text` (600 characters, its end) is shortened first, then `why` and `title`.
       Rows are left out only past 200 (`rows_cut` says how many; `counts` stay true). A failed block is `null`.
+  - `needs_all` (CC99) is every Needs-you row, as many as `board.needs_total`: the board's row with `text` (whole,
+    redacted) in place of `why`, and `parts: [{n, text, how, quick, recommend}]`. `parts` is `[]` when the row asks no question.
+    - `prompt_sync.question_parts` splits a `needs_owner` text at `(1)`, `(2)` …, at its start or after punctuation, numbers
+      rising. Any other text is one part. `how` is `here`, `hands` or `artifact`, by `answer_where`'s rules for that part.
+      `recommend` is the answer after `Suggest:`, up to " (" or ";"; it is never invented.
+    - `dup: true` marks a ready row whose prompt has its own row too: draw one of them.
+    - `write_needs_answer(view, ref, {n: words})` answers parts. The others stay open with their numbers. Each answer
+      goes into the notes, up to 1000 characters. `answered: …` is written when no part is left.
+  - `done_recent` (CC99) is the prompts set `done` in the last 7 days by `updated`, newest first: `{ref, title, at, commit}`.
+  - Both are beside `board`, like `sessions`, and a failed one is `null`. If the file is still over 700 KB after `sessions` is
+    shortened, the oldest `done_recent` rows go first (`done_recent_cut`), then `needs_all` texts are shortened (`cut`
+    characters each).
+  - Every command on the board is `/cc …`, pasted into Claude Code (CC99: in a shell `cc` is the C compiler), and a `set`
+    line carries the prompt's status.
   - `board` is the same board the Artifact gets (`sync_board`, built once per tick).
   - `modules` is `project_summaries`, the `cc status` lines.
   - `proofs_owed` is `proofs_owed()`, which reads `owed_rows`.
@@ -1855,7 +1869,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
   nothing and takes nothing in.
 
-Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), `tests/test_desk_stop_message.py` (CC89), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
 
 ## Auto-approve plans (CC77, 2026-11-29)
