@@ -289,12 +289,32 @@ def conductor(board: dict[str, Any], auto_start: bool, stops: list[str]) -> dict
 
 
 def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], results: list[dict[str, Any]],
-        conductor: dict[str, Any] | None = None, sessions: dict[str, Any] | None = None) -> dict[str, Any]:
+        conductor: dict[str, Any] | None = None, sessions: dict[str, Any] | None = None,
+        needs_all: list[dict[str, Any]] | None = None, done_recent: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The ``board.json`` document. CC87: ``sessions`` is beside ``board``, not in it: it moves every turn, and
-    ``board`` is hashed for the billed sync."""
-    return fit_sessions({"v": 1, "written_at": _iso(now), "conductor": conductor, "sessions": sessions, "board": board,
-                         **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready")},
-                         "results": results[-RESULTS_CAP:]})
+    ``board`` is hashed for the billed sync. CC99: so are ``needs_all`` and ``done_recent``."""
+    return fit_questions(fit_sessions({
+        "v": 1, "written_at": _iso(now), "conductor": conductor, "sessions": sessions, "board": board,
+        "needs_all": needs_all, "done_recent": done_recent,
+        **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready")},
+        "results": results[-RESULTS_CAP:]}))
+
+
+def fit_questions(doc: dict[str, Any]) -> dict[str, Any]:
+    """CC99: still over ``FILE_MAX`` after ``fit_sessions``: leave out the oldest ``done_recent`` rows
+    (``done_recent_cut`` says how many), then shorten each ``needs_all`` text (``cut``: the characters it lost)."""
+    done, rows = doc.get("done_recent") or [], doc.get("needs_all") or []
+    keep = len(done)
+    while keep and _size(doc) >= FILE_MAX:
+        keep //= 2
+        doc = {**doc, "done_recent": done[:keep], "done_recent_cut": len(done) - keep}
+    cap = 8000
+    while rows and cap >= 250 and _size(doc) >= FILE_MAX:
+        cap //= 2
+        doc = {**doc, "needs_all": [
+            {**r, "text": r["text"][:cap], "cut": len(r["text"]) - cap,
+             "parts": [{**p, "text": p["text"][:cap]} for p in r["parts"]]} if len(r["text"]) > cap else r for r in rows]}
+    return doc
 
 
 def _size(doc: Any) -> int:
