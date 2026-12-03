@@ -493,13 +493,15 @@ def needs_you_rows(view: View, rows: list[dict[str, Any]] | None = None) -> list
         add("stale request", str(r.get("prompt")), pc._parse_iso(r.get("ts")), id=r["id"], stale=r["stale"],
             verify=r.get("verify"), proof_cost=r.get("proof_cost"))
     waiting_at = len(items)
+    current: set[str] | None = None
     for r in rows:
         if r["state"] != "WAITING ON YOU":
             continue
         q = r["prompt"]
         ref = f"{q['module']}/{q['id'] or q['rel'].rsplit('/', 1)[-1]}" if q else "(no prompt)"
+        current = current_conductor_sids() if current is None else current
         add("waiting", ref, view.now - r["age_s"], q["rel"] if q else None, session=r["sid8"],
-            waiting_on=r.get("waiting_on"), last_tool=r.get("last_tool"))
+            waiting_on=r.get("waiting_on"), last_tool=r.get("last_tool"), attach=attach_line(view, r["sid8"], current))
     open_ps = [p for p in view.prompts if p.status not in pc.CLOSED]
     seen: set[str] = set()
     for p in open_ps:
@@ -585,6 +587,27 @@ def held_refs(view: View, umap: dict[str, Any] | None = None) -> dict[str, list[
     return out
 
 
+def current_conductor_sids() -> set[str]:
+    """The conductor's sessions by their current ids (``conductor_sids`` adds the retired ones)."""
+    import prompt_conduct as pcd
+
+    return {str(e.get("sid")) for e in pcd.load_state()["sessions"].values() if e.get("sid")}
+
+
+def attach_line(view: View, sid8: str, current: set[str] | None = None) -> str:
+    """Owner 12-03: the one line that opens a conductor session waiting on the owner in an SSH terminal
+    (``claude attach``, from the conductor's folder: ``--bg`` trusts that exact folder only); "" for any other session,
+    which ``claude attach`` cannot reach, and for a retired id (its session goes on under a new one). ``current``: the
+    conductor's current sids (read from its state when None)."""
+    import prompt_conduct as pcd
+
+    sid8 = str(sid8 or "")
+    current = current_conductor_sids() if current is None else current
+    if not sid8 or not any(s.startswith(sid8) for s in current):
+        return ""
+    return f"cd {shlex.quote(str(pcd.config(view.spec)['cwd']))} && claude attach {shlex.quote(sid8)}"
+
+
 def held_counts(view: View, umap: dict[str, Any] | None = None) -> dict[str, int]:
     """``held_refs`` as counts: {ref: how many prompts it holds back}."""
     return {k: len(v) for k, v in held_refs(view, umap).items()}
@@ -595,6 +618,8 @@ def _needs_do(row: dict[str, Any], repo: str, status: str = "") -> str:
     answered elsewhere (in its session, by doing the item). CC99: it works when pasted into Claude Code: ``/cc`` (a
     shell's ``cc`` is the C compiler), one command, and ``set`` with the prompt's own ``status`` (it requires one)."""
     k, it = row["kind"], cc_render.legacy_item(row)
+    if k == "waiting":
+        return str(row.get("attach") or "")
     if k == "verify":
         return cc_render.VERIFY_ACTION.replace("then python3", "then in a terminal: python3")
     if k == "decision" and not row.get("session"):
@@ -618,6 +643,7 @@ NEEDS_WHERE = {
     "filed": "In the /cc terminal: accept, merge or drop it.",
     "blocked": "In a Claude Code session: paste the run line.",
     "waiting": "In its session's terminal.",
+    "waiting attach": "In an SSH terminal: paste the line, answer it, then ← to leave (it keeps running).",
     "owner-todo": "By your hands, outside this page.",
     "memory": "In a terminal: trim MEMORY.md.",
     "deploy": "In the terminal, or wait for the next deploy window.",
@@ -673,6 +699,8 @@ def needs_items(rows: list[dict[str, Any]], now: float, held: dict[str, list[str
                     "blocks": n,
                     "held_refs": refs[:HELD_REFS_CAP], "do": ps.redact(_needs_do(r, repo, (statuses or {}).get(str(r["ref"]), ""))),
                     **needs_answer_fields(r["kind"], ask, str(r["ref"]))})
+        if r["kind"] == "waiting" and r.get("attach"):
+            out[-1]["where"] = NEEDS_WHERE["waiting attach"]
         texts[id(out[-1])] = ask or detail
     # the page's rank before the cap: most held back first, then the oldest wait, an unknown wait last; sorted() is
     # stable, so ties keep needs_you_rows' order and an unchanged board hashes the same

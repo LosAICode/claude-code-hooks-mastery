@@ -289,7 +289,8 @@ def legacy_item(row: dict[str, Any]) -> dict[str, Any]:
         detail = f"{row['id']} · {row['stale']} · {CC.request_facts(row)}"
         action = f'requests --close {row["id"]} --owner "<your words>"'
     elif k == "waiting":
-        detail, action = f"{row['session']} · {_waiting_what(row)}", f"answer in session {row['session']}"
+        detail = f"{row['session']} · {_waiting_what(row)}"
+        action = row.get("attach") or f"answer in session {row['session']}"  # owner 12-03: the line that opens it
     elif k == "held":
         detail, action = f'held by the owner ("{row["quote"]}")', f'unhold {row["ref"]} --owner "<your words>"'
     elif k == "blocked":
