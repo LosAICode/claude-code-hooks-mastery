@@ -262,7 +262,7 @@ def hand_cards(sessions: list[dict[str, Any]], live: dict[str, dict[str, Any]], 
                     "text": text[-cfg["text_cap"]:] if cut else text, "truncated": cut, "running": run is not None,
                     "tty": (run or {}).get("tty") or None, "cwd": cwd,
                     "resume": None if run is not None else f"/resume {sid}",
-                    "adopt": None if run is not None else f"cc adopt {sid[:8]}", "_by_path": by_path})  # CC65
+                    "adopt": None if run is not None else f"/cc adopt {sid[:8]}", "_by_path": by_path})  # CC65
     named = {c["ref"].lower() for c in out if c["ref"] and not c["_by_path"]}
     one, seen = [], set()
     for c in sorted(out, key=lambda c: (ORDER[c["wait"]], _epoch(c["at"]))):
@@ -290,7 +290,7 @@ def session_ref(s: dict[str, Any], refs: dict[str, tuple[str, str]] | None,
 _LINK = re.compile(r"https://[^\s<>\"'`]+")
 _HANDS = re.compile(r"with !|\btyped? (?:it |them )?(?:with |into )|into the vault|in the vault", re.IGNORECASE)
 LINKS_CAP = 3
-NEEDS_TEXT_CAP = 300  # an answer's words in the frontmatter
+NEEDS_TEXT_CAP = 1000  # CC99: an answer's words (300 cut them)
 
 
 def links(text: str) -> list[str]:
@@ -316,6 +316,41 @@ def answer_where(kind: str, text: str, urls: list[str]) -> str:
     if kind != "decision" or _HANDS.search(str(text or "")):
         return "elsewhere"
     return "here"
+
+
+# CC99: "(1) " at the text's start or after punctuation; "item (2) of the plan" and "M13(1)" are words, not parts
+_PART = re.compile(r"(?:^|(?<=[:;,.?!)—])\s+(?:(?:and|or)\s+)?)\((\d{1,2})\)\s+")
+_SUGGEST = re.compile(r"\bSuggest:\s*(.+?)(?=\s\(|;|$)")
+
+
+def split_parts(text: str) -> tuple[str, list[tuple[int, str]]]:
+    """CC99: a ``needs_owner`` text as (the words before the first part, [(number, text)]). Numbers must rise but may
+    start anywhere, so a text with answered parts taken out still splits. ([], whole text as lead) without numbers."""
+    text = " ".join(str(text or "").split())
+    marks: list[re.Match[str]] = []
+    for m in _PART.finditer(text):
+        if not marks or int(m.group(1)) > int(marks[-1].group(1)):
+            marks.append(m)
+    if not marks:
+        return text, []
+    ends = [m.start() for m in marks[1:]] + [len(text)]
+    return text[:marks[0].start()], [(int(m.group(1)), text[m.end():e].strip(" ;,")) for m, e in zip(marks, ends)]
+
+
+def question_parts(kind: str, text: str) -> list[dict[str, Any]]:
+    """CC99: each question in ``text``: ``{n, text, how, quick, recommend}``. ``how`` is ``answer_where`` for the part
+    with the lead before it: here, artifact, or hands (its "elsewhere"). ``recommend`` is what the text itself says
+    after ``Suggest:``, "" when it says nothing. A text without numbers is part 1; an empty one has no parts."""
+    lead, parts = split_parts(text)
+    if not parts:
+        lead, parts = "", [(1, lead)] if lead else []
+    out = []
+    for n, t in parts:
+        whole = f"{lead} {t}".strip()
+        how, rec = answer_where(kind, whole, links(whole)), _SUGGEST.search(t)
+        out.append({"n": n, "text": t, "how": "hands" if how == "elsewhere" else how, "quick": quick(t),
+                    "recommend": rec.group(1).strip(" .,") if rec else ""})
+    return out
 
 
 def needs_words(text: Any) -> str:

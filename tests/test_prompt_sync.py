@@ -431,7 +431,7 @@ def test_a_gone_process_also_gets_the_adopt_line_and_a_running_one_does_not():
     """CC65: beside /resume, the line that hands it to the conductor instead (it goes on in the background)."""
     sid = "abcd1234-0000-0000-0000-000000000002"
     (c,) = hands([hand(sid)])
-    assert c["adopt"] == "cc adopt abcd1234"
+    assert c["adopt"] == "/cc adopt abcd1234"
     (c,) = hands([hand(sid)], {sid: {"tty": "pts/5", "name": "x"}})
     assert c["adopt"] is None
 
@@ -733,9 +733,9 @@ def test_needs_carries_kind_ref_title_why_at_blocks_and_the_line_to_type():
     by = {i["kind"]: i for i in items}
     assert all(set(i) == {"kind", "ref", "title", "why", "at", "blocks", "held_refs", "do", "answer", "where", "links", "quick", "id"} for i in items)
     plan, held, blocked = by["restart plan"], by["held"], by["blocked"]
-    assert plan["blocks"] == 2 and plan["held_refs"] == ["ops/CC90", "crm/CRM3"] and plan["do"] == 'cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
+    assert plan["blocks"] == 2 and plan["held_refs"] == ["ops/CC90", "crm/CRM3"] and plan["do"] == '/cc deploy-run --owner-ok "<your words>"' and "web x3" in plan["why"]
     assert plan["at"] == iso((T - 3600) // 60 * 60)
-    assert held["title"] == "Held one" and held["blocks"] == 2 and held["held_refs"] == ["ops/CC95", "ops/CC96"] and held["do"] == 'cc unhold ops/CC91 --owner "<your words>"'
+    assert held["title"] == "Held one" and held["blocks"] == 2 and held["held_refs"] == ["ops/CC95", "ops/CC96"] and held["do"] == '/cc unhold ops/CC91 --owner "<your words>"'
     assert "not yet" in held["why"] and held["at"] == iso((T - 7200) // 60 * 60)
     assert blocked["blocks"] == 1 and blocked["why"] == "which provider?"
     assert blocked["do"] == "run /opt/h/docs/Prompts/ops/Ops-CC92-X.md"  # pasted into a Claude Code session
@@ -1093,7 +1093,7 @@ def test_a_needs_row_says_where_it_is_answered_with_links_and_quick_replies():
     assert by["funnels/WB5"]["answer"] == "here" and by["funnels/WB5"]["quick"] == ["yes", "not now"]
     assert by["funnels/WB5"]["id"] == "funnels_WB5"
     assert by["ops/CC91"]["answer"] == "elsewhere" and by["ops/CC91"]["where"]
-    assert by["ops/CC91"]["do"] == 'cc unhold ops/CC91 --owner "<your words>"'  # the copy line is kept
+    assert by["ops/CC91"]["do"] == '/cc unhold ops/CC91 --owner "<your words>"'  # the copy line is kept
 
 
 def test_last_deploy_words_name_where_it_stopped_and_why():
@@ -1116,7 +1116,7 @@ def test_a_failed_last_deploy_is_a_needs_row_at_the_top_and_an_ok_one_is_not():
     failed = {"id": "d1", "ok": False, "line": "last deploy stopped at celery-beat: memory 1404 MB < 1500",
               "restarted": ["web", "celery"], "stopped": "celery-beat", "reason": "memory 1404 MB < 1500"}
     row = cc.deploy_needs_row(failed)
-    assert row["kind"] == "deploy" and row["answer"] == "elsewhere" and row["do"] == "cc deploy-ready"
+    assert row["kind"] == "deploy" and row["answer"] == "elsewhere" and row["do"] == "/cc deploy-ready"
     assert "celery-beat" in row["why"] and "web, celery" in row["why"] and row["at"] == ""
     assert cc.deploy_needs_row({**failed, "ok": True}) is None and cc.deploy_needs_row(None) is None
 

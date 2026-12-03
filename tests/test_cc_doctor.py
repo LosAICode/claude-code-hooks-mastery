@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -551,3 +552,121 @@ def test_no_hand_session_outside_tmux_passes():
     tree = {k: v for k, v in TREE.items() if k != 13}
     (c,) = cd.check_hand_sessions(tree, which=lambda n: None)
     assert (c.status, c.name) == ("PASS", "hand sessions")
+
+
+# CC98 (#1507): earlyoom, the server's last line against running out of memory
+@pytest.mark.parametrize("which, active, status, fix", [
+    ("/usr/bin/earlyoom", (0, "active\n", ""), "PASS", ""),
+    ("/usr/bin/earlyoom", (3, "inactive\n", ""), "WARN", "systemctl enable --now earlyoom"),
+    ("/usr/bin/earlyoom", (127, "", "systemctl: not found"), "WARN", "systemctl enable --now earlyoom"),
+    (None, (4, "inactive\n", ""), "OFF", ""),
+])
+def test_earlyoom_line(which, active, status, fix):
+    (c,) = cd.check_earlyoom(which=lambda n: which, run=lambda cmd, **k: active)
+    assert (c.section, c.name, c.status, c.fix) == ("Server", "earlyoom", status, fix)
+
+
+# CC94 (#1503): the conductor sessions' hooks run ---------------------------------------------------------------------
+
+T0 = 1796262361.0  # the session's last start (the conductor's `stage_at`)
+SID = "7c4c40c4-0000-4000-8000-000000000001"
+TRANSCRIPTS, TRACKED = "hooks: conductor transcripts", "hooks: conductor tracker files"
+
+
+def _hook_row(code, after=5.0, stderr="Failed with non-blocking status code: /bin/sh: line 1: uv: command not found"):
+    at = datetime.fromtimestamp(T0 + after, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return {"type": "attachment", "timestamp": at,
+            "attachment": {"type": "hook_non_blocking_error", "exitCode": code, "stderr": stderr}}
+
+
+def _transcript(tmp_path, folder, sid, rows):
+    path = tmp_path / "home" / ".claude" / "projects" / folder / f"{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def _hooks(tmp_path, rows, tracked=True, agent=None, rc=0, sessions=None):
+    """The checks by name, for conductor session ``SID`` with ``rows`` as its transcript; no ``claude`` runs."""
+    _transcript(tmp_path, "-opt-x", SID, rows)
+    tracker = tmp_path / "tracker"
+    tracker.mkdir()
+    if sessions is None:
+        sessions = {"ops/CC93": {"sid": SID, "stage_at": T0}}
+    (tracker / "conductor.json").write_text(json.dumps({"sessions": sessions}))
+    if tracked:
+        (tracker / f"{SID}.json").write_text(json.dumps({"session_id": SID}))
+    agents = [{"sessionId": SID, "pid": 5, "startedAt": T0 * 1000, **(agent or {})}]
+    calls = []
+
+    def run(cmd, cwd=None, timeout=60):
+        calls.append(cmd)
+        return (0, json.dumps(agents), "") if rc == 0 else (rc, "", "boom")
+
+    got = cd.check_conductor_hooks({}, tmp_path / "home", tracker, T0 + 3600, run=run, which=lambda n: "/x/claude")
+    return {c.name: c for c in got}, calls
+
+
+def test_a_conductor_transcript_with_exit_127_fails_and_names_the_program(tmp_path):
+    got, _ = _hooks(tmp_path, [_hook_row(127), _hook_row(127, after=6)])
+    c = got[TRANSCRIPTS]
+    assert (c.section, c.status) == ("Hooks", "FAIL")
+    assert "ops/CC93 7c4c40c4: 2 hook run(s) exited 127, `uv` was not found" in c.text
+    assert "Retry" in c.fix and "never stop the daemon" in c.fix
+
+
+def test_a_clean_conductor_transcript_passes_and_names_the_session(tmp_path):
+    got, _ = _hooks(tmp_path, [{"type": "user", "message": {"content": "uv: command not found"}}, _hook_row(1)])
+    assert got[TRANSCRIPTS].status == "PASS" and "ops/CC93 7c4c40c4" in got[TRANSCRIPTS].text
+    assert got[TRACKED].status == "PASS"
+
+
+def test_conductor_resumed_copys_old_127_rows_do_not_count(tmp_path):
+    got, _ = _hooks(tmp_path, [_hook_row(127, after=-600)])
+    assert got[TRANSCRIPTS].status == "PASS"
+
+
+def test_conductor_transcript_in_two_project_folders_is_read_whole(tmp_path):
+    """EnterWorktree moves a session's transcript to its worktree's project folder."""
+    _transcript(tmp_path, "-a-first", SID, [])
+    _transcript(tmp_path, "-z-last", SID, [])
+    got, _ = _hooks(tmp_path, [_hook_row(127)])
+    assert got[TRANSCRIPTS].status == "FAIL"
+
+
+def test_a_failing_conductor_session_does_not_hide_the_clean_ones(tmp_path):
+    ok = "305fbb1e-0000-4000-8000-000000000002"
+    _transcript(tmp_path, "-ok", ok, [{}])
+    got, _ = _hooks(tmp_path, [_hook_row(127)], sessions={"ops/CC93": {"sid": SID, "stage_at": T0},
+                                                          "ops/CC95": {"sid": ok, "stage_at": T0}})
+    assert got[TRANSCRIPTS].status == "FAIL" and "clean: ops/CC95 305fbb1e" in got[TRANSCRIPTS].text
+
+
+def test_a_live_conductor_session_without_a_tracker_file_fails(tmp_path):
+    got, _ = _hooks(tmp_path, [], tracked=False)
+    assert got[TRACKED].status == "FAIL" and "ops/CC93 7c4c40c4" in got[TRACKED].text and got[TRACKED].fix
+
+
+@pytest.mark.parametrize("agent", [{"pid": None, "state": "blocked"}, {"startedAt": (T0 + 3590) * 1000}])
+def test_an_ended_or_just_started_conductor_session_needs_no_tracker_file(tmp_path, agent):
+    got, _ = _hooks(tmp_path, [], tracked=False, agent=agent)
+    assert got[TRACKED].status == "PASS"
+
+
+def test_conductor_hooks_warn_when_the_agents_list_cannot_be_read(tmp_path):
+    got, _ = _hooks(tmp_path, [], rc=1)
+    assert got[TRACKED].status == "WARN" and "boom" in got[TRACKED].text and got[TRACKED].fix
+
+
+def test_no_conductor_session_is_off_and_runs_no_claude(tmp_path):
+    got, calls = _hooks(tmp_path, [], sessions={})
+    assert [c.status for c in got.values()] == ["OFF"] and not calls
+
+
+def test_no_conductor_transcript_at_all_warns_instead_of_passing(tmp_path):
+    got, _ = _hooks(tmp_path, [], sessions={"ops/X1": {"sid": "ffffffff-0000-4000-8000-000000000003", "stage_at": T0}})
+    assert got[TRANSCRIPTS].status == "WARN" and got[TRANSCRIPTS].fix
+
+
+def test_doctor_shows_the_conductor_hooks_line_under_one_hooks_header(setup):
+    _rc, out = doctor(setup)
+    assert f"OFF   {TRANSCRIPTS}" in out and out.count("== Hooks") == 1, out

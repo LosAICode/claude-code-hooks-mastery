@@ -230,7 +230,58 @@ def render_digest(d: dict[str, Any]) -> str:
                      + (f" · ${d['dollars_per_1m_output']:,.0f} per 1M output"
                         if d["dollars_per_1m_output"] is not None else ""))
         lines += [f"    {m:28s} ${c:,.2f}" for m, c in d["cost_by_model"].items()]
+    if d.get("filed"):
+        lines.append(render_filed(d["filed"]))
     return "\n".join(lines)
+
+
+FILED_KINDS = ("filed", "accepted", "merged", "dropped")
+
+
+def filed_counts(rows: list[dict[str, Any]], log: str, lo: float, hi: float) -> dict[str, list[str]]:
+    """CC78: the prompts sessions filed this week, and what the owner did with them. ``rows``: every prompt's {ref,
+    name, filed_by, stages}; ``log``: the week's ``git log --name-status --format=%x00%s`` (a filed prompt's first
+    commit adds its file; an Accept has its own subject). Merged and dropped go by the prompt's ``stages`` time."""
+    added = {line.rsplit("/", 1)[-1] for line in log.splitlines() if line.startswith("A\t")}
+    subjects = {part.split("\n", 1)[0] for part in log.split("\0")}
+
+    def reached(r: dict[str, Any], status: str) -> bool:
+        try:
+            return lo <= datetime.fromisoformat(str((r.get("stages") or {}).get(status))).timestamp() < hi
+        except ValueError:
+            return False
+
+    mine = [r for r in rows if r.get("filed_by")]
+    return {"filed": [r["ref"] for r in mine if r["name"] in added],
+            "accepted": [r["ref"] for r in mine if f"docs(prompts): {r['ref']} accepted by the owner" in subjects],
+            "merged": [r["ref"] for r in mine if r["status"] == "superseded" and reached(r, "superseded")],
+            "dropped": [r["ref"] for r in mine if r["status"] == "skipped" and reached(r, "skipped")]}
+
+
+def render_filed(got: dict[str, list[str]]) -> str:
+    return "  prompts sessions filed  " + " · ".join(
+        f"{len(got[k])} {k}" + (f" ({', '.join(got[k])})" if got[k] else "") for k in FILED_KINDS)
+
+
+def filed_week(lo: float, hi: float) -> dict[str, list[str]] | None:
+    """``filed_counts`` of the tracker config's prompts; None when they or git cannot be read."""
+    import subprocess
+
+    try:
+        import prompt_center as pc
+        from session_tracker import load_config
+
+        cfg = load_config()
+        spec = pc.prompts_cfg(cfg)
+        rows = [{"ref": f"{p.module}/{p.id or p.name}", "name": p.path.name, "filed_by": p.meta.get("filed_by"),
+                 "status": p.status, "stages": p.meta.get("stages") if isinstance(p.meta.get("stages"), dict) else {}}
+                for p in pc.scan(cfg)]
+        r = subprocess.run(["git", "-C", str(spec["repo"]), "log", "-M", "--name-status", "--format=%x00%s",
+                            f"--since=@{int(lo)}", f"--until=@{int(hi)}", "--", str(spec["root"])],
+                           capture_output=True, text=True, timeout=60, check=True)
+    except Exception:  # noqa: BLE001 - the digest never fails for this line
+        return None
+    return filed_counts(rows, r.stdout, lo, hi)
 
 
 def week_digest(
@@ -274,6 +325,9 @@ def main(argv: list[str] | None = None) -> int:
             start = uc.week_start(time.time(), starts, hour)
         cache = uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE))
         d = week_digest(ucfg, start, cache, root)
+        filed = filed_week(*week_window(start))  # CC78
+        if filed is not None:
+            d["filed"] = filed
         print(json.dumps(d, indent=1) if args.json else render_digest(d))
         return 0
 

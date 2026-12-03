@@ -27,7 +27,7 @@ def test_off_starts_only_what_the_owner_queued():
     out = pcd.decide(state, inp(cfg=auto(auto_start=False, owner_starts=["ops/CC2"]), mem_gb=4.0,
                                 candidates=[cand(1), cand(2)], **over))
     assert [a["stage"] for a in out["actions"] if a["do"] == "resume"] == ["build"]  # an answered plan still resumes
-    assert launched(out) == ["ops/CC2"]
+    assert launched(out) == []  # the resume is this tick's one start (2026-12-02); CC2 starts next tick
     assert {r["ref"]: r["why"] for r in out["next"]}["ops/CC1"] == f"{OFF}: waits for your Start"
     out = pcd.decide({}, inp(cfg=auto(auto_start=False, owner_starts=["ops/CC2"]), mem_gb=4.0,
                              candidates=[cand(1), cand(2)]))
