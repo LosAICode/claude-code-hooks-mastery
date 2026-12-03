@@ -296,14 +296,29 @@ def test_the_work_queue_holds_session_work_and_says_proofs_owed(tree, capsys):
     assert "1 stalled" in out.splitlines()[1] and "stalled" not in out.splitlines()[0]  # CC39: Queue on line 2
 
 
+# A line that is only a paste line keeps its full path on one line (owner 11-15); any other text on it is checked.
+PASTE_LINE = re.compile(r" *(?:→ *)?run \S+")
+
+
+def too_wide(out):
+    return [ln for ln in out.splitlines() if len(ln) > 120 and not PASTE_LINE.fullmatch(ln)]
+
+
+def test_only_a_bare_paste_line_may_pass_120_columns():
+    path = "/tmp/" + "x" * 130 + ".md"
+    assert too_wide(f"run {path}\n    → run {path}") == []
+    for text in (f"→ run {path} then stop", f"next: run {path}", "run " + "word " * 30, "word " * 30):
+        assert too_wide(text) == [text]
+
+
 def test_no_line_of_the_view_passes_120_columns(tree, capsys):
     long = "word " * 60
     add(tree, "Business-Intelligence", "B13", "blocked", title=long, needs_owner=f'"{long}end"')
     add(tree, "Business-Intelligence", "B14", needs_owner=f'"{long}?"', title=long)
     pq.add("business-intelligence/B14", long, "sess0000-9999")
-    for args in ((), ("next",), ("inbox",), ("requests",), ("top",), ("--module", "business-intelligence")):
-        out = out_of(capsys, *args)
-        assert max(len(line) for line in out.splitlines()) <= 120, args
+    views = ((), ("next",), ("inbox",), ("requests",), ("top",), ("--module", "business-intelligence"))
+    wide = {args: too_wide(out_of(capsys, *args)) for args in views}
+    assert wide == {args: [] for args in views}
 
 
 def test_wrap_continues_on_an_indented_line_cut_at_a_word():
