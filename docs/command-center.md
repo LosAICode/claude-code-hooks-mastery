@@ -1428,6 +1428,9 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
     "<text>"`. Plan approved → build stage, `claude-opus-5-5`, `dontAsk` (owner 11-27), text `Approved. Go ahead.`;
     plan change → plan stage again (Fable, plan mode) with the owner's words; any other answer → the same stage with
     the answer's text; `hold` → parked (no resume, the session is stopped). A failed resume becomes a question ask.
+    **CC96 (2026-12-02):** a resume waits like a start: state `queued`, its ask unapplied, until the slots guard, the
+    floor (auto) and the cap allow it. Oldest answer first; in auto one resume OR start per tick. The week's pace does
+    not hold it, `cap: 0` still resumes one at a time, and the tick's report says why each one waits.
   - **The copy.** A resume with new flags starts a COPY with a new session id (CC58). The next tick finds it by name
     (newest row not retired) and re-claims the prompt for it (`claim <ref> --session <new>`): its first message is no
     `run` line, so the hook does not claim.

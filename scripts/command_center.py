@@ -4596,6 +4596,8 @@ def session_group(entry: dict[str, Any] | None, agent: dict[str, Any] | None, tr
     reason = " ".join(str(tracker.get("waiting_reason") or "").split())
     if (entry or {}).get("state") == "parked":
         return "parked", "Parked: Start brings it back."
+    if (entry or {}).get("state") == "queued":
+        return "idle", "Answered: it resumes when memory and the cap allow."
     if text.startswith("stalled:"):
         return "stalled", ps.redact(text)[:160]
     if ask:
@@ -4995,7 +4997,8 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
            if out.get("mode") == "auto" else f"cap {c['cap']}")
     head = (f"Conduct · {'ON' if on else 'OFF'}" + (" · dry run: nothing is run" if dry else "")
             + f" · {cap} · working {counts.get('working', 0)} · waiting on owner {counts.get('waiting_owner', 0)}"
-            + f" · parked {counts.get('parked', 0)} · pace {pace} (stop at {c['pace_stop_pct']}%)"
+            + f" · queued {counts.get('queued', 0)} · parked {counts.get('parked', 0)}"
+            + f" · pace {pace} (stop at {c['pace_stop_pct']}%)"
             + f" · memory {'OK' if not inp['guard'] else inp['guard']} · {queue_line(view, c.get('only'))}"
             + f" · auto start {'ON' if c['auto_start'] else 'OFF'}"
             + f" · auto-approve plans {'ON' if c.get('auto_approve_plans') else 'OFF'}")
@@ -5005,7 +5008,7 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
     lines += ["", f"Sessions ({len(out['rows'])})"]
     lines += [f"  {r['ref']:<14} {str(r.get('sid') or '-')[:8]:<9} {r['stage']:<6} {r['state']:<14} "
               f"agent {r.get('agent') or '-'} · {(view.now - r['since']) / 60:.0f} min in stage"
-              for r in out["rows"]] or ["  none"]
+              + (f" · {r['why']}" if r.get("why") else "") for r in out["rows"]] or ["  none"]
     lines += ["", f"Next (`cc next --parallel` order, {len(out['next'])})"]
     lines += [f"  {'start' if r['verdict'] == 'start' else 'skip '}  {r['ref']:<14} "
               + (f"run {r['path']}" if r["verdict"] == "start" else r["why"]) for r in out["next"]] or ["  none"]
