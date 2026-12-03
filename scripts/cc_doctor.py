@@ -38,6 +38,8 @@ PLACEHOLDER = re.compile(r"/path/to\b|<[^<>\s][^<>]*>")
 FILL_IN = re.compile(r"<[A-Za-z][^<>\n]*>")
 HOOK_FILE = re.compile(r"\$\{?CLAUDE_PROJECT_DIR\}?/([^\s\"']+)")
 ERROR_DAYS = 7
+CONDUCTOR_NEWEST = 5  # CC94: how many conductor sessions' transcripts are read, newest first
+HOOK_GRACE_S = 120  # CC94: a session this young may not have run its first hook yet
 AUDIT_TIMEOUT_S = 300  # CC57: `audit` takes ~115 s on the command center's box (1000+ prompts)
 NEXT_STALE_S = 30 * 60  # the status line says `next: stale` past this (status_line_v6.NEXT_STALE_S)
 
@@ -321,6 +323,89 @@ def check_hooks(clone: Path, tracker: Path, now: float) -> list[Check]:
     return out
 
 
+def _claude_bin(conduct: dict[str, Any], which=shutil.which) -> tuple[str, str]:
+    """(the ``claude`` the conductor starts, the configured value): ``claude_bin``, ``CC_CLAUDE_BIN``, else PATH."""
+    raw = str(conduct.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or "").strip()
+    return (os.path.expanduser(raw) if raw else which("claude") or ""), raw
+
+
+def hooks_127(projects: Path, sid: str, since: float) -> tuple[bool, int, str]:
+    """(has a transcript, hook runs that exited 127 since ``since``, the missing program). A resumed copy repeats the
+    old session's rows, so older ones do not count. EnterWorktree moves a transcript to another project folder, so
+    every match is read."""
+    import prompt_conduct as pcd
+
+    paths = sorted(projects.glob(f"*/{sid}.jsonl"))
+    rows = set()
+    for path in paths:
+        try:
+            with path.open(errors="replace") as fh:
+                rows.update(ln for ln in fh if '"hook_non_blocking_error"' in ln)
+        except OSError:
+            continue
+    n, program = 0, ""
+    for line in rows:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        hook = row.get("attachment") if isinstance(row, dict) else None
+        if not isinstance(hook, dict) or hook.get("type") != "hook_non_blocking_error" or hook.get("exitCode") != 127:
+            continue
+        if pcd._epoch(str(row.get("timestamp")).replace("Z", "+00:00")) >= since:
+            n += 1
+            m = pcd._MISSING.search(str(hook.get("stderr") or ""))
+            program = m[1] if m else program
+    return bool(paths), n, program
+
+
+def check_conductor_hooks(conduct: dict[str, Any], home: Path, tracker: Path, now: float, run=_run,
+                          which=shutil.which) -> list[Check]:
+    """CC94: the conductor sessions' hooks run. The newest sessions' transcripts hold no hook exit 127, and every one
+    with a live process has a tracker file (no file = no claim, no PreToolUse gate)."""
+    s, name = "Hooks", "hooks: conductor transcripts"
+    state, _why = read_json(tracker / "conductor.json")
+    entries = state.get("sessions") if isinstance(state, dict) else None
+    held = {str(e["sid"]): (f"{ref} {str(e['sid'])[:8]}", float(e.get("stage_at") or 0))
+            for ref, e in (entries if isinstance(entries, dict) else {}).items() if isinstance(e, dict) and e.get("sid")}
+    if not held:
+        return [Check(s, name, "OFF", "the conductor holds no session")]
+    fix = ("Retry the session on the Approval Desk (a resume gets conductor-settings.json's PATH); one started another "
+           "way needs a daemon with that PATH (docs/command-center.md, \"The daemon's own PATH\": a crontab line for the "
+           "owner); never stop the daemon from a session")
+    bad, clean = [], []
+    for sid, (label, since) in sorted(held.items(), key=lambda kv: -kv[1][1]):
+        if len(bad) + len(clean) == CONDUCTOR_NEWEST:
+            break
+        found, n, program = hooks_127(home / ".claude" / "projects", sid, since)
+        if n:
+            bad.append(f"{label}: {n} hook run(s) exited 127, " +
+                       (f"`{program}` was not found" if program else "the missing program is not named"))
+        elif found:
+            clean.append(label)
+    seen = "clean: " + (", ".join(clean) or "none")
+    out = [Check(s, name, "FAIL", "; ".join(bad) + f"; {seen}", fix) if bad else
+           Check(s, name, "PASS", f"no hook exit 127; {seen}") if clean else
+           Check(s, name, "WARN", f"no transcript found for {len(held)} conductor session(s)",
+                 f"look for <session id>.jsonl under {home / '.claude' / 'projects'}")]
+    name = "hooks: conductor tracker files"
+    claude, _raw = _claude_bin(conduct, which)
+    rc, o, e = run([claude or "claude", "agents", "--json", "--all"])
+    try:
+        agents = json.loads(o) if rc == 0 else None
+    except ValueError:
+        agents = None
+    if not isinstance(agents, list):
+        return [*out, Check(s, name, "WARN", f"`claude agents --json --all` exited {rc}: {_last_line(e or o)}",
+                            f"run it by hand: {claude or 'claude'} agents --json --all")]
+    live = [str(a["sessionId"]) for a in agents if isinstance(a, dict) and a.get("pid") and a.get("sessionId") in held
+            and now - (a.get("startedAt") or 0) / 1000 > HOOK_GRACE_S]
+    gone = [held[sid][0] for sid in live if not (tracker / f"{sid}.json").is_file()]
+    return [*out, Check(s, name, "FAIL", f"{len(gone)} of {len(live)} live session(s) without one: " + ", ".join(gone),
+                        fix) if gone else
+            Check(s, name, "PASS", f"{len(live)} live session(s), each has one")]
+
+
 # 5. command center -----------------------------------------------------------------------------------------------
 
 
@@ -449,8 +534,7 @@ def check_coordinator(prompts: dict[str, Any], clone: Path, home: Path, run=_run
                Check(s, "conduct cron", "OFF", "the 2-minute tick is not scheduled. To turn it on: add the conduct "
                      "line from docs/command-center.md (\"The conductor\") to the crontab, then python3 "
                      f"{cc} conduct on"))
-    raw = str(conduct.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or "").strip()
-    claude = os.path.expanduser(raw) if raw else which("claude")
+    claude, raw = _claude_bin(conduct, which)
     if claude and os.access(claude, os.X_OK):
         out.append(Check(s, "claude_bin", "PASS", claude))
     else:
@@ -713,6 +797,8 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     checks += check_install(clone, cfg, why, cfg_path)
     checks += check_settings(clone, home, project)
     checks += check_hooks(clone, tracker, time.time() if now is None else now)
+    conduct = prompts.get("conduct") if isinstance(prompts.get("conduct"), dict) else {}
+    checks += check_conductor_hooks(conduct, home, tracker, time.time() if now is None else now)
     checks += check_version(clone, online)
     checks += check_ct_new(clone, project)
     checks += check_key_files(clone, home)
