@@ -1521,6 +1521,10 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
 - **A stalled card says why (CC91).** After `apply`, `name_causes` puts the cause from the session's last turn
   (`stall_cause`) first in each open "stalled: …" ask, once: hooks that could not run, a don't-ask refusal (the tool's
   name only), a refused claim, or "cause not known". The ask stays open. Tests: `tests/test_conduct_stalled_cause.py`.
+- **Every launch and resume text ends with `DONT_ASK_NOTE` (CC93).** Claude Code's own checks refuse some forms in
+  don't-ask mode whatever `allow` says (`cd <other dir> && git`, `VAR=x cmd`, `$(…)`, `env`, `>` to a file, `cp -f`,
+  EnterWorktree with `path`); the note gives the form that passes. No rule was widened. Evidence:
+  `reports/dont-ask-refusals-2026-12-02.md`. Tests: `tests/test_conduct_dont_ask.py`.
 
 Tests: `tests/test_conduct.py` (a fake `claude` under /dev/shm logs argv and serves `agents --json`; fixed clock).
 

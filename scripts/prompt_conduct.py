@@ -49,6 +49,21 @@ from typing import Any, Callable, Iterator
 
 REPO = Path(__file__).resolve().parents[1]
 APPROVED = "Approved. Go ahead."
+# CC93: the forms Claude Code's own checks refuse in don't-ask mode whatever ``allow`` says, each with the form that
+# passes (probed 2026-12-02: reports/dont-ask-refusals-2026-12-02.md). Text only: it widens nothing.
+DONT_ASK_NOTE = (
+    "(From the conductor, CC93.) The build turn runs in don't-ask mode, which refuses these Bash forms even for an "
+    "allowed command. Use the other form from the start; a refusal is not a reason to end the turn:\n"
+    "- `cd <other dir> && git …`: use `git -C <dir> …`, or a `cd <dir>` call alone, then git in the next call.\n"
+    "- `VAR=x cmd`, `X=…; cmd $X`, `$(…)`, `for` loops, `env`, `printenv`: one plain command per call, with literal "
+    "values. One prefix is allowed: a pure-test command that starts with `NEUROGEN_SKIP_EVENTLET_MONKEYPATCH=1`.\n"
+    "- `>` to a file: use the Write tool or `| tee <file>`. `2>&1` and `2>/dev/null` are fine.\n"
+    "- `\\cp` and `cp -f`: use `cp <from> <to>` with no flag.\n"
+    "- Bash on a path outside the repos, /var/lib/neurogen-worktrees and /var/tmp: use the Read tool. Scratch files go "
+    "in /var/tmp, never under ~/.claude.\n"
+    "- EnterWorktree with `path`: use `git -C <repo> worktree add -b <branch> /var/lib/neurogen-worktrees/<name> main`, "
+    "then a `cd` there alone.\n"
+    "If no allowed form does the job, do not work around the refusal: `cc ask question` with the exact command.")
 FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
@@ -401,13 +416,13 @@ def _row_for(e: dict[str, Any], agents: list[dict[str, Any]]) -> dict[str, Any] 
 
 def _argv_launch(c: dict[str, Any], name: str, path: str, note: str = "") -> list[str]:
     return [_bin(c), "--bg", "-n", name, "--model", c["plan_model"], "--permission-mode", "plan",
-            "--settings", c["settings"], f"run {path}" + (f"\n\n{note}" if note else "")]
+            "--settings", c["settings"], f"run {path}" + (f"\n\n{note}" if note else "") + f"\n\n{DONT_ASK_NOTE}"]
 
 
 def _argv_resume(c: dict[str, Any], sid: str, name: str, stage: str, text: str) -> list[str]:
     model, mode = (c["plan_model"], "plan") if stage == "plan" else (c["build_model"], c["build_mode"])
     return [_bin(c), "--bg", "--resume", sid, "-n", name, "--model", model, "--permission-mode",
-            mode, "--settings", c["settings"], text]
+            mode, "--settings", c["settings"], f"{text}\n\n{DONT_ASK_NOTE}"]
 
 
 def _resume_for(e: dict[str, Any], ask: dict[str, Any]) -> tuple[str, str] | None:
