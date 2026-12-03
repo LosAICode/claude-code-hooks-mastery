@@ -3532,6 +3532,10 @@ def cmd_ask(view: View, args: argparse.Namespace) -> int:
     sid = own_sid()
     mine = session_prompts(view, sid)
     given = os.environ.get("CC_CONDUCTOR_PROMPT") if os.environ.get("CC_CONDUCTOR") == "1" else None
+    if not mine and not given and os.environ.get("CC_CONDUCTOR") == "1":  # CC95: the daemon drops the variable
+        import prompt_conduct as pcd
+
+        given = pcd.ref_of_session(sid)
     adopted = None
     if not mine and given and given.startswith("adopt/"):  # CC65: an adopted hand session that held no prompt
         import prompt_conduct as pcd
