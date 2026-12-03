@@ -1370,6 +1370,11 @@ Owner 11-27: "any features should be built internally first and then to Control 
   link), sync folder (outside `~/.claude`, writable; a `~` dir is expanded by `prompt_sync.config`) and trusted folder
   (the conduct cwd itself accepted in `~/.claude.json`: a trusted parent does not count, `claude --bg` refuses it).
   A missing `claude` or settings file is a FAIL only while the cron line runs.
+- **Conductor hooks** (CC94, section Hooks; OFF when the conductor holds no session). "conductor transcripts": the 5
+  newest conductor sessions' transcripts hold no hook exit 127 since the session's last start or resume (a resumed
+  copy repeats older rows); a FAIL names the missing program, and the clean sessions are listed either way.
+  "conductor tracker files": every conductor session with a live process, past its first 2 minutes, has
+  `<tracker>/<sid>.json`. An unreadable `claude agents` list is a WARN.
 - **Stalled prompts** come from `--json`'s `work_queue.counts` (`stalled` beside it is the list of rows).
 - **Test runner.** The probe asks the project's `venv/bin/python` (else `python3`) to `import pytest` from `/`:
   never `pytest` with the project as cwd, which would load its conftest (in the live tree that boots production: NeuroGen CLAUDE.md §1).
@@ -1504,6 +1509,12 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   `PATH=/usr/bin:/bin`, where `uv` is missing. Every hook exited 127: no tracker file, so every claim was refused, and
   no PreToolUse gate ran. `conductor-settings.json` sets `env.PATH` for launches and resumes. A background session
   started any other way under that daemon still gets cron's PATH.
+- **The daemon's own PATH (CC94).** The daemon inherits the environment of whoever starts it, and a running daemon
+  keeps that PATH until it exits: a changed crontab reaches only the next daemon. **Never stop the daemon from a
+  session**: every background session runs under it. The conduct line with a PATH, proposed to the owner 2026-12-02
+  (the crontab changes only on their OK; the line above is the installed one until then):
+  `*/2 * * * * cd /opt/claude-code-hooks-mastery && PATH=/usr/bin:/bin:/usr/sbin:/usr/local/bin:/root/.local/bin CC_CLAUDE_BIN=/root/.local/bin/claude flock -n /run/lock/cc-conduct.lock /usr/bin/python3 scripts/command_center.py conduct >> /var/log/cc-conduct.log 2>&1`
+  The PATH is on this one line, not crontab-wide: a crontab-wide one would change every other job.
 - **A stalled card says why (CC91).** After `apply`, `name_causes` puts the cause from the session's last turn
   (`stall_cause`) first in each open "stalled: …" ask, once: hooks that could not run, a don't-ask refusal (the tool's
   name only), a refused claim, or "cause not known". The ask stays open. Tests: `tests/test_conduct_stalled_cause.py`.
