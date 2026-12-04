@@ -42,6 +42,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -453,6 +454,179 @@ def _row_for(e: dict[str, Any], agents: list[dict[str, Any]]) -> dict[str, Any] 
     return max(named, key=lambda a: a.get("startedAt") or 0) if named else None
 
 
+# --- CC97: stop means stopped ---------------------------------------------------------------------------------------
+# 2026-12-02: ``claude stop`` ended sessions but left their background shells (a ux_walk.py with Chrome, a queued
+# run_tests.py), reparented to pid 1. They carry the session's id in their environment; the worker itself does not
+# (it starts as a spare), so an exact match finds what a stop leaves behind. Never a name pattern, never SIGKILL.
+
+PROC = "/proc"
+_kill = os.kill
+_sleep = time.sleep
+# what is never signalled: a merge, commit, push, deploy or restart (= prompt_ready._LANDS) and a migration
+_SENSITIVE = re.compile(r"\bgit\b[^;&|]*\s(?:merge|commit|push|rebase)\b|\bdeploy-run(?!\S)|\brestart_web\.sh\b"
+                        r"|\bsystemctl\s+restart\b|\balembic\b|\bflask_migrate\b|\bvault_exec\.sh\b|\bmigrat")
+
+
+def _ancestors_of_self(proc: str) -> set[int]:
+    """This process and its ancestors (the tick never signals itself or what runs it)."""
+    out, pid = set(), os.getpid()
+    for _ in range(64):
+        out.add(pid)
+        try:
+            ppid = next(int(line.split()[1]) for line in Path(proc, str(pid), "status").read_text().splitlines()
+                        if line.startswith("PPid:"))
+        except (OSError, StopIteration, ValueError, IndexError):
+            ppid = None
+        if not ppid:
+            break
+        pid = ppid
+    return out
+
+
+def session_procs(sid: str, proc: str | None = None) -> list[dict[str, Any]]:
+    """[{pid, mb (RSS + swap), cmd}] of every process whose environment has exactly ``CLAUDE_CODE_SESSION_ID=<sid>``."""
+    proc = proc or PROC
+    want = f"CLAUDE_CODE_SESSION_ID={sid}".encode()
+    out = []
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        d = Path(proc, name)
+        try:
+            if want not in (d / "environ").read_bytes().split(b"\0"):
+                continue
+            kb = sum(int(line.split()[1]) for line in (d / "status").read_text().splitlines()
+                     if line.startswith(("VmRSS:", "VmSwap:")))
+            cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+        except (OSError, ValueError, IndexError):
+            continue
+        out.append({"pid": int(name), "mb": kb // 1024, "cmd": cmd})
+    return sorted(out, key=lambda p: p["pid"])
+
+
+def end_leftovers(sid: str, proc: str | None = None, kill: Callable[[int, int], None] | None = None,
+                  sleep: Callable[[float], None] | None = None, wait_s: float = 5.0) -> dict[str, list[dict[str, Any]]]:
+    """TERM each process that carries exactly ``sid`` (not the tick's own line, not a merge/commit/deploy/migration:
+    those are ``kept``), wait up to ``wait_s``, and say which ended and which are ``left``."""
+    import signal
+
+    proc, kill, sleep = proc or PROC, kill or _kill, sleep or _sleep
+    mine = _ancestors_of_self(proc)
+    got: dict[str, list[dict[str, Any]]] = {"ended": [], "left": [], "kept": []}
+    sent = []
+    for p in session_procs(sid, proc):
+        if p["pid"] in mine or _SENSITIVE.search(p["cmd"]):
+            got["kept"].append(p)
+            continue
+        try:
+            kill(p["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            got["ended"].append(p)
+            continue
+        except PermissionError:
+            got["left"].append(p)
+            continue
+        sent.append(p)
+
+    def alive(pid: int) -> bool:
+        try:
+            kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    for _ in range(int(wait_s / 0.5)):
+        if not any(alive(p["pid"]) for p in sent):
+            break
+        sleep(0.5)
+    for p in sent:
+        got["left" if alive(p["pid"]) else "ended"].append(p)
+    return got
+
+
+def leftover_line(got: dict[str, list[dict[str, Any]]]) -> str:
+    """The leftovers in words, "" when there were none."""
+    parts = []
+    if got["ended"]:
+        parts.append(f"ended {len(got['ended'])} leftover process{'es' if len(got['ended']) != 1 else ''} "
+                     f"({sum(p['mb'] for p in got['ended'])} MB)")
+    for key, word in (("kept", "kept"), ("left", "still running")):
+        if got[key]:
+            what = "; ".join(f"{p['pid']} {p['cmd'][:60]}" for p in got[key][:3])
+            parts.append(f"{word} {len(got[key])}: {what}" if key == "kept" else f"{len(got[key])} {word}: {what}")
+    return ", ".join(parts)
+
+
+def stop_session(run: Callable[[list[str], dict[str, str]], tuple[int, str]], bin_: str, sid: str,
+                 proc: str | None = None, kill: Callable[[int, int], None] | None = None,
+                 sleep: Callable[[float], None] | None = None) -> tuple[int, str, dict[str, list[dict[str, Any]]]]:
+    """``claude stop <short id>``, then the processes that still carry exactly ``sid``."""
+    rc, text = run([bin_, "stop", short_id(sid)], {})
+    return rc, text, end_leftovers(sid, proc, kill, sleep)
+
+
+JOBS_DIR = Path(os.path.expanduser("~/.claude/jobs"))
+
+
+def tree_mb(pid: int, tree: dict[int, tuple[int, str]], proc: str | None = None) -> int:
+    """RSS + swap of ``pid`` and every descendant (``proc_tree()``), in MB."""
+    proc = proc or PROC
+    kids: dict[int, list[int]] = {}
+    for p, (pp, _) in tree.items():
+        kids.setdefault(pp, []).append(p)
+    todo, kb, seen = [pid], 0, set()
+    while todo:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        todo += kids.get(p, [])
+        try:
+            kb += sum(int(line.split()[1]) for line in Path(proc, str(p), "status").read_text().splitlines()
+                      if line.startswith(("VmRSS:", "VmSwap:")))
+        except (OSError, ValueError, IndexError):
+            pass
+    return kb // 1024
+
+
+def in_flight(sid: str, jobs: Path | None = None) -> bool:
+    """True when the job's state file shows work in flight (tasks, queued work, an active tempo) or cannot be read."""
+    try:
+        d = json.loads(((jobs or JOBS_DIR) / short_id(sid) / "state.json").read_text())
+    except (OSError, ValueError):
+        return True
+    f = d.get("inFlight") or {}
+    return bool(f.get("tasks") or f.get("queued") or f.get("drainableMonitors")) or d.get("tempo") not in ("idle", None)
+
+
+def idle_procs(state: dict[str, Any], agents: list[dict[str, Any]], tree: dict[int, tuple[int, str]],
+               proc: str | None = None, jobs: Path | None = None) -> dict[str, dict[str, Any]]:
+    """CC97: {sid: {mb, in_flight, children}} for each tracked session whose background worker has a process."""
+    out = {}
+    for e in (state or {}).get("sessions", {}).values():
+        row = _row_for(e, agents)
+        if not row or not row.get("pid") or row.get("kind") != "background" or not row.get("sessionId"):
+            continue
+        sid = row["sessionId"]
+        out[sid] = {"mb": tree_mb(int(row["pid"]), tree, proc), "in_flight": in_flight(sid, jobs),
+                    "children": len(session_procs(sid, proc))}
+    return out
+
+
+def _stop_refusal(sid: str, pid: Any) -> str | None:
+    """Why a free must not stop ``sid`` now (CC89's desk check: deploy locks, a merge or commit under its process,
+    a half-done merge). ``command_center`` passes the full check (with the restart window) to ``apply``."""
+    import prompt_ready as pr
+
+    return pr.stop_refusal(sid, pid, None, [pr.DEPLOY_RUN_LOCK], [str(REPO)])
+
+
 def _argv_launch(c: dict[str, Any], name: str, path: str, note: str = "") -> list[str]:
     return [_bin(c), "--bg", "-n", name, "--model", c["plan_model"], "--permission-mode", "plan",
             "--settings", c["settings"], f"run {path}" + (f"\n\n{note}" if note else "") + f"\n\n{DONT_ASK_NOTE}"]
@@ -499,6 +673,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         return out
 
     asks = inp["asks"]
+    waits: list[tuple[float, str, str, dict[str, Any], dict[str, Any], Any]] = []  # CC97: freeable waiting sessions
     for ref, e in list(sessions.items()):
         row = _row_for(e, inp["agents"])
         if row and row.get("sessionId") != e.get("sid"):
@@ -533,6 +708,12 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         if any(not a.get("answer_kind") for a in mine):
             e["state"] = "waiting_owner"
             out["rows"].append({**report, "state": "waiting_owner"})
+            proc = (inp.get("idle_procs") or {}).get(sid or "")
+            if (row and row.get("kind") == "background" and row.get("pid") and row.get("status") == "idle"
+                    and proc and not proc.get("in_flight") and not proc.get("children")
+                    and sid != inp.get("own_sid")):  # CC97: a process that only waits on its card
+                waits.append((min(_epoch(a.get("at")) for a in mine if not a.get("answer_kind")), ref, sid, proc,
+                              out["rows"][-1], row.get("pid")))
             continue
         if status in FINISHED:
             if sid:
@@ -584,6 +765,11 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         low = "Memory could not be read: nothing new starts"
     elif auto and mem < c["mem_floor_gb"]:
         low = f"Memory is {mem:.2f} GB, below the {float(c['mem_floor_gb']):.1f} GB floor"
+        if waits:  # CC97: the session that has waited longest on its card gives its process back, one per tick
+            _, ref, sid, proc, row, pid = min(waits, key=lambda w: w[0])
+            acts.append({"do": "free", "ref": ref, "sid": sid, "mb": proc.get("mb"), "pid": pid,
+                         "argv": [_bin(c), "stop", short_id(sid)]})
+            row["why"] = f"process stopped to free ~{proc.get('mb')} MB; your answer resumes it"
     # 2026-12-02: 30 answers resumed 25 sessions at once. The oldest answer goes first and counts as this tick's start;
     # the others stay ``queued`` with their ask unapplied. The week's pace does not hold them (running work finishes).
     for ask, e, report, live_sid, (stage, text) in sorted(resumes, key=lambda r: _epoch(r[0].get("answered_at"))):
@@ -683,12 +869,27 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
 Run = Callable[[list[str], dict[str, str]], tuple[int, str]]
 
 
-def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str], int]) -> list[str]:
+def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str], int],
+          refuse: Callable[[str, Any], str | None] | None = None) -> list[str]:
     """Run ``out``'s actions; the failures in words (the state is patched so a failed launch is not tracked and a
-    failed resume becomes a question ask)."""
+    failed resume becomes a question ask). CC97: every stop also ends the processes left with that session id, and
+    ``out["freed"]`` says what each stop and free gave back; ``refuse`` (sid, pid) -> why not, for a free."""
     import prompt_asks as pa
 
     st, errors = out["state"], []
+    freed: list[str] = out.setdefault("freed", [])
+
+    def stop(ref: str, sid: str, argv0: str, mb: Any = None) -> int:
+        rc, text, got = stop_session(run, argv0, sid)
+        tail = leftover_line(got)
+        if rc != 0:
+            freed.append(f"stop {ref} {short_id(sid)} failed (exit {rc}): {' '.join(text.split())[:120]}"
+                         + (f"; {tail}" if tail else ""))
+        elif mb is not None or tail:
+            freed.append(f"{'freed' if mb is not None else 'stopped'} {ref} {short_id(sid)}"
+                         + (f" (~{mb} MB, its card stays open)" if mb is not None else "") + (f": {tail}" if tail else ""))
+        return rc
+
     for a in out["actions"]:
         do, ref = a["do"], a["ref"]
         if do == "launch":
@@ -697,25 +898,31 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
                 st["sessions"].pop(ref, None)
                 errors.append(f"launch {ref} failed (exit {rc}): {text.strip()[:200]}")
         elif do == "stop":
-            run(a["argv"], {})
+            stop(ref, a["sid"], a["argv"][0])
         elif do == "ask":
             file = a.get("file") or (final_report(ref, a["final_of"]) if a.get("final_of") else None)
             pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=file, now=now)
         elif do == "park":
             pa.mark_applied(a["ask_id"], now=now)
             if a.get("argv"):
-                run(a["argv"], {})
+                stop(ref, a["sid"], a["argv"][0])
         elif do == "resume":
             if a.get("ask_id") and not pa.mark_applied(a["ask_id"], now=now):  # applied by another tick: exactly once
                 continue  # CC70: an adopted resume answers no ask (the adopt list is the once)
             if a.get("stop"):
-                run([a["argv"][0], "stop", short_id(a["stop"])], {})
+                stop(ref, a["stop"], a["argv"][0])
             rc, text = run(a["argv"], session_env(ref))
             if rc != 0:
                 errors.append(f"resume {ref} failed (exit {rc}): {text.strip()[:200]}")
                 pa.add(ref, a.get("stop"), "question", text=f"resume failed (exit {rc}): {text.strip()[:300]}",
                        now=now)
                 st["sessions"].get(ref, {})["state"] = "waiting_owner"
+        elif do == "free":
+            why = (refuse or _stop_refusal)(a["sid"], a.get("pid"))
+            if why:
+                freed.append(f"not freed {ref} {short_id(a['sid'])}: {why}")
+            else:
+                stop(ref, a["sid"], a["argv"][0], a.get("mb"))
         elif do == "claim":
             if claim(ref, a["sid"]) != 0:
                 errors.append(f"re-claim {ref} for {a['sid'][:8]} refused (retried next tick)")
@@ -960,4 +1167,6 @@ def command_line(a: dict[str, Any]) -> str:
         return f"park {a['ref']} (ask {a['ask_id']} held)"
     if a["do"] == "claim":
         return f"re-claim {a['ref']} for {a['sid']}"
+    if a["do"] == "free":
+        return f"free {a['ref']} (~{a.get('mb')} MB, waits on its card): {shlex.join(a['argv'])}"
     return f"ask {a['kind']} {a['ref']}: {a.get('file') or a.get('text')}"
