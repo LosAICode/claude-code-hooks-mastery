@@ -547,7 +547,13 @@ def check_coordinator(prompts: dict[str, Any], clone: Path, home: Path, run=_run
     out.append(Check(s, "conductor settings", "PASS", str(st)) if ok else
                Check(s, "conductor settings", "FAIL" if cron else "WARN", f"{st}: {why or 'no permissions.deny list'}",
                      f"restore it: git -C {clone} checkout -- .claude/conductor-settings.json"))
+    out += check_desk(s, conduct)
     url = str(sync.get("page_url") or "").strip()
+    if not sync.get("enabled") and sync.get("off_since"):  # CC76: the desk replaced the Artifact
+        out.append(Check(s, "approval page", "PASS", f"the Artifact sync is off on purpose since {sync['off_since']} "
+                         "(the desk is /master-admin/cc); to turn it back on: set prompts.conduct.sync.enabled true "
+                         "and remove off_since"))
+        return out + (_trust_check(s, conduct, clone, home) if cron else [])
     if not url:
         out.append(Check(s, "approval page", "WARN" if sync.get("enabled") else "OFF",
                          "no prompts.conduct.sync.page_url: publish docs/pages/cc-approvals.html as your own private "
@@ -577,6 +583,48 @@ def check_coordinator(prompts: dict[str, Any], clone: Path, home: Path, run=_run
     else:
         out.append(Check(s, "sync folder", "PASS", str(folder)))
     return out + _trust_check(s, conduct, clone, home)
+
+
+def check_desk(s: str, conduct: dict[str, Any], now: float | None = None) -> list[Check]:
+    """CC76: the /master-admin/cc desk's folder (``prompts.conduct.desk``): the board's age, presses left in the inbox,
+    presses refused as ``.bad`` in the last day. Nothing when the desk is off."""
+    if str(CLONE / "scripts") not in sys.path:
+        sys.path.insert(0, str(CLONE / "scripts"))
+    import prompt_desk
+
+    cfg = prompt_desk.config(conduct)
+    if not cfg["enabled"]:
+        return []
+    now = time.time() if now is None else now
+    d = Path(cfg["dir"])
+    tick = "check the conduct tick: tail /var/log/cc-conduct.log for its desk: line"
+    board = d / "board.json"
+    if not board.is_file():
+        out = [Check(s, "desk board", "FAIL", f"no board.json in {d}: /master-admin/cc has nothing to show", tick)]
+    else:
+        age = now - board.stat().st_mtime
+        out = [Check(s, "desk board", "PASS", f"board.json written {int(age)} s ago") if age <= 300 else
+               Check(s, "desk board", "FAIL", f"board.json is {int(age // 60)} min old (over 5): the desk shows stale "
+                     "cards", tick)]
+    inbox = d / "inbox"
+    if not inbox.is_dir():
+        return out + [Check(s, "desk inbox", "WARN", f"no inbox folder in {d}: presses cannot land",
+                            f"mkdir -m 700 {inbox}"), Check(s, "desk bad presses", "PASS", "no inbox")]
+    files = []
+    for p in inbox.iterdir():
+        try:  # the tick renames presses while this reads
+            files.append((p.name, now - p.stat().st_mtime))
+        except OSError:
+            continue
+    left = sorted(n for n, a in files if n.endswith(".json") and a > 600)
+    bad = sorted(n for n, a in files if n.endswith(".bad") and a <= 86400)
+    out.append(Check(s, "desk inbox", "WARN", f"{len(left)} press(es) not applied after 10 min: {', '.join(left[:5])}",
+                     "the board's results name why; " + tick) if left else
+               Check(s, "desk inbox", "PASS", f"{inbox}: nothing waiting over 10 min"))
+    out.append(Check(s, "desk bad presses", "WARN", f"{len(bad)} press(es) refused as malformed in the last 24 h: "
+                     f"{', '.join(bad[:5])}", f"read the file in {inbox}; a page fault becomes a fix prompt") if bad else
+               Check(s, "desk bad presses", "PASS", "no malformed press in the last 24 h"))
+    return out
 
 
 def _trust_check(s: str, conduct: dict[str, Any], clone: Path, home: Path) -> list[Check]:
