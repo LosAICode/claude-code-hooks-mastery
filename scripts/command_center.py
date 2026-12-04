@@ -4955,7 +4955,8 @@ def session_group(entry: dict[str, Any] | None, agent: dict[str, Any] | None, tr
     status = (agent or {}).get("status")
     reason = " ".join(str(tracker.get("waiting_reason") or "").split())
     if (entry or {}).get("state") == "parked":
-        return "parked", "Parked: Start brings it back."
+        return "parked", f"Parked: {entry['why']}. Start brings it back." if entry.get("why") else \
+            "Parked: Start brings it back."
     if (entry or {}).get("state") == "queued":
         return "idle", "Answered: it resumes when memory and the cap allow."
     if text.startswith("stalled:"):
