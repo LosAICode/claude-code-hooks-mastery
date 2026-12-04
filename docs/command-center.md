@@ -1548,6 +1548,14 @@ Tests: `tests/test_conduct.py` (a fake `claude` under /dev/shm logs argv and ser
 
 ## The approval page and its sync (CC61, 2026-11-27)
 
+**Retired 2026-12-04 (CC76).** The desk is `/master-admin/cc` on neurogen.cc. The owner skipped the planned week
+side by side: "skip the trial, I'm only using the Command Center in the admin panel". The sync is off by config:
+`prompts.conduct.sync = {"enabled": false, "off_since": "2026-12-04", ...}`, with `page_url` and `dir` kept and
+nothing deleted. The Artifact page was not republished with a "moved" notice (the owner stopped using Artifacts), so
+answers typed there are no longer read. **To turn it back on:** set `enabled` to true and remove `off_since`; the next
+tick syncs again. `cc doctor` shows the sync as PASS "off on purpose since <date>" while `off_since` is set.
+The rest of this section describes the sync as it ran.
+
 Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai page, **Approval Desk**
 (https://claude.ai/artifact/LQeuzmTHsELwb8mu9C1yFj, source `docs/pages/cc-approvals.html`, tracker config
 `prompts.conduct.sync.page_url`). Capabilities `db` (root rule: read owner, write owner), `user`, `assets`.
@@ -1784,6 +1792,11 @@ Tests:
   line's `CC_CLAUDE_BIN` and ran the real `claude` instead of the fake.
 
 ## Desk files: board.json and the inbox (CC72, 2026-11-29)
+
+**CC76 (2026-12-04):** `/master-admin/cc` is the only desk; the Artifact sync is off (see "The approval page and
+its sync"). `cc doctor`'s Coordinator section checks the desk folder: `desk board` FAILs when `board.json` is over
+5 minutes old or missing; `desk inbox` WARNs on a press file (`*.json`) left over 10 minutes, naming it;
+`desk bad presses` WARNs on a `.bad` file from the last 24 hours.
 
 The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admin/cc` (owner, 11-29; plan:
 `Documentation/Command-Center-Desk-Plan-2026-11-29.md`, pages CC73-CC75). The page and the conductor tick exchange

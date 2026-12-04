@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -531,6 +532,71 @@ def test_sync_folder_must_be_outside_dot_claude_and_writable(tmp_path):
     assert got["approval page"].status == "WARN"
     got, _, _ = _coord(tmp_path / "e", {"sync": {"page_url": "http://x/y"}})
     assert got["approval page"].status == "WARN"
+
+
+# CC76 (#1450): the desk (/master-admin/cc) is the only desk; the Artifact sync is off on purpose ---------------------
+
+def _desk(tmp_path, board_age=None, files=()):
+    """A desk folder: ``board.json`` ``board_age`` seconds old (None = none), ``files`` = ((name, age seconds), ...)."""
+    d = tmp_path / "desk"
+    (d / "inbox").mkdir(parents=True)
+    now = time.time()
+    if board_age is not None:
+        (d / "board.json").write_text("{}")
+        os.utime(d / "board.json", (now - board_age, now - board_age))
+    for name, age in files:
+        (d / "inbox" / name).write_text("{}")
+        os.utime(d / "inbox" / name, (now - age, now - age))
+    return {"desk": {"enabled": True, "dir": str(d)}}
+
+
+def test_desk_board_age_fresh_passes_old_or_missing_fails(tmp_path):
+    got, _, _ = _coord(tmp_path / "a", _desk(tmp_path / "a", board_age=60))
+    assert got["desk board"].status == "PASS"
+    got, _, _ = _coord(tmp_path / "b", _desk(tmp_path / "b", board_age=6 * 60))
+    assert got["desk board"].status == "FAIL" and "6 min" in got["desk board"].text and got["desk board"].fix
+    got, _, _ = _coord(tmp_path / "c", _desk(tmp_path / "c"))
+    assert got["desk board"].status == "FAIL" and "no board.json" in got["desk board"].text
+
+
+def test_desk_is_not_checked_when_off(tmp_path):
+    got, _, _ = _coord(tmp_path, {})
+    assert not any(n.startswith("desk ") for n in got)
+
+
+def test_desk_inbox_file_older_than_10_minutes_warns_and_names_it(tmp_path):
+    old = (("a1.json", 11 * 60), ("a2.done", 3600), ("a3.json.tmp", 3600), ("a4.json", 60))
+    got, _, _ = _coord(tmp_path, _desk(tmp_path, board_age=10, files=old))
+    c = got["desk inbox"]
+    assert c.status == "WARN" and "a1.json" in c.text and "a4.json" not in c.text and "a2" not in c.text and c.fix
+    got, _, _ = _coord(tmp_path / "b", _desk(tmp_path / "b", board_age=10, files=(("a4.json", 60),)))
+    assert got["desk inbox"].status == "PASS"
+
+
+def test_desk_inbox_missing_warns(tmp_path):
+    conduct = _desk(tmp_path, board_age=10)
+    (tmp_path / "desk" / "inbox").rmdir()
+    got, _, _ = _coord(tmp_path, conduct)
+    assert got["desk inbox"].status == "WARN" and "no inbox" in got["desk inbox"].text
+
+
+def test_desk_bad_file_from_the_last_24_hours_warns(tmp_path):
+    got, _, _ = _coord(tmp_path, _desk(tmp_path, board_age=10, files=(("b1.bad", 3600), ("b2.bad", 25 * 3600))))
+    c = got["desk bad presses"]
+    assert c.status == "WARN" and "b1.bad" in c.text and "b2.bad" not in c.text and c.fix
+    got, _, _ = _coord(tmp_path / "b", _desk(tmp_path / "b", board_age=10, files=(("b2.bad", 25 * 3600),)))
+    assert got["desk bad presses"].status == "PASS"
+
+
+def test_sync_off_on_purpose_passes_with_its_date(tmp_path):
+    sync = {"enabled": False, "off_since": "2026-12-04", "page_url": "https://claude.ai/artifact/abc",
+            "dir": str(tmp_path / "s")}
+    got, _, _ = _coord(tmp_path, {"sync": sync})
+    c = got["approval page"]
+    assert c.status == "PASS" and "off on purpose since 2026-12-04" in c.text and "enabled" in c.text
+    assert "sync folder" not in got
+    got, _, _ = _coord(tmp_path / "b", {"sync": {k: v for k, v in sync.items() if k != "page_url"}})
+    assert got["approval page"].status == "PASS" and "off on purpose" in got["approval page"].text
 
 
 # CC65: hand sessions outside tmux (a fake process tree: {pid: (ppid, comm)})
