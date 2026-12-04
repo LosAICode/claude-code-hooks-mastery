@@ -679,15 +679,26 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         if row and row.get("sessionId") != e.get("sid"):
             e["sid"] = row["sessionId"]
         sid, status = e.get("sid"), inp["status"].get(ref)
-        if sid and e.get("retired") and inp["holder"].get(ref) != sid and sid in inp["live"]:
-            acts.append({"do": "claim", "ref": ref, "sid": sid})
         mine = [a for a in asks if a.get("prompt") == ref and _epoch(a.get("at")) >= e["launched_at"] - 1]
         due = [a for a in mine if a.get("answer_kind") and not a.get("applied_at")]
         report = {"ref": ref, "sid": sid, "stage": e["stage"], "agent": (row or {}).get("status"),
                   "since": e["stage_at"]}
         if e["state"] == "parked":
-            out["rows"].append({**report, "state": "parked"})
+            out["rows"].append({**report, "state": "parked", **({"why": e["why"]} if e.get("why") else {})})
             continue
+        holder = inp["holder"].get(ref)
+        if (holder and holder in inp["live"] and holder != sid and holder not in (e.get("retired") or [])
+                and status not in FINISHED):  # a finished prompt's copy is stopped and dropped below
+            # CC104 (ux/UX18 12-03): another live session holds the prompt, so this copy only duplicates it: parked as
+            # a Hold would, whatever the answer, and no "stalled" card is filed for it
+            why = f"held by live session {short_id(holder)}"
+            acts.append({"do": "park", "ref": ref, "ask_id": due[0]["id"] if due else None, "sid": sid,
+                         "argv": [_bin(c), "stop", short_id(sid)] if sid else None, "why": why})
+            e.update(state="parked", why=why)
+            out["rows"].append({**report, "state": "parked", "why": why})
+            continue
+        if sid and e.get("retired") and holder != sid and sid in inp["live"]:
+            acts.append({"do": "claim", "ref": ref, "sid": sid})
         live_sid = sid or (e.get("retired") or [None])[-1]
         if due and live_sid is None:  # answered before the launch shows in `claude agents`: resume next tick
             out["rows"].append({**report, "state": e["state"]})
@@ -699,6 +710,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                 acts.append({"do": "park", "ref": ref, "ask_id": ask["id"], "sid": sid,
                              "argv": [_bin(c), "stop", short_id(sid)] if sid else None})
                 e["state"] = "parked"
+                e.pop("why", None)
             else:  # resumed below, once every session is counted: an answer waits for memory like a start does
                 e["state"] = "queued"
                 resumes.append((ask, e, report, live_sid, nxt))
@@ -903,7 +915,8 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
             file = a.get("file") or (final_report(ref, a["final_of"]) if a.get("final_of") else None)
             pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=file, now=now)
         elif do == "park":
-            pa.mark_applied(a["ask_id"], now=now)
+            if a.get("ask_id"):  # CC104: a held copy is parked with no answer too
+                pa.mark_applied(a["ask_id"], now=now)
             if a.get("argv"):
                 stop(ref, a["sid"], a["argv"][0])
         elif do == "resume":
@@ -1164,7 +1177,7 @@ def command_line(a: dict[str, Any]) -> str:
     if a["do"] == "stop":
         return f"stop {a['ref']}: {shlex.join(a['argv'])}"
     if a["do"] == "park":
-        return f"park {a['ref']} (ask {a['ask_id']} held)"
+        return f"park {a['ref']} ({a['why']})" if a.get("why") else f"park {a['ref']} (ask {a['ask_id']} held)"
     if a["do"] == "claim":
         return f"re-claim {a['ref']} for {a['sid']}"
     if a["do"] == "free":
