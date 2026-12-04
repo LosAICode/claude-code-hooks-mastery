@@ -15,7 +15,10 @@ The page (a NeuroGenServer master-admin route, CC73-CC75) and the conductor tick
 Kinds: ``answer`` (``ask_id``, ``answer_kind`` approve|change|hold, ``text``), ``start`` / ``cancel`` / ``remove``
 (``ref``), ``queue`` (``text`` close|open), ``pause`` / ``resume`` (``prompts.conduct.enabled``), ``auto_start`` and
 ``auto_approve`` (``text`` on|off), ``stop`` (``sid``) and ``message`` (``sid``, ``text``; CC89), ``sid`` a full session
-id. No kind restarts a unit or spends credits. The only command a kind runs itself is ``stop``'s: one ``claude stop <short
+id; CC78: ``accept`` / ``drop`` (``ref``) and ``merge`` (``ref``, ``into``); CC75: ``decision`` (``ref`` and one of
+``text`` or ``answers`` ``{"<part n>": words}``: CC71's ``write_needs_answer``), ``adopt`` (``ref``: CC70's
+``adopt_queue``) and ``deploy_request`` (``text`` optional: one owner note, ``prompt_requests.desk_ask``). These three
+refuse any field outside their own. No kind restarts a unit or spends credits. The only command a kind runs itself is ``stop``'s: one ``claude stop <short
 id>``, for a background session this tick listed.
 Inbox presses never read or move the Artifact's ``start_applied_at`` mark: they are ordered by their own ``at``.
 """
@@ -42,7 +45,12 @@ TEXT_CAP = 4000
 FILE_MAX = 700_000  # CC87: board.json's size, in bytes
 ROWS_KEPT = 200
 KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve", "stop",
-         "message", "accept", "drop", "merge")  # CC78: the last three answer a prompt a session filed
+         "message", "accept", "drop", "merge",  # CC78: these three answer a prompt a session filed
+         "decision", "adopt", "deploy_request")  # CC75
+BASE_FIELDS = frozenset(("v", "id", "kind", "at", "by"))
+NEW_FIELDS = {"decision": frozenset(("ref", "text", "answers")), "adopt": frozenset(("ref",)),
+              "deploy_request": frozenset(("text",))}  # CC75: any other field makes the file .bad
+PART = re.compile(r"^[1-9][0-9]{0,2}$")
 SID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -122,6 +130,11 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
             return f"{k} must be text"
     if len(str(got.get("text") or "")) > TEXT_CAP:
         return "text too long"
+    if kind in NEW_FIELDS:
+        extra = sorted(set(got) - BASE_FIELDS - NEW_FIELDS[kind])
+        if extra:
+            return f"unknown field {extra[0][:40]}"
+        return _check_new(kind, got, known_ref)
     if kind == "answer":
         if not (isinstance(got.get("ask_id"), str) and got["ask_id"]):
             return "missing ask_id"
@@ -145,6 +158,34 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
     return None
 
 
+def _check_new(kind: str, got: dict[str, Any], known_ref: Callable[[str], bool]) -> str | None:
+    """CC75: ``decision`` (``ref``, one of ``text`` or ``answers`` {part number: words}), ``adopt`` (``ref``),
+    ``deploy_request`` (``text`` optional)."""
+    if kind == "deploy_request":
+        return None
+    if not (isinstance(got.get("ref"), str) and got["ref"]):
+        return "missing ref"
+    if not known_ref(got["ref"]):
+        return "ref names no prompt"
+    if kind == "adopt":
+        return None
+    text, answers = got.get("text"), got.get("answers")
+    if (text is None) == (answers is None):
+        return "a decision carries text or answers, one of them"
+    if text is not None:
+        return None if text.strip() else "missing text"
+    if not (isinstance(answers, dict) and answers):
+        return "answers must be {part number: words}"
+    for n, w in answers.items():
+        if not PART.match(str(n)):
+            return "an answer names a part by its number"
+        if not (isinstance(w, str) and w.strip()):
+            return f"answer {n} is empty"
+        if len(w) > TEXT_CAP:
+            return f"answer {n} too long"
+    return None
+
+
 def _park(path: Path, suffix: str, now: float) -> None:
     """Rename ``<id>.json`` to ``<id><suffix>`` (a unique name if one is there already); stamped now for the prune."""
     dest = path.with_suffix(suffix)
@@ -160,13 +201,25 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
           auto_approve: Callable[[bool], Any] | None = None, resume_on: Callable[[], Any] | None = None,
           auto_start: Callable[[bool], Any] | None = None, stop: Callable[[str], tuple[bool, str]] | None = None,
           message: Callable[[str, str], tuple[bool, str]] | None = None,
-          filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None) -> tuple[bool, str]:
+          filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None,
+          decision: Callable[[str, str | dict[str, str]], tuple[bool, str]] | None = None,
+          adopt: Callable[[str], tuple[bool, str]] | None = None,
+          deploy_request: Callable[[str], tuple[bool, str]] | None = None) -> tuple[bool, str]:
     """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates.
     CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls;
     CC84: ``resume_on`` is ``cc conduct on``'s and ``auto_start`` ``cc conduct auto-start on|off``'s;
     CC89: ``stop`` and ``message`` are ``command_center.desk_stop`` and ``desk_message``;
-    CC78: ``filed(kind, ref, into)`` calls what ``cc accept|drop|merge`` call."""
+    CC78: ``filed(kind, ref, into)`` calls what ``cc accept|drop|merge`` call;
+    CC75: ``decision(ref, text | {part: words})`` is CC71's ``write_needs_answer``, ``adopt(ref)`` CC70's
+    ``adopt_queue`` and ``deploy_request(text)`` writes the owner's note (``prompt_requests.desk_ask``)."""
     kind = got["kind"]
+    if kind == "decision":
+        words = got["answers"] if got.get("answers") is not None else got["text"]
+        return decision(got["ref"], words) if decision else (False, "decision: not available here")
+    if kind == "adopt":
+        return adopt(got["ref"]) if adopt else (False, "adopt: not available here")
+    if kind == "deploy_request":
+        return deploy_request(got.get("text") or "") if deploy_request else (False, "deploy request: not available here")
     if kind in ("accept", "drop", "merge"):
         return filed(kind, got["ref"], got.get("into")) if filed else (False, f"{kind}: not available here")
     if kind == "stop":
@@ -205,7 +258,10 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
             resume_on: Callable[[], Any] | None = None, auto_start: Callable[[bool], Any] | None = None,
             stop: Callable[[str], tuple[bool, str]] | None = None,
             message: Callable[[str, str], tuple[bool, str]] | None = None,
-            filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None) -> dict[str, int]:
+            filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None,
+            decision: Callable[[str, str | dict[str, str]], tuple[bool, str]] | None = None,
+            adopt: Callable[[str], tuple[bool, str]] | None = None,
+            deploy_request: Callable[[str], tuple[bool, str]] | None = None) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
     ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick)."""
     d = Path(directory)
@@ -242,7 +298,7 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
     for _, fid, path, got in sorted(good, key=lambda g: (g[0], g[1])):
         try:
             ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start,
-                             stop, message, filed)
+                             stop, message, filed, decision, adopt, deploy_request)
         except Exception as e:  # noqa: BLE001 - the file stays; the next tick tries again
             rows = [r for r in rows if r.get("id") != fid]  # one row per waiting press, not one per tick
             rows.append(_row(fid, got["kind"], got["at"], now, False, f"not applied, kept: {type(e).__name__}: {e}"))
@@ -296,7 +352,7 @@ def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], result
     return fit_questions(fit_sessions({
         "v": 1, "written_at": _iso(now), "conductor": conductor, "sessions": sessions, "board": board,
         "needs_all": needs_all, "done_recent": done_recent,
-        **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready")},
+        **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready", "deploy_asked")},
         "results": results[-RESULTS_CAP:]}))
 
 

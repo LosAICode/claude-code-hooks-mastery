@@ -339,6 +339,112 @@ def test_accept_drop_merge_kinds_call_the_same_functions(tmp_path, cbox, monkeyp
     assert run("accept", "ops/CC99") == 0 and calls[-1] == ("accept", "ops/CC99")
 
 
+def test_decision_calls_cc71_apply_once(tmp_path, cbox, monkeypatch):
+    """CC75: a ``decision`` press reaches CC71's ``write_needs_answer``: one text as ``answered: <text>``, answers per
+    part as ``{n: words}``; once each; a refusal is a finished result (``.done``, ok false), not a retry."""
+    import command_center as cc
+
+    calls = []
+
+    def wna(view, ref, words):
+        calls.append((ref, words))
+        if words == "answered: refuse me":
+            raise ValueError(f"{ref} asks the owner nothing now")
+        return f"{ref}: needs_owner ok"
+    monkeypatch.setattr(cc, "write_needs_answer", wna)
+    _, desk = desk_config(tmp_path, cap=0)
+    press(desk, "a", "decision", at="2026-10-30T15:01:00-04:00", ref="ops/CC99", text="no longer needed (owner, desk)")
+    press(desk, "b", "decision", at="2026-10-30T15:02:00-04:00", ref="ops/CC99", answers={"2": "yes", "3": "B"})
+    press(desk, "c", "decision", at="2026-10-30T15:03:00-04:00", ref="ops/CC99", text="refuse me")
+    assert run("conduct") == 0
+    assert calls == [("ops/CC99", "answered: no longer needed (owner, desk)"),
+                     ("ops/CC99", {"2": "yes", "3": "B"}), ("ops/CC99", "answered: refuse me")]
+    got = {r["id"]: (r["ok"], r["text"]) for r in results(desk)}
+    assert got["a"] == (True, "decision: ops/CC99: needs_owner ok") and got["b"][0] is True
+    assert got["c"] == (False, "decision: ops/CC99 asks the owner nothing now")
+    assert sorted(p.name for p in (desk / "inbox").iterdir()) == ["a.done", "b.done", "c.done"]
+    assert run("conduct") == 0 and len(calls) == 3  # once only
+
+
+def test_adopt_calls_cc70_adopt_and_refuses_a_live_holder(tmp_path, cbox, monkeypatch):
+    """CC75: an ``adopt`` press goes through CC70's ``adopt_queue``; the real one refuses a prompt whose session is
+    live, and the refusal is the press's result."""
+    import command_center as cc
+
+    sid = "abcd1234-0000-0000-0000-000000000098"
+    write_prompt(cbox, "ops/Ops-CC98-X.md", {"id": "CC98", "status": "on-branch", "session_id": sid})
+    _, desk = desk_config(tmp_path, cap=0)
+    real, calls = cc.adopt_queue, []
+    monkeypatch.setattr(cc, "adopt_queue", lambda v, ref, c: calls.append(ref) or real(v, ref, c))
+    monkeypatch.setattr(cc, "hand_live", lambda view: {sid: {"tty": "pts/3", "name": None}})
+    press(desk, "a", "adopt", ref="ops/CC98")
+    assert run("conduct") == 0
+    assert calls == ["ops/CC98"]
+    (row,) = results(desk)
+    assert row["ok"] is False and row["text"].startswith("adopt: ") and "abcd1234" in row["text"]
+    assert (pcd.load_state().get("adopt") or []) == [] and (desk / "inbox" / "a.done").exists()
+    monkeypatch.setattr(cc, "adopt_queue", lambda v, ref, c: calls.append(ref) or f"adopt {ref}: the next tick will x\n  y")
+    press(desk, "b", "adopt", ref="ops/CC98")
+    assert run("conduct") == 0
+    assert calls == ["ops/CC98", "ops/CC98"] and results(desk)[-1]["text"] == "adopt ops/CC98: the next tick will x"
+    assert run("conduct") == 0 and len(calls) == 2
+
+
+def test_deploy_request_writes_a_note_and_runs_nothing(tmp_path, cbox, monkeypatch, capsys):
+    """CC75: Request deploy writes one owner note (``deploys/desk_asks.jsonl``): no request row, no restart; ``requests``
+    lists it and board.json carries it until the next deploy record."""
+    import subprocess
+
+    import prompt_requests as pq
+
+    _, desk = desk_config(tmp_path, cap=0)
+    real, argvs = subprocess.run, []
+    monkeypatch.setattr(subprocess, "run", lambda argv, *a, **k: argvs.append(list(argv)) or real(argv, *a, **k))
+    press(desk, "d", "deploy_request", text="ship CC75 please")
+    assert run("conduct") == 0
+    assert pq.load() == []  # no request row
+    (ask,) = pq.desk_asks()
+    assert ask["text"] == "ship CC75 please" and ask["by"] == "desk"
+    assert not [a for a in argvs if any(w in " ".join(map(str, a)) for w in ("systemctl", "restart", "deploy-run"))]
+    (row,) = results(desk)
+    assert row["ok"] and row["text"].startswith("the owner asked for a deploy from the desk at ")
+    doc = json.loads((desk / "board.json").read_text())
+    assert doc["deploy_asked"]["line"] == pq.desk_ask_line(ask) and doc["deploy_asked"]["n"] == 1
+    capsys.readouterr()
+    assert run("requests") == 0
+    assert pq.desk_ask_line(ask) in capsys.readouterr().out
+    rec = pq.deploys_dir() / "20991231T000000-ok.json"
+    rec.write_text(json.dumps({"id": "x", "started": ask["at"] + 1, "end": ask["at"] + 2, "result": "ok"}))
+    assert run("conduct") == 0
+    assert json.loads((desk / "board.json").read_text())["deploy_asked"] is None  # a deploy ran since
+
+
+@pytest.mark.parametrize("kind,kw,why", [
+    ("decision", {"ref": "ops/CC1", "text": "x", "into": "ops/CC2"}, "unknown field into"),
+    ("adopt", {"ref": "ops/CC1", "text": "x"}, "unknown field text"),
+    ("deploy_request", {"ref": "ops/CC1"}, "unknown field ref"),
+    ("decision", {"ref": "ops/CC1", "text": "x", "answers": {"1": "y"}}, "a decision carries text or answers"),
+    ("decision", {"ref": "ops/CC1"}, "a decision carries text or answers"),
+    ("decision", {"ref": "ops/CC1", "answers": {"one": "y"}}, "an answer names a part by its number"),
+    ("decision", {"ref": "ops/CC1", "answers": {"2": " "}}, "answer 2 is empty"),
+    ("decision", {"ref": "ops/NOPE", "text": "x"}, "ref names no prompt"),
+    ("adopt", {}, "missing ref"),
+])
+def test_unknown_new_kind_field_is_bad(tmp_path, kind, kw, why):
+    """CC75: the three new kinds refuse any field outside their own (and a malformed decision); nothing is applied.
+    An old kind keeps its CC72 shape: an extra field there is still taken."""
+    r, seen = Rec(), []
+    press(tmp_path, "n", kind, **kw)
+    counts = pdesk.take_in(tmp_path, T, set(), r.answer, r.pause_off, r.queue_op, r.known,
+                           decision=lambda *a: seen.append(a) or (True, "x"),
+                           adopt=lambda *a: seen.append(a) or (True, "x"),
+                           deploy_request=lambda *a: seen.append(a) or (True, "x"))
+    assert counts["bad"] == 1 and seen == [] and (tmp_path / "inbox" / "n.bad").exists()
+    assert results(tmp_path)[-1]["text"].startswith(f"malformed: {why}")
+    press(tmp_path, "o", "start", ref="ops/CC1", extra="kept as before")
+    assert r.take(tmp_path)["taken"] == 1 and r.ops == [("start", "ops/CC1")]
+
+
 def test_board_filed_rows_are_redacted_and_capped(tmp_path, cbox):
     desk = tmp_path / "desk"
     c = json.loads((tmp_path / "config.json").read_text())

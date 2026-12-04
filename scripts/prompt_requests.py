@@ -75,6 +75,46 @@ def add(prompt: str, note: str | None, session: str | None, now: float | None = 
     return row
 
 
+def desk_asks_path() -> Path:
+    return deploys_dir() / "desk_asks.jsonl"
+
+
+def desk_ask(text: str | None, now: float | None = None) -> dict[str, Any]:
+    """CC75: the owner pressed Request deploy on ``/master-admin/cc``. One note line, never a request: it names no
+    prompt, changes no deploy-ready verdict and starts nothing (a restart needs the owner's words in a session)."""
+    now = time.time() if now is None else now
+    row = {"ts": datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"), "at": now,
+           "text": (text or "").strip()[:4000], "by": "desk"}
+    with _locked():
+        with open(desk_asks_path(), "a") as f:
+            f.write(json.dumps(row) + "\n")
+    return row
+
+
+def desk_asks(since: float | None = None) -> list[dict[str, Any]]:
+    """CC75: the desk's deploy asks made after ``since`` (the last deploy's time; None = all), oldest first."""
+    out = []
+    try:
+        text = desk_asks_path().read_text()
+    except OSError:
+        return []
+    for line in text.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("at"), (int, float)) and (since is None or row["at"] > since):
+            out.append(row)
+    return sorted(out, key=lambda r: r["at"])
+
+
+def desk_ask_line(row: dict[str, Any]) -> str:
+    """``the owner asked for a deploy from the desk at HH:MM`` (and the owner's words, if any)."""
+    hm = datetime.fromtimestamp(float(row["at"])).strftime("%H:%M")
+    words = str(row.get("text") or "").strip()
+    return f"the owner asked for a deploy from the desk at {hm}" + (f': "{words[:200]}"' if words else "")
+
+
 def update(match: Callable[[dict[str, Any]], bool], changes: dict[str, Any]) -> list[dict[str, Any]]:
     """Merge ``changes`` into every request ``match`` picks; the rows changed."""
     with _locked() as path:

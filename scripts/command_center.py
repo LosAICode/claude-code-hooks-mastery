@@ -1337,6 +1337,15 @@ def deploy_needs_row(ld: dict[str, Any] | None) -> dict[str, Any] | None:
             "where": NEEDS_WHERE["deploy"], "links": [], "quick": [], "id": "deploy"}
 
 
+def deploy_asked() -> dict[str, Any] | None:
+    """CC75: the newest Request deploy press since the last deploy record, ``{at, line}``; None once a deploy ran."""
+    import prompt_requests as pq
+    import prompt_run as prun
+
+    asks = pq.desk_asks(prun.last_deploy())
+    return {"at": _iso(asks[-1]["at"]), "line": pq.desk_ask_line(asks[-1]), "n": len(asks)} if asks else None
+
+
 def desk_extras(view: View) -> tuple[dict[str, Any], list[str]]:
     """CC72: what ``board.json`` carries beside the board: status per module, proofs owed, the last deploy and the
     deploy-ready verdict (cheap checks). A part that fails is None and named; it never stops the write."""
@@ -1344,7 +1353,8 @@ def desk_extras(view: View) -> tuple[dict[str, Any], list[str]]:
 
     parts: dict[str, Callable[[], Any]] = {
         "modules": lambda: project_summaries(view), "proofs_owed": lambda: proofs_owed(view),
-        "last_deploy": prun.last_deploy_record, "deploy_ready": lambda: deploy_ready_cheap(view)}
+        "last_deploy": prun.last_deploy_record, "deploy_ready": lambda: deploy_ready_cheap(view),
+        "deploy_asked": deploy_asked}
     out: dict[str, Any] = {}
     errs = []
     for k, f in parts.items():
@@ -4471,6 +4481,26 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             rescan()
             return True, f"{kind}: {line}"
 
+        def decision(ref: str, words: str | dict[str, str]) -> tuple[bool, str]:  # CC75: CC71's, from the page
+            try:
+                line = write_needs_answer(view, ref, words if isinstance(words, dict) else f"answered: {words}")
+            except (ValueError, LookupError) as e:
+                return False, f"decision: {e}"
+            rescan()
+            return True, f"decision: {line}"
+
+        def adopt(ref: str) -> tuple[bool, str]:  # CC75: CC70's; this tick holds the tick lock already
+            try:
+                line = adopt_queue(view, ref, c)
+            except (ValueError, LookupError) as e:
+                return False, f"adopt: {e}"
+            return True, line.splitlines()[0]
+
+        def deploy_request(text: str) -> tuple[bool, str]:  # CC75: a note only; no request row, nothing run
+            import prompt_requests as pq
+
+            return True, pq.desk_ask_line(pq.desk_ask(text, view.now))
+
         def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
             try:
                 r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
@@ -4506,7 +4536,8 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                                                resume_on=resume_on, auto_start=auto_start,
                                                stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
                                                message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
-                                               filed=filed)
+                                               filed=filed, decision=decision, adopt=adopt,
+                                               deploy_request=deploy_request)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -6609,11 +6640,14 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
         return close_request(view, args.close, args.owner, args.proof)
     if args.reopen:
         return reopen_request(args.reopen)
+    import prompt_run as prun
+
     stale = stale_requests(view)
     rows = [r for r in pq.load() if args.all or r.get("state") not in pq.REQUEST_CLOSED]
+    asks = pq.desk_asks(prun.last_deploy())  # CC75: Request deploy presses since the last deploy (notes, not requests)
     if args.json:
-        print(json.dumps({"now": _iso(view.now), "requests": [{**r, "stale": r["id"] in stale} for r in rows]},
-                         indent=1, default=str))
+        print(json.dumps({"now": _iso(view.now), "requests": [{**r, "stale": r["id"] in stale} for r in rows],
+                          "desk_asks": asks}, indent=1, default=str))
         return 0
     ref_w = max(col_widths(view)[1], max((len(str(r.get("prompt"))) + 1 for r in rows), default=0))
     lines = [f"Deploy requests · {datetime.fromtimestamp(view.now).strftime('%Y-%m-%d %H:%M')} · {len(rows)}"
@@ -6627,7 +6661,12 @@ def cmd_requests(view: View, args: argparse.Namespace) -> int:
     n = sum(r["id"] in stale for r in rows)
     if n:
         lines += ["", f"{n} stale (the prompt is deployed or done): `requests --close-stale` closes them"]
-    print(wrap_text("\n".join(lines if rows else lines + ["  none"])))
+    if not rows:
+        lines.append("  none")
+    if asks:
+        lines += ["", "From the desk (asks only; a restart needs the owner's OK in a session):"]
+        lines += [f"  {pq.desk_ask_line(a)}" for a in asks]
+    print(wrap_text("\n".join(lines)))
     return 0
 
 

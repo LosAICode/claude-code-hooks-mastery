@@ -1782,7 +1782,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   NeuroGenServer's `var/` is the web units' writable data dir, and git ignores it.
 - **`board.json`, out.** Every tick that got its inputs writes it last, with the Artifact sync on or off. A tick that
   exits early writes nothing: another tick holds the lock, or `claude agents` failed. The page shows the board's age.
-  Shape: `{v: 1, written_at, conductor, sessions, board, needs_all, done_recent, modules, proofs_owed, last_deploy, deploy_ready, results}`.
+  Shape: `{v: 1, written_at, conductor, sessions, board, needs_all, done_recent, modules, proofs_owed, last_deploy, deploy_ready, deploy_asked, results}`.
   - `conductor` (CC84) is the page's top line: `{enabled, auto_start, auto_approve_plans, cap_mode, cap, working,
     cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
     sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
@@ -1818,6 +1818,7 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   - `proofs_owed` is `proofs_owed()`, which reads `owed_rows`.
   - `last_deploy` is `prompt_run.last_deploy_record()`.
   - `deploy_ready` is `deploy_ready_cheap()`: `{ok, waits, line}` from the cheap checks only, the line `/cc` prints.
+  - `deploy_asked` (CC75) is the newest Request deploy press since the last deploy record, `{at, line, n}`, or `null`.
   - `results` holds the last 50 presses.
 
   The file is written to a temp file in the same folder, then `os.replace`d, with mode 0600. Every string passes
@@ -1845,6 +1846,18 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     owner's words from the desk. Hand terminals can get one, `cc-sync-*` sessions cannot. A busy session reads it at its
     next Bash call; any other one at its next prompt, answer or resume. It wakes nobody. It is **not an owner OK** for a
     restart, a cost or a delete: `prompt_quote` reads only what the owner typed in that session.
+  - `decision` (CC75): `ref` and exactly one of `text` or `answers` (`{"<part n>": words}`). It goes through CC71's
+    `write_needs_answer`: `text` as `answered: <text>`, `answers` per part (the others stay open). "No longer needed"
+    on the page is `text: "no longer needed (owner, desk)"`. A refusal (closed prompt, nothing asked, unknown part) is
+    a finished result with `ok: false`, not a retry. Like CC71's, it is not an owner OK for a restart.
+  - `adopt` (CC75): `ref`. CC70's `adopt_queue`, under the tick's own lock: refused for a live holder, a status other
+    than on-branch or running, or a ref the conductor tracks; otherwise the next decide adopts it.
+  - `deploy_request` (CC75): `text` optional. One line in `<tracker>/deploys/desk_asks.jsonl`
+    (`prompt_requests.desk_ask`), never a request row: it names no prompt, changes no deploy-ready verdict and runs
+    nothing. `/cc requests` lists the asks since the last deploy record under "From the desk"; `board.json` carries the
+    newest as `deploy_asked: {at, line, n}` until that record. A restart still needs the owner's words in a session.
+  - These three refuse any field outside `v, id, kind, at, by` and their own: such a file is `.bad`. The older kinds
+    keep their CC72 shape.
 
   `start` (or the Artifact's adopt) of a **parked** prompt resumes its own conversation (CC89, `unpark`): it records one
   answered ask, and `decide` resumes it as it does any answer. Before CC89 a parked entry could not come back.
