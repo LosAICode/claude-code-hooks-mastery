@@ -3907,11 +3907,16 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
                 hits = sorted(glob.glob(str(plans / f"*{glob.escape(sid)}*.md")), key=os.path.getmtime)
                 if hits:
                     plan_files[sid] = hits[-1]
+    tree = pcd.proc_tree()
+    hand = [a for a in agents if a.get("pid") and a.get("kind") == "interactive"]
     return {"now": view.now, "cfg": c, "agents": agents, "asks": pa.load(),
             "status": {ref_of(p): p.status for p in view.prompts},
             "holder": {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")},
             "live": set(view.live), "candidates": cands, "guard": slots.guard_reason(), "pace": pace,
-            "plan_files": plan_files, "mem_gb": mem_gb}, None
+            "plan_files": plan_files, "mem_gb": mem_gb,
+            "idle_procs": pcd.idle_procs(state, agents, tree),  # CC97
+            "hand_mb": (len(hand), sum(pcd.tree_mb(int(a["pid"]), tree) for a in hand)),  # reported, never closed
+            "own_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")}, None
 
 
 def conduct_candidates(view: View, umap: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -4222,6 +4227,22 @@ def desk_target(agents: list[dict[str, Any]], state: dict[str, Any], sid: str
     return row, ref
 
 
+def stop_refusal_for(view: View, sid: str, pid: Any) -> str | None:
+    """CC89/CC97: why session ``sid`` (process ``pid``) must not be stopped now: restart window, deploy locks, a merge
+    or commit under its process, a half-done merge in either repo. The desk's stop and the tick's free share it."""
+    import prompt_conduct as pcd
+    import prompt_ready as pr
+    import prompt_run as prun
+    import session_tracker
+
+    try:
+        lock = prun.lock_path(view.unit_map())
+    except (OSError, ValueError):
+        lock = prun.DEPLOY_LOCK
+    return pr.stop_refusal(sid, pid, session_tracker.restart_window(view.cfg, view.now),
+                           [lock, pr.DEPLOY_RUN_LOCK], [os.path.expanduser(str(view.spec["repo"])), str(pcd.REPO)])
+
+
 def desk_stop(view: View, c: dict[str, Any], agents: list[dict[str, Any]], sid: str,
               run: Callable[[list[str], dict[str, str]], tuple[int, str]]) -> tuple[bool, str]:
     """CC89: the desk's ``stop``: one ``claude stop`` for a listed background session, its conductor entry parked, its open
@@ -4229,10 +4250,7 @@ def desk_stop(view: View, c: dict[str, Any], agents: list[dict[str, Any]], sid: 
     holds the tick lock. The agents row is marked stopped, for this tick's board."""
     import prompt_asks as pa
     import prompt_conduct as pcd
-    import prompt_ready as pr
-    import prompt_run as prun
     import prompt_sync as ps
-    import session_tracker
 
     state, short = pcd.load_state(), pcd.short_id(sid)
     row, ref = desk_target(agents, state, sid)
@@ -4243,18 +4261,15 @@ def desk_stop(view: View, c: dict[str, Any], agents: list[dict[str, Any]], sid: 
             return False, f"stop {short}: refused, it is a sync session (it ends by itself)"
         if row.get("kind") != "background":
             return False, f"stop {short}: refused, close it in its terminal"
-        try:
-            lock = prun.lock_path(view.unit_map())
-        except (OSError, ValueError):
-            lock = prun.DEPLOY_LOCK
-        why = pr.stop_refusal(sid, row.get("pid"), session_tracker.restart_window(view.cfg, view.now),
-                              [lock, pr.DEPLOY_RUN_LOCK], [os.path.expanduser(str(view.spec["repo"])), str(pcd.REPO)])
+        why = stop_refusal_for(view, sid, row.get("pid"))
         if why:
             return False, f"stop {short}: refused, {why}. Try again later"
-        rc, text = run([c["claude_bin"], "stop", short], {})
+        rc, text, got = pcd.stop_session(run, c["claude_bin"], sid)  # CC97: and what it left with that id
         if rc != 0:
             return False, f"stop {short} failed (exit {rc}): {' '.join(text.split())[:160]}"
         row.update(pid=None, status=None, state="stopped")
+        tail = pcd.leftover_line(got)
+        short = f"{short} ({tail})" if tail else short
     if ref is None:
         return True, f"stopped {short}; its conversation is kept (/resume {sid})"
     state["sessions"][ref].update(sid=sid, state="parked")
@@ -4563,7 +4578,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             def claim(ref: str, sid: str) -> int:
                 return cmd_claim(View(view.cfg, view.now), parse_args(["claim", ref, "--session", sid]))
 
-            errors = pcd.apply(out, run, view.now, claim)
+            errors = pcd.apply(out, run, view.now, claim, lambda sid, pid: stop_refusal_for(view, sid, pid))
             pcd.save_state(out["state"])
             try:  # CC91: a stalled card says why; after save_state, so a failure never loses a launch
                 pcd.name_causes(pa.load())
@@ -5300,11 +5315,14 @@ def conduct_sync(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[
         name = (sst.get("running") or {}).get("name")
         for a in inp["agents"]:
             if a.get("name") == name and a.get("pid") and a.get("sessionId"):
-                run([c["claude_bin"], "stop", pcd.short_id(a["sessionId"])])
+                pcd.stop_session(lambda argv, env: run(argv), c["claude_bin"], a["sessionId"])  # CC97
         sync.setdefault("msgs", []).append(ps.timed_out(sst))  # CC83: pushed again next tick
         sync["board_error"] = sst["board_error"]
+    full = {pcd.short_id(a["sessionId"]): a["sessionId"] for a in inp["agents"] if a.get("sessionId")}
     for sid in ps.sweep(inp["agents"], sst.get("running")):
         run([c["claude_bin"], "stop", sid])
+        if sid in full:  # CC97: what the stop left with that exact id
+            pcd.end_leftovers(full[sid])
     if what in ("push", "poll"):
         board["pushed_at"] = _iso(view.now)
         err = ps.launch(scfg, sst, board, uploads, h, what, view.now, c["claude_bin"], run)
@@ -5376,6 +5394,11 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
         lines += [f"  {r['verdict']:<6} {r['ref']:<14} {r['why']}" for r in out["adopt"]]
     if out["stops"]:
         lines += ["", "No new starts: " + "; ".join(out["stops"])]
+    if out.get("freed"):  # CC97: what each stop and free gave back
+        lines += ["", f"Freed ({len(out['freed'])})"] + [f"  {x}" for x in out["freed"]]
+    if mem is not None and mem < float(c["mem_floor_gb"]) and inp.get("hand_mb"):
+        n, mb = inp["hand_mb"]
+        lines += ["", f"Open terminals: {n} · ~{mb / 1024:.1f} GB (never closed by the conductor)"]
     lines += ["", f"Actions ({len(out['actions'])}" + (", dry run: none run)" if dry else ")")]
     lines += [f"  {pcd.command_line(a)}" for a in out["actions"]] or ["  none"]
     return "\n".join(lines)

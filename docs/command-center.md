@@ -1438,6 +1438,19 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
     (newest row not retired) and re-claims the prompt for it (`claim <ref> --session <new>`): its first message is no
     `run` line, so the hook does not claim.
   - **Open ask** → waiting on the owner: does not count toward the cap.
+    **CC97 (2026-12-03):** in auto mode, when MemAvailable is below `mem_floor_gb`, the tick stops the process of ONE
+    such session per tick, the one whose open card is oldest: action `free`, its MB in the report (`Freed`). Only a
+    background worker that is `idle` in `claude agents`, has nothing in flight in `~/.claude/jobs/<short>/state.json`
+    (`inFlight` tasks/queued/monitors 0, `tempo` idle; unreadable = busy) and no child process carrying its session id.
+    Never the tick's own session, a hand session (a terminal: only reported, `Open terminals: N · ~X GB`), or one the
+    desk's stop check refuses (restart window, deploy lock, a merge/commit under it, a half-done merge). The card
+    stays open and the state `waiting_owner` (no stalled card: an open card skips that check); its answer resumes it
+    through the CC96 queue like any session with no process. The daemon still retires idle workers itself after 60 min.
+  - **Stop means stopped (CC97).** Every stop the conductor makes (finished, park, the stop before a resume, free), the
+    desk's Stop and the sync sweep runs `claude stop <short>` and then TERMs the processes whose environment has exactly
+    `CLAUDE_CODE_SESSION_ID=<full sid>` (2026-12-02: a ux_walk + Chrome and a queued run_tests.py outlived their
+    sessions). Waits 5 s, never SIGKILL; a merge, commit, push, deploy-run, restart, alembic/migration or vault_exec
+    command and the tick's own line are kept. The report's `Freed` lines say what ended, what was kept, what still runs.
   - **Busy past its stage limit** (`stage_minutes`, default plan 45 / build 180) → one `question` ask `stalled: …`
     per stage. **Ended its turn with no ask** and the prompt not finished → `stalled: …` (the page offers Retry /
     Park). **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else
