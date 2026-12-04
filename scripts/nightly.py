@@ -18,7 +18,8 @@ Triggers: the root crontab at 21:00 and the owner's `/night-time` (both through 
 4. Full-app files in the sandbox (frozen `/var/tmp/sbx-nightly-<date>-<n>`, under the wave lock), then pure + guarded
    files in chunks under the boot guard inside `nightly_jail.sh`, `nice -n 10`, two chunks at once only while
    MemAvailable ≥ 3 GB (10-31: parallel suites OOM-killed Celery).
-5. BROKEN files and "Connection refused" failures rerun once (sandbox Postgres dying, 11-06).
+5. BROKEN files and "Connection refused" failures rerun once (sandbox Postgres dying, 11-06): the sandbox's right
+   after the sandbox suite, before the pure suite takes the rest of the night (CC103), the pure ones after it.
 6. A failure not seen last night is traced to the first-parent merge that brought it: the merges since last night
    whose change selects that file (affected_tests' rule), oldest first; the file reruns at a merge and at its first
    parent, at most MAX_TRACE_RUNS per file.
@@ -557,20 +558,23 @@ class Night:
                                                'seconds': int(time.time() - t0)}
             self.save()
             self.log(f"sandbox: {self.night['suites']['sandbox']['summary']}")
+            # CC103: rerun the sandbox's BROKEN files now; the pure suite runs to the deadline (12-02: no time left)
+            again = [r['file'] for r in sb if needs_rerun(r)]
+            if again and self.left() > 900:
+                self.night['reruns'] += again
+                sb = merge_results(sb, self.run_sandbox(sha, again, 'r'))
+                self.save()
             t0 = time.time()
             pu = self.run_pure(root, lists['pure'] + lists['guarded'], 'p')
             self.night['suites']['pure'] = {'summary': summary_line(pu), 'files': len(pu),
                                             'seconds': int(time.time() - t0)}
             self.save()
             self.log(f"pure: {self.night['suites']['pure']['summary']}")
-            results = sb + pu
-            again = [r for r in results if needs_rerun(r)]
+            again = [r['file'] for r in pu if needs_rerun(r)]
             if again and self.left() > 900:
-                by = {'full': [r['file'] for r in again if kind_of.get(r['file']) == 'full'],
-                      'pure': [r['file'] for r in again if kind_of.get(r['file']) != 'full']}
-                self.night['reruns'] = [r['file'] for r in again]
-                rr = self.run_sandbox(sha, by['full'], 'r') + (self.run_pure(root, by['pure'], 'r') if by['pure'] else [])
-                results = merge_results(results, rr)
+                self.night['reruns'] += again
+                pu = merge_results(pu, self.run_pure(root, again, 'r'))
+            results = sb + pu
             (self.work / 'results.json').write_text(json.dumps({'results': results, 'tally': tally(results)}, indent=1))
             last = self.last_night()
             fails = mark_new(failures(results, kind_of), last)
