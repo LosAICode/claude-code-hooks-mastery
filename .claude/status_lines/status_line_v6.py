@@ -8,7 +8,7 @@
 
 """
 Status Line v6 - Context Window Usage
-Display: [Model] # [###---] | 42.5% used | ~115k left | session_id | next: <prompt> · N proofs owed · deploy HH:MM OK
+Display: [Model] # [###---] | 92.4k / 300.0k (30.8%) | ~207.6k left | session_id | next: <prompt> · N proofs owed · deploy HH:MM OK
 Visual progress indicator with percentage and session ID; the next: segment (CC56) reads <tracker>/next.json only
 (written by command_center.py), never git and never command_center itself, so a render stays fast.
 """
@@ -112,6 +112,20 @@ def next_segment(now=None):
     return f"{color}{' · '.join(parts)}{RESET}"
 
 
+def compact_window():
+    """autoCompactWindow from the first settings file that sets it: project local, project, user. None if unset."""
+    proj = Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".")
+    for path in (proj / ".claude" / "settings.local.json", proj / ".claude" / "settings.json",
+                 Path.home() / ".claude" / "settings.json"):
+        try:
+            value = json.loads(path.read_text()).get("autoCompactWindow")
+            if value:
+                return int(value)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return None
+
+
 def save_meter(input_data, now=None):
     """CC92: keep Anthropic's own weekly figure in <tracker>/plan-meter.json for usage_cache.py. An idle session holds
     an old figure, so an earlier week or a lower percentage never replaces what is there. Never raises."""
@@ -144,13 +158,16 @@ def generate_status_line(input_data, now=None):
     # Get session ID
     session_id = input_data.get("session_id", "") or "--------"
 
-    # Get context window data
-    context_data = input_data.get("context_window", {})
-    used_percentage = context_data.get("used_percentage", 0) or 0
+    # Context in tokens from the last call, against where it compacts (2026-12-04: Claude Code's used_percentage is
+    # measured against autoCompactWindow, so multiplying it by the 1M window said "~700k left" with ~208k left)
+    context_data = input_data.get("context_window", {}) or {}
     context_window_size = context_data.get("context_window_size", 200000) or 200000
-
-    # Calculate remaining tokens from used percentage
-    remaining_tokens = int(context_window_size * ((100 - used_percentage) / 100))
+    limit = min(context_window_size, compact_window() or context_window_size)
+    usage = context_data.get("current_usage") or {}
+    used_tokens = sum(usage.get(k, 0) or 0 for k in
+                      ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    used_percentage = used_tokens * 100 / limit
+    remaining_tokens = max(limit - used_tokens, 0)
 
     # Get color for percentage display
     usage_color = get_usage_color(used_percentage)
@@ -165,8 +182,8 @@ def generate_status_line(input_data, now=None):
     progress_bar = create_progress_bar(used_percentage)
     parts.append(f"{MAGENTA}#{RESET} {progress_bar}")
 
-    # Used percentage
-    parts.append(f"{usage_color}{used_percentage:.1f}%{RESET} used")
+    # Tokens used of the compaction limit, and the percentage
+    parts.append(f"{usage_color}{format_tokens(used_tokens)} / {format_tokens(limit)} ({used_percentage:.1f}%){RESET}")
 
     # Tokens left
     tokens_left_str = format_tokens(remaining_tokens)
