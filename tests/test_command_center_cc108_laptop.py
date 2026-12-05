@@ -350,3 +350,15 @@ def test_status_next_module_and_work_show_the_laptop_branch(lap, capsys):
     for args in (("status", "zeta"), ("next",), ("--module", "zeta"), ("work",)):
         o = out_err(capsys, *args)
         assert f"laptop work on {BRANCH}" in o or f"laptop: {BRANCH}" in o, args
+
+
+def test_the_board_always_has_a_laptop_list(cbox, fakebin, tmp_path, monkeypatch):
+    """The desk reads ``data.board.laptop``: inside the board dict, beside ``next``/``start``, ``[]`` with no hold."""
+    monkeypatch.setenv("CC_CLAUDE_BIN", str(fakebin / "claude"))
+    desk = tmp_path / "desk"
+    c = json.loads((tmp_path / "config.json").read_text())
+    c["prompts"]["conduct"].update(desk={"enabled": True, "dir": str(desk)}, cap=0)
+    (tmp_path / "config.json").write_text(json.dumps(c, indent=2))
+    assert run9("conduct") == 0
+    doc = json.loads((desk / "board.json").read_text())
+    assert doc["board"]["laptop"] == [] and {"next", "start"} <= set(doc["board"]) and "laptop" not in doc
