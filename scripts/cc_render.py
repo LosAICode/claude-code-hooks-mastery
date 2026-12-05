@@ -864,6 +864,11 @@ def work(s: dict[str, Any], w: int | None = None) -> list[str]:
         blocks.append([f"Next up ({q['counts']['startable']} startable) → run <path> to start; `next` says why the rest wait"]
                       + [f"  {r['module']}/{r['prompt'].id or r['prompt'].name} · {fit(r['prompt'].title or r['prompt'].name, 50)}"
                          + (f" · {next_flag(r['ask'], r['ask_kind'])}" if r["ask"] else "") for r in q["next"]])
+    if q.get("laptop"):  # CC108
+        blocks.append([f"On the laptop ({len(q['laptop'])}) → adopt-branch <ref> once its branch is pushed; "
+                       "claim <ref> --release gives it back"]
+                      + [f"  {r['module']}/{r['prompt'].id or r['prompt'].name} · "
+                         f"{fit(r['prompt'].title or r['prompt'].name, 50)} · laptop: {r['branch']}" for r in q["laptop"]])
     if q["proofs_owed"]:
         n = q["proofs_owed"]
         owed = q.get("owed") or []

@@ -87,6 +87,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
+| `holder`, `branch` | CC108: `holder: laptop` + `branch: laptop/<name>` on a `pending` prompt = held for laptop hand work (`claim <ref> --laptop`; see "Laptop work"). `claim --release` removes both; `adopt-branch` removes `holder` and keeps `branch` (then the worktree's branch) |
 | `filed_by`, `accepted` | CC78: the id of the session that filed this fix prompt, and `no` until `cc accept` writes `yes` (absent = `no`). The conductor does not start it before that, but for one exception (see "Fix prompts a session files") |
 | `todo: confirm` | written by `migrate` when it could not read the old README row: check the status by hand |
 | `issue` | the prompt's GitHub issue (an int, a quoted number or a list); one issue per prompt |
@@ -115,6 +116,8 @@ python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA
 python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
                                                                           # or take over an on-branch/on-main/deployed prompt (CC14); SID defaults to this session (CC35)
+python3 scripts/command_center.py claim <ref> --laptop laptop/<name> | claim <ref> --release   # hold a pending prompt for laptop hand work / give it back (CC108)
+python3 scripts/command_center.py adopt-branch <ref> [--repo PATH] [--no-commit]   # a laptop hold's pushed branch → <worktree_root>/<module>-<id>-laptop, running under this session (CC108)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
 python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py accept <ref> | drop <ref> | merge <ref> --into <ref2>  # the owner's answer to a prompt a session filed (CC78)
@@ -2032,8 +2035,8 @@ The laptop command center (WSL2) uses the server's paths, so one marker file tel
 no marker and behaves as before. Any other text is an error that names the file (`scripts/host_role.py`).
 
 - **What refuses on a laptop:** `command_center.py deploy-run`, `deploy-ready`, `deploy-check`, `next-cache`, `hold`,
-  `unhold`, `proofs --run` (plain `proofs` still reads); `deploy_windows.py run`; `nightly.py`; `night_launch.sh`;
-  `morning_run.py`; `deploy_launch.sh`; in NeuroGenServer `scripts/restart_web.sh` and `scripts/git-auto-sync.sh`. Each
+  `unhold`, `adopt-branch` (CC108), `proofs --run` (plain `proofs` still reads); `deploy_windows.py run`; `nightly.py`;
+  `night_launch.sh`; `morning_run.py`; `deploy_launch.sh`; in NeuroGenServer `scripts/restart_web.sh` and `scripts/git-auto-sync.sh`. Each
   prints `host: laptop: <what> runs on the server only` and exits 4 before it reads or writes anything.
 - **Shell callers:** `python3 scripts/host_role.py require "<what>" || exit $?` (4 on a laptop, 2 on a bad marker).
   `host_role.py` alone prints the role.
@@ -2050,3 +2053,33 @@ no marker and behaves as before. Any other text is an error that names the file 
   waited for the quote, nothing restarted).
 
 Tests: `tests/test_host_role_cc110.py`.
+
+## Laptop work (CC108, 2026-12-05)
+
+A prompt the owner works on from the laptop is reserved for it, so the conductor never starts it in a background session
+and no other session claims it; the pushed branch then enters the normal test, verify and land flow with one command.
+
+- **Hold:** `claim <ref> --laptop laptop/<name>` writes `holder: laptop` and `branch: laptop/<name>`; the status stays
+  `pending` and no session is needed. Refused: a branch not named `laptop/<name>` (letters, digits, `.`, `_`, `-`), a
+  prompt that is not pending, one a live session holds, one already held for the laptop. Committed by pathspec.
+- **Live everywhere:** `claim`, `run` (Bash or a `run <path>` message, through `prompt_center.mark_running`) and `set`
+  are refused with `<ref> is held for laptop work on <branch>; adopt-branch <ref> takes it over`; `--force` does not
+  override it, so a forced write never leaves a stale hold behind. `next`/`next --parallel`/`status <module>` list it
+  under Held back (`held for laptop work on <branch>`), so the conductor never picks it; `conduct add` (and a desk
+  Start) refuses it; the module's `next` skips it.
+- **Shown:** the view's status reads `pending · laptop: <branch>` (`--module` adds a `laptop: <branch>` line), `work`
+  has an "On the laptop" block, and the desk's `board.json` has `"laptop": [{ref, title, branch, since}]` (`since` =
+  the frontmatter `updated`), read-only rows.
+- **Release:** `claim <ref> --release` removes `holder` and `branch` (laptop holds only): plain pending again.
+- **Adopt:** `adopt-branch <ref> [--repo PATH]`, from a live server session (server only, CC110; non-interactive, so a
+  `--bg` session can run it): `git fetch origin <branch>`, then `git worktree add --track -b <branch>
+  <worktree_root>/<module>-<id>-laptop origin/<branch>` (plus the `venv` symlink when `<repo>/venv` exists); the prompt
+  becomes `running` under the caller, `holder` goes, `branch` stays. It prints the worktree and the next steps (merge
+  main if behind, `affected_tests.py --run`, `/verify`, land with `git merge --no-ff`). Refused: no laptop hold, the
+  branch not on origin, the worktree path exists, a local branch of that name exists, a caller that is not a live
+  session, a `--repo` that is not `prompts.repo` or a `prompts.repos` path. Not the CC65 `adopt` (a hand session).
+- **No expiry:** a hold has no session, so it never lapses by itself. `cc doctor` (Command Center section) WARNs for a
+  hold whose branch has had no commit on origin in 7 days, or was never pushed 7 days after the claim (`updated`), with
+  `fix: claim <ref> --release`. It fetches each held branch (bounded, no password prompt).
+
+Tests: `tests/test_command_center_cc108_laptop.py`.

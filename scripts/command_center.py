@@ -874,6 +874,8 @@ def view_sections(view: View) -> dict[str, Any]:
             "next": [{"module": m["module"], "prompt": m["next"], **dict(zip(("ask", "ask_kind"), ask_of(m["next"])))}
                      for m, _ in nxt],
             "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
+            "laptop": [{"module": p.module, "prompt": p, "branch": b} for p in view.prompts  # CC108
+                       if (b := pc.laptop_hold(p.meta))],
             "proofs_owed": queue["proofs_owed"], "owed": owed_rows(view),
             "disk": {"groups": groups, "total": total}},
         "modules": {"open": open_mods, "finished": [m for m in mods if m not in open_mods], "busy": busy},
@@ -1425,7 +1427,8 @@ def render_module(view: View, modules: list[dict[str, Any]], show_all: bool) -> 
             out.append(" ".join(fit(c, w).ljust(w) for c, (_, w) in zip(cells, COLUMNS)).rstrip())
             wide = issues if len(issues) > dict(COLUMNS)["issue"] else ""  # two issues: whole on the second line
             more = [f"{label}{fit(text, 110)}" for label, text in (("⚑ owner: ", owner_ask(p)), ("commits: ", commit_cell(p)),
-                                                                  ("notes: ", meta_str(p, "notes")), ("issues: ", wide)) if text]
+                                                                  ("notes: ", meta_str(p, "notes")), ("issues: ", wide),
+                                                                  ("laptop: ", pc.laptop_hold(p.meta) or "")) if text]
             if more:
                 out.append("      " + " · ".join(more))
         out.append("")
@@ -2008,7 +2011,11 @@ is_backward = pc.is_backward  # CC41 Do 2: one status order (CC34's lists were h
 
 def holder_refusal(view: View, p: pc.Prompt, args: argparse.Namespace, me: str | None = None) -> str | None:
     """CC41 Do 3: a prompt another live session holds is changed only with ``--force "<why>"``. A prompt with no live
-    holder stays settable by anyone. The refused holder is told nothing."""
+    holder stays settable by anyone. The refused holder is told nothing. CC108: a laptop hold is refused even with
+    ``--force``; ``claim <ref> --release`` (or ``adopt-branch``) is the one way out, so no stale hold is left behind."""
+    branch = pc.laptop_hold(p.meta)
+    if branch:
+        return f"{pc.laptop_refusal(ref_of(p), branch)}: nothing written (`claim {ref_of(p)} --release` gives it back)"
     holder = pc.live_holder(p.meta, view.live, me if me is not None else own_sid())
     if not holder or getattr(args, "force", None):
         return None
@@ -2394,12 +2401,14 @@ def claim_session(given: str | None, live: set[str]) -> str | None:
 
 def cmd_claim(view: View, args: argparse.Namespace) -> int:
     """Attach a live session to a prompt by hand: ``running`` + ``session_id``, and the session's Stop gate applies.
-    ``run <path|module/ID>`` is the same for the caller's own session (CC35)."""
+    ``run <path|module/ID>`` is the same for the caller's own session (CC35). CC108: ``--laptop``/``--release``."""
     try:
         p = find_prompt(view, args.ref)
     except LookupError as e:
         print(e, file=sys.stderr)
         return 2
+    if getattr(args, "laptop", None) or getattr(args, "release", False):
+        return claim_laptop(view, p, args)
     live = view.live
     sid = claim_session(getattr(args, "session", None), live)
     if sid is None:
@@ -2447,6 +2456,41 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
         tell_forced_claim(p, sid, holder, args.force)
     warn_second_claim(view, p, sid)
     tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
+    return 0
+
+
+LAPTOP_BRANCH = re.compile(r"laptop/[A-Za-z0-9._-]+")
+
+
+def claim_laptop(view: View, p: pc.Prompt, args: argparse.Namespace) -> int:
+    """CC108: ``claim <ref> --laptop laptop/<name>`` reserves a pending prompt for laptop hand work (``holder: laptop``,
+    ``branch``; status stays pending; no session needed). ``claim <ref> --release`` removes both keys."""
+    ref, branch = ref_of(p), pc.laptop_hold(p.meta)
+    if getattr(args, "release", False):
+        if not branch:
+            print(f"{ref} has no laptop hold: nothing to release", file=sys.stderr)
+            return 2
+        done, what = pc.set_laptop_hold(view.spec, p.rel, None), f"laptop hold on {branch} released"
+    else:
+        want = str(args.laptop).strip()
+        holder = pc.live_holder(p.meta, view.live, None)
+        why = (f"{want!r} is not a laptop branch: name it laptop/<name> (letters, digits, . _ -)"
+               if not LAPTOP_BRANCH.fullmatch(want) else
+               f"{ref} is already held for laptop work on {branch}: `claim {ref} --release` first" if branch else
+               f"{ref} is {p.status}: only a pending prompt can be held for the laptop" if p.status != "pending" else
+               f"{ref} is held by live session {holder[:8]}: it gives it back first" if holder else None)
+        if why:
+            print(why, file=sys.stderr)
+            return 2
+        done, what = pc.set_laptop_hold(view.spec, p.rel, want), f"held for laptop work on {want}"
+    with signals_held():
+        if done is None:
+            print(f"{ref} changed while writing: nothing written; read it again", file=sys.stderr)
+            return 2
+        print(f"{ref}: {what}")
+        sha = commit_change(view, [p.module], [p.rel], f"docs(prompts): {p.module} {p.id or p.name} {what}",
+                            args.no_commit)
+        print(f"written: {p.rel} {what} {_sha_word(sha, args.no_commit)}", flush=True)
     return 0
 
 
@@ -3788,6 +3832,9 @@ def queue_add(view: View, ref: str) -> str:
     p = find_prompt(view, ref)
     if p.status in pcd.FINISHED:
         raise ValueError(f"{ref_of(p)} is {p.status}: it would never start, not queued")
+    laptop = pc.laptop_hold(p.meta)  # CC108
+    if laptop:
+        raise ValueError(f"{pc.laptop_refusal(ref_of(p), laptop)}: not queued")
     r, was = ref_of(p), []
     if _auto_open():  # CC68: a Start on the open auto queue OKs this prompt (a paid one too); the queue stays open
         starts = _set_conduct_key("owner_starts", lambda cur: (
@@ -4733,6 +4780,89 @@ def cmd_adopt(view: View, args: argparse.Namespace) -> int:
     return 1
 
 
+def _git_bounded(repo: str | Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    """``git -C repo …`` that never asks for a password and never hangs (a refused or slow call returns rc != 0)."""
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 124, "", f"{type(e).__name__}: {e}")
+
+
+def cmd_adopt_branch(view: View, args: argparse.Namespace) -> int:
+    """CC108: bring a laptop-held prompt's pushed ``laptop/<name>`` branch into a server worktree
+    (``<worktree_root>/<module>-<id>-laptop``, a local branch tracking ``origin/<branch>``, the ``venv`` symlink when
+    the repo has one) and run the prompt under the caller's live session: the hold is gone, ``branch`` stays. Not the
+    CC65 ``adopt`` (a hand session). Non-interactive, so a ``--bg`` session can run it (CC117)."""
+    try:
+        p = find_prompt(view, args.ref)
+    except LookupError as e:
+        print(e, file=sys.stderr)
+        return 2
+    ref, branch = ref_of(p), pc.laptop_hold(p.meta)
+    if not branch:
+        print(f"adopt-branch: {ref} has no laptop hold (`claim {ref} --laptop laptop/<name>` sets one)",
+              file=sys.stderr)
+        return 2
+    if not LAPTOP_BRANCH.fullmatch(branch):  # a hand-written branch: key never went through claim --laptop
+        print(f"adopt-branch: {branch!r} is not a laptop branch (laptop/<name>): fix the prompt's branch or "
+              f"`claim {ref} --release`", file=sys.stderr)
+        return 2
+    sid = claim_session(None, view.live)
+    if sid is None:
+        print("adopt-branch: run it from a live server session (the prompt runs under it)", file=sys.stderr)
+        return 2
+    repos = [str(view.spec["repo"])] + [str(r["path"]) for r in view.spec.get("repos") or [] if r.get("path")]
+    repo = os.path.expanduser(args.repo or repos[0])
+    if os.path.realpath(repo) not in {os.path.realpath(os.path.expanduser(r)) for r in repos}:
+        print(f"adopt-branch: {repo} is not a configured repo (prompts.repo or prompts.repos): " + ", ".join(repos),
+              file=sys.stderr)
+        return 2
+    root = Path(os.path.expanduser(str(view.spec.get("worktree_root") or "/var/lib/neurogen-worktrees")))
+    wt = root / f"{p.module}-{str(p.id or p.name).lower()}-laptop"
+    if os.path.lexists(wt):
+        print(f"adopt-branch: {wt} exists: nothing done (finish or park that worktree first)", file=sys.stderr)
+        return 2
+    got = _git_bounded(repo, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+    if got.returncode != 0:
+        print(f"adopt-branch: {branch} is not on origin of {repo} (push it from the laptop first): "
+              f"{(got.stderr or got.stdout).strip()[:200]}", file=sys.stderr)
+        return 2
+    if _git_bounded(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0:
+        print(f"adopt-branch: a local branch {branch} exists in {repo}: nothing done (delete or rename it first)",
+              file=sys.stderr)
+        return 2
+    root.mkdir(parents=True, exist_ok=True)
+    got = _git_bounded(repo, "worktree", "add", "-q", "--track", "-b", branch, str(wt), f"origin/{branch}")
+    if got.returncode != 0:
+        print(f"adopt-branch: git worktree add failed: {(got.stderr or got.stdout).strip()[:200]}", file=sys.stderr)
+        return 2
+    if os.path.isdir(os.path.join(repo, "venv")):
+        os.symlink(os.path.join(repo, "venv"), wt / "venv")
+    with signals_held():
+        prev = pc.mark_running(view.spec, p.rel, sid, view.live - {sid}, extra={"holder": None}, laptop_ok=True)
+        if prev is None:
+            print(f"adopt-branch: {ref} changed (no longer pending and laptop-held): not claimed; the worktree {wt} "
+                  "stays", file=sys.stderr)
+            return 2
+        attach_prompt(sid, p.rel, prev)
+        new_rel, moved = pc.place(view.spec, p.rel, "running") if view.spec.get("status_folders") else (p.rel, [])
+        sha = commit_change(view, [p.module], [p.rel, *moved],
+                            f"docs(prompts): {p.module} {p.id or p.name} running ({sid[:8]}, adopted {branch})",
+                            args.no_commit)
+        print(f"written: {new_rel} {prev} → running ({sid[:8]}) {_sha_word(sha, args.no_commit)}", flush=True)
+    main = str(view.spec.get("main_branch") or "main")
+    behind = _git_bounded(wt, "rev-list", "--count", f"HEAD..{main}").stdout.strip()
+    print(f"worktree: {wt} (branch {branch}, tracking origin/{branch})")
+    print("next:\n"
+          + (f"  1. it is {behind} commit(s) behind {main}: git -C {wt} merge {main}\n" if behind not in ("", "0") else
+             f"  1. it is up to date with {main}\n")
+          + f"  2. scripts/affected_tests.py --run (in {wt})\n"
+          + "  3. /verify\n"
+          + f"  4. land: git merge --no-ff {branch} (on {main}), then `set {ref} on-main`")
+    return 0
+
+
 def _adopt_stop(pid: int, sid: str, sig: int) -> bool:
     """CC65: stop exactly ``pid`` when its session file still names ``sid`` and is the same process (procStart);
     True once it is gone (30 s wait). A file that no longer matches: the process is not ours to stop, and it is not
@@ -5188,6 +5318,9 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         "adoptable": adoptable[:ADOPTABLE_CAP], "adoptable_total": len(adoptable),  # CC70: Stuck, no session
         "filed": [{**{k: ps.redact(f[k])[:160] for k in ("ref", "title", "filed_by", "at", "cost", "auto")},  # CC78
                    "evidence": ps.redact(f["evidence"])[:FILED_EVIDENCE_CAP]} for f in filed_rows(view)],
+        "laptop": [{"ref": r, "title": titles.get(r, ""), "branch": ps.redact(b)[:120],  # CC108: read-only rows
+                    "since": str(p.meta.get("updated") or "")}
+                   for r, p in by_ref.items() if (b := pc.laptop_hold(p.meta))],
         "cards": cards + list(hand or []),
         "plans_approved": list(out["state"].get("plans_approved") or []),  # CC77: newest last, at most 20
     }
@@ -6939,11 +7072,20 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     sx.add_argument("ref", nargs="?", help="module/ID (default: the prompt this session holds)")
     sx.add_argument("--session", help="the session id (default: this session)")
     c = sub.add_parser("claim", help="attach a live session to a prompt (running + session_id; arms its Stop gate)",
-                       usage="%(prog)s <module/ID|path> [--session SID] [--no-commit]")
+                       usage="%(prog)s <module/ID|path> [--session SID | --laptop laptop/<name> | --release] "
+                             "[--no-commit]")
     c.add_argument("ref", help="ID, module/ID, file name or path")
     c.add_argument("--session", help="the session id or a unique prefix (default: this session, CC35)")
     c.add_argument("--force", metavar="WHY", help="take it from a live holder (CC41); WHY goes into notes and its inbox")
+    c.add_argument("--laptop", metavar="BRANCH", help="CC108: hold a pending prompt for laptop hand work on "
+                                                     "laptop/<name> (no session; status stays pending)")
+    c.add_argument("--release", action="store_true", help="CC108: remove a laptop hold (back to plain pending)")
     c.add_argument("--no-commit", action="store_true")
+    ab = sub.add_parser("adopt-branch", help="CC108: a laptop-held prompt's pushed laptop/<name> branch into a server "
+                                             "worktree, the prompt running under this session")
+    ab.add_argument("ref", help="ID, module/ID, file name or path")
+    ab.add_argument("--repo", help="the repo the branch is in (default: prompts.repo; a prompts.repos path allowed)")
+    ab.add_argument("--no-commit", action="store_true")
     ru = sub.add_parser("run", help="claim a prompt for this session: run <path|module/ID> (as the README's Start says)",
                         usage="%(prog)s <path|module/ID> [--no-commit]")
     ru.add_argument("ref", help="the prompt's path (absolute or repo-relative), module/ID or file name")
@@ -7102,7 +7244,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # CC110: what runs on the server only (a laptop's marker refuses them; docs/command-center.md › Host role)
-SERVER_ONLY = ("deploy-run", "deploy-ready", "deploy-check", "next-cache", "hold", "unhold")
+SERVER_ONLY = ("deploy-run", "deploy-ready", "deploy-check", "next-cache", "hold", "unhold",
+               "adopt-branch")  # CC108: it makes a server worktree
 
 
 def _host_refusal(args: argparse.Namespace) -> str | None:
@@ -7142,7 +7285,7 @@ def _main(argv: list[str] | None = None) -> int:
 
 # CC19 Do 3: the commands that change what the page shows rewrite it (when ``prompts.html`` is set)
 REFRESHING = ("set", "claim", "run", "hold", "unhold", "request", "deploy-check", "deploy-run", "proof-sweep", "land-sweep",
-              "night-fixes", "tidy", "accept", "drop", "merge")
+              "night-fixes", "tidy", "accept", "drop", "merge", "adopt-branch")
 
 
 def refreshes(args: argparse.Namespace) -> bool:
@@ -7221,6 +7364,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_filed(view, args)
     if args.cmd == "adopt":
         return cmd_adopt(view, args)
+    if args.cmd == "adopt-branch":
+        return cmd_adopt_branch(view, args)
     if args.cmd == "conduct":
         return cmd_conduct(view, args)
     if args.cmd == "deploy-plan":

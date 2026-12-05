@@ -832,7 +832,9 @@ def status_label(p: Prompt, runs: list[dict[str, Any]], live: set[str] | None = 
     status = effective_status(p, runs)
     holder = str(p.meta.get("session_id") or "")
     on_it = any(r.get("live") for r in runs) or bool(live and holder and holder in live)
-    return status + (" · live" if short else " · session live") if status != "running" and on_it else status
+    label = status + (" · live" if short else " · session live") if status != "running" and on_it else status
+    branch = laptop_hold(p.meta) if status == "pending" else None  # CC108
+    return f"{label} · laptop: {branch}" if branch else label
 
 
 def is_backward(old: str, new: str) -> bool:
@@ -855,6 +857,19 @@ def live_holder(meta: dict[str, Any], live: set[str], me: str | None) -> str | N
     liveness test the holder check uses: ``live`` is ``view.live``, CC42's ``is_live`` rule."""
     sid = str(meta.get("session_id") or "")
     return sid if sid and sid in live and sid != (me or "") else None
+
+
+def laptop_hold(meta: dict[str, Any]) -> str | None:
+    """CC108: the branch of a laptop hold (``holder: laptop`` on a pending prompt, set by ``claim --laptop``), else
+    None. It has no session, so ``live_holder`` never sees it: every holder check asks this too."""
+    if str(meta.get("holder") or "") != "laptop" or str(meta.get("status") or "pending") != "pending":
+        return None
+    return str(meta.get("branch") or "") or "?"
+
+
+def laptop_refusal(ref: str, branch: str) -> str:
+    """CC108: what a claim, run or set of a laptop-held prompt is told (``--force`` does not override it)."""
+    return f"{ref} is held for laptop work on {branch}; adopt-branch {ref} takes it over"
 
 
 # --- dependencies and project order (CC48) ------------------------------------------------------------
@@ -998,7 +1013,7 @@ def progress(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]], rules
     held = project_holds(prompts, status, rules)["held"] if rules else {}
     for m in mods.values():
         for p, s in sorted(m["prompts"], key=lambda ps: (_order_key(ps[0].order), ps[0].name)):
-            if s != "pending" or p.rel in held:
+            if s != "pending" or p.rel in held or laptop_hold(p.meta):  # CC108: the laptop's
                 continue
             if all(dep_key(p.module, d) in finished for d in dep_refs(p)) and not any(
                     r.get("live") for r in runs.get(p.rel, [])):  # CC41: a live session works on it already
@@ -1043,11 +1058,12 @@ def _lock_dir(spec: dict[str, Any]) -> Path:
 
 
 def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
-                 extra: dict[str, Any] | None = None) -> str | None:
+                 extra: dict[str, Any] | None = None, laptop_ok: bool = False) -> str | None:
     """Claim a prompt for a session. Returns the previous status, or None when it was not claimable.
 
     Claimable: ``pending``, ``blocked``, no frontmatter, or ``running`` for a session that is no longer live.
-    A prompt never moves backwards from on-branch/on-main/deployed/done/skipped/superseded.
+    A prompt never moves backwards from on-branch/on-main/deployed/done/skipped/superseded. CC108: a laptop-held one
+    only with ``laptop_ok`` (``adopt-branch``).
     """
     spec = _spec(spec)
     path = Path(str(spec["repo"])) / rel
@@ -1056,11 +1072,26 @@ def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
         prev = str(meta.get("status") or "pending")
         if prev == "running" and str(meta.get("session_id") or "") in live_sids:
             return None
+        if laptop_hold(meta) and not laptop_ok:
+            return None
         if prev not in ("pending", "blocked", "running"):
             return None
         new = write_meta(path, {"status": "running", "session_id": sid, "updated": _now_iso(), **(extra or {})},
                          expect={"status": (None, "", prev)})
     return prev if new is not None else None
+
+
+def set_laptop_hold(spec: dict[str, Any], rel: str, branch: str | None) -> dict[str, Any] | None:
+    """CC108: write a laptop hold (``holder: laptop``, ``branch``; the prompt must be pending and not held) or, with
+    ``branch`` None, remove one (both keys). The new meta, or None when the prompt changed underneath."""
+    spec = _spec(spec)
+    path = Path(str(spec["repo"])) / rel
+    with _PromptLock(_lock_dir(spec), rel):
+        if branch:
+            return write_meta(path, {"holder": "laptop", "branch": branch, "updated": _now_iso()},
+                              expect={"status": (None, "", "pending"), "holder": (None, "")})
+        return write_meta(path, {"holder": None, "branch": None, "updated": _now_iso()},
+                          expect={"holder": ("laptop",)})
 
 
 def take_over(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
