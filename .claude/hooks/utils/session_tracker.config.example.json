@@ -1,5 +1,12 @@
 {
   "_comment": "Copy to ~/.claude/session-tracker/config.json (or point SESSION_TRACKER_CONFIG at it). Keep project paths there, not in this repo.",
+  "host": {
+    "_comment": "CC110: this box's slot and memory limits (scripts/slots.py); these are the server's defaults. Which box this is comes from /etc/neurogen-host, not from here.",
+    "slots": {"test": 2, "sandbox": 1, "build": 1},
+    "memory_max": {"test": "2G", "sandbox": "3G", "build": "2G"},
+    "min_available_gb": 1.5,
+    "psi_limit": 20
+  },
   "deploy_patterns": [
     "scripts/deploy\\.sh",
     "systemctl\\s+(?:try-)?restart\\s+myapp"

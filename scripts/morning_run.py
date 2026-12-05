@@ -116,6 +116,8 @@ def main(argv=None) -> int:
     ap.add_argument('--date', default=datetime.now().strftime('%Y-%m-%d'), help='the morning (default today)')
     ap.add_argument('--again', action='store_true', help="run it although today's report is written")
     a = ap.parse_args(argv)
+    import host_role  # CC110: the script's own folder is on sys.path
+    host_role.require_server('morning_run.py')
     return morning(a.date, again=a.again)
 
 

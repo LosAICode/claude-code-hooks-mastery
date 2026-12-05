@@ -280,6 +280,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--dry-run", action="store_true", help="print the decision and the deploy-run plan; restart nothing")
     r.add_argument("--cron", action="store_true", help="started by cron (writes the record; same as a manual run)")
     args = ap.parse_args(argv)
+    import host_role  # CC110: the script's own folder is on sys.path
+    host_role.require_server("deploy_windows.py run")
     cfg = load_config()
     when = args.time or nearest_window(datetime.now(), list(cfg.get("times") or []))
     rec = Window(cfg, when, dry_run=args.dry_run).run()

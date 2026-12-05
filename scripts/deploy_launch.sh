@@ -6,6 +6,7 @@
 # CC42: deploy-run checks the quote against this session's transcript. Claude Code writes the owner's `/deploy` line
 # there only after this launcher returns, so deploy-run waits for it (CC_QUOTE_WAIT_S) instead of refusing at once.
 set -u
+python3 "$(dirname "$0")/host_role.py" require deploy_launch.sh || exit $?   # CC110: the server only
 quote="${1:-}"
 if [ -z "$quote" ]; then
   echo 'deploy_launch.sh needs the owner'"'"'s OK as its one argument' >&2

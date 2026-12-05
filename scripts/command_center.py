@@ -70,6 +70,7 @@ from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import host_role  # noqa: E402  (CC110)
 import prompt_center as pc  # noqa: E402
 import prompt_issues as pi  # noqa: E402
 from session_tracker import _second_claim_warning, attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
@@ -7100,8 +7101,24 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(s, h)
 
 
+# CC110: what runs on the server only (a laptop's marker refuses them; docs/command-center.md › Host role)
+SERVER_ONLY = ("deploy-run", "deploy-ready", "deploy-check", "next-cache", "hold", "unhold")
+
+
+def _host_refusal(args: argparse.Namespace) -> str | None:
+    if args.cmd in SERVER_ONLY:
+        return host_role.refusal(args.cmd)
+    if args.cmd == "proofs" and getattr(args, "run", None) is not None:
+        return host_role.refusal("proofs --run")
+    return None
+
+
 def _main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    refused = _host_refusal(args)
+    if refused:  # CC110: before anything is read or written
+        print(refused, file=sys.stderr)
+        return host_role.REFUSED_RC
     now = datetime.fromisoformat(args.now).timestamp() if args.now else time.time()
     if args.cmd == "doctor":  # CC57: before the config is read, so a broken config is diagnosed, not refused
         import cc_doctor
