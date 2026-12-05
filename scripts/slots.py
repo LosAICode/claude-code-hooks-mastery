@@ -9,13 +9,15 @@ never system.slice, where production runs).
     slots.py status      holders, the queue (each waiter and why), load, memory pressure, swap
     slots.py free        free test slots (cap parallel builders/subagents at this)
 
-Slots: test 2, sandbox 1, build 1. The sandbox slot IS /run/lock/neurogen-wave-sandbox.lock, so old `flock` callers
-still exclude. A flock dies with its holder, so a crash frees the slot. Nested use is a no-op: a child of a slot
-holder inherits NEUROGEN_SLOT_HELD and takes nothing more (the sandbox's inner run_tests.py).
+Slots: test 2, sandbox 1, build 1 (the server's; the tracker config's `host` block sets another box's, CC110).
+The sandbox slot IS /run/lock/neurogen-wave-sandbox.lock, so old `flock` callers still exclude. A flock dies with its
+holder, so a crash frees the slot. Nested use is a no-op: a child of a slot holder inherits NEUROGEN_SLOT_HELD and takes
+nothing more (the sandbox's inner run_tests.py).
 """
 import argparse
 import contextlib
 import fcntl
+import json
 import os
 import shutil
 import subprocess
@@ -31,6 +33,39 @@ HELD_ENV = "NEUROGEN_SLOT_HELD"
 SCRATCH = "/var/tmp"  # CC80: the sandbox's Postgres + Redis + frozen copy live here (= /tmp, one 12 GB loop disk)
 MIN_SCRATCH_FREE = int(1.5e9)
 DISK_FULL_RC = 28  # ENOSPC
+
+
+def _tracker_config():
+    """The session tracker config (plain JSON: run_tests.py imports this module too); unreadable = {}."""
+    path = os.environ.get("SESSION_TRACKER_CONFIG") or os.path.expanduser("~/.claude/session-tracker/config.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def apply_host_config(cfg):
+    """CC110: this box's limits from the config's ``host`` block (``slots``, ``memory_max`` per class,
+    ``min_available_gb``, ``psi_limit``); a missing or bad value keeps the constant above (the 7 GB server's)."""
+    global MIN_AVAILABLE_KB, MAX_PSI_AVG10
+    host = cfg.get("host") if isinstance(cfg.get("host"), dict) else {}
+    for cls, n in (host.get("slots") if isinstance(host.get("slots"), dict) else {}).items():
+        if cls in CLASSES and isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            CLASSES[cls] = n
+    for cls, size in (host.get("memory_max") if isinstance(host.get("memory_max"), dict) else {}).items():
+        if cls in MEMORY_MAX and isinstance(size, str) and size.strip():
+            MEMORY_MAX[cls] = size.strip()
+    gb = host.get("min_available_gb")
+    if isinstance(gb, (int, float)) and not isinstance(gb, bool) and gb > 0:
+        MIN_AVAILABLE_KB = int(gb * 1024 * 1024)
+    psi = host.get("psi_limit")
+    if isinstance(psi, (int, float)) and not isinstance(psi, bool) and psi > 0:
+        MAX_PSI_AVG10 = float(psi)
+
+
+apply_host_config(_tracker_config())
 
 
 class SlotTimeout(Exception):
@@ -93,7 +128,7 @@ def guard_reason():
     """Why heavy work may not start now, or None."""
     m = memory()
     if m["available_kb"] is not None and m["available_kb"] < MIN_AVAILABLE_KB:
-        return f"MemAvailable {m['available_kb'] / 1048576:.2f} GB < 1.5 GB"
+        return f"MemAvailable {m['available_kb'] / 1048576:.2f} GB < {MIN_AVAILABLE_KB / 1048576:g} GB"
     if m["psi_avg10"] is not None and m["psi_avg10"] > MAX_PSI_AVG10:
         return f"memory pressure avg10 {m['psi_avg10']:.1f} > {MAX_PSI_AVG10:g}"
     return None

@@ -7,6 +7,7 @@
 #   night_launch.sh --cron     as the crontab calls it (same rules, quieter)
 set -uo pipefail
 HOOKS=/opt/claude-code-hooks-mastery
+python3 "$HOOKS/scripts/host_role.py" require night_launch.sh || exit $?   # CC110: the server only
 LOCK=/run/lock/neurogen-nightly.lock
 OUT=/var/lib/neurogen-test/nightly
 DATE=$(date -d '-12 hours' +%F)   # a night started after midnight belongs to the evening before

@@ -657,6 +657,8 @@ def main(argv=None) -> int:
     t.add_argument('--ref', default='main', help='the commit to test (a scratch night only; real nights test main)')
     t.add_argument('--since', help='trace merges after this commit (default: the last finished night\'s main)')
     a = ap.parse_args(argv)
+    import host_role  # CC110: the script's own folder is on sys.path
+    host_role.require_server('nightly.py')
     os.environ['PATH'] = full_path(os.environ.get('PATH', ''))  # cron's PATH finds the CGI php (NF20261110ac)
     if os.geteuid() != 0:
         print('nightly.py: run as root (the jail and the sandbox need namespaces)', file=sys.stderr)

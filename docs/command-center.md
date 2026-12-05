@@ -2024,3 +2024,29 @@ EARLYOOM_ARGS="-m 10,5 -s 10,5 -r 3600 --prefer '^(2[.][0-9]+[.][0-9]+|chrome|ch
 - **Undo:** `systemctl disable --now earlyoom`.
 
 Tests: `tests/test_cc_doctor.py::test_earlyoom_line`.
+
+## Host role: the server or the laptop (CC110, 2026-12-05)
+
+The laptop command center (WSL2) uses the server's paths, so one marker file tells the boxes apart:
+`/etc/neurogen-host` (`NEUROGEN_HOST_FILE` overrides) holds `server` or `laptop`. **Missing = `server`**: production has
+no marker and behaves as before. Any other text is an error that names the file (`scripts/host_role.py`).
+
+- **What refuses on a laptop:** `command_center.py deploy-run`, `deploy-ready`, `deploy-check`, `next-cache`, `hold`,
+  `unhold`, `proofs --run` (plain `proofs` still reads); `deploy_windows.py run`; `nightly.py`; `night_launch.sh`;
+  `morning_run.py`; `deploy_launch.sh`; in NeuroGenServer `scripts/restart_web.sh` and `scripts/git-auto-sync.sh`. Each
+  prints `host: laptop: <what> runs on the server only` and exits 4 before it reads or writes anything.
+- **Shell callers:** `python3 scripts/host_role.py require "<what>" || exit $?` (4 on a laptop, 2 on a bad marker).
+  `host_role.py` alone prints the role.
+- **Limits per box:** the tracker config's top-level `host` block, read by `scripts/slots.py`: `slots` and `memory_max`
+  per class (`test`, `sandbox`, `build`), `min_available_gb`, `psi_limit`. A missing or bad value keeps the server's
+  (test 2 / sandbox 1 / build 1; 2G / 3G / 2G; 1.5 GB; PSI 20). `prompts.conduct.mem_floor_gb` and `cap_max` stay where
+  they are. Example: `.claude/hooks/utils/session_tracker.config.example.json`.
+- **`cc doctor`** prints `host: <role>` first (section Host): WARN when the role is `laptop` and
+  `/etc/neurogenserver/vault.key` exists (the wrong box, or a copied secret); FAIL on a bad marker.
+- **Status line:** shows `laptop` only on the laptop.
+- **Tests** never read the box's marker: `tests/conftest.py` points `NEUROGEN_HOST_FILE` at a missing file. A test of a
+  launcher runs a copy whose paths all point into its temp dir (2026-12-05: the first red run of
+  `test_launch_scripts_refuse_on_laptop` ran the live `deploy_launch.sh`; the stray deploy-run was killed while it
+  waited for the quote, nothing restarted).
+
+Tests: `tests/test_host_role_cc110.py`.

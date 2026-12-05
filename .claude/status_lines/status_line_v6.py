@@ -112,6 +112,19 @@ def next_segment(now=None):
     return f"{color}{' · '.join(parts)}{RESET}"
 
 
+def host_segment():
+    """CC110: ``laptop`` on the laptop, else nothing (the server's line stays as it was; doctor reports a bad marker)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "scripts"))
+        import host_role
+
+        return "laptop" if host_role.host_role() == "laptop" else ""
+    except Exception:  # noqa: BLE001 - the status line never breaks
+        return ""
+    finally:
+        sys.path.pop(0)
+
+
 def compact_window():
     """autoCompactWindow from the first settings file that sets it: project local, project, user. None if unset."""
     proj = Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".")
@@ -174,6 +187,10 @@ def generate_status_line(input_data, now=None):
 
     # Build status line
     parts = []
+
+    host = host_segment()  # CC110: only on the laptop
+    if host:
+        parts.append(f"{YELLOW}{host}{RESET}")
 
     # Model name in cyan
     parts.append(f"{CYAN}[{model_name}]{RESET}")

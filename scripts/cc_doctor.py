@@ -32,6 +32,8 @@ from typing import Any
 
 CLONE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(CLONE / ".claude" / "hooks" / "utils"))
+sys.path.insert(1, str(CLONE / "scripts"))
+import host_role  # noqa: E402  (CC110)
 
 RECOMMENDED_USER_KEYS = ("autoCompactWindow", "cleanupPeriodDays")
 PLACEHOLDER = re.compile(r"/path/to\b|<[^<>\s][^<>]*>")
@@ -41,6 +43,7 @@ ERROR_DAYS = 7
 CONDUCTOR_NEWEST = 5  # CC94: how many conductor sessions' transcripts are read, newest first
 HOOK_GRACE_S = 120  # CC94: a session this young may not have run its first hook yet
 AUDIT_TIMEOUT_S = 300  # CC57: `audit` takes ~115 s on the command center's box (1000+ prompts)
+VAULT_KEY = Path("/etc/neurogenserver/vault.key")  # CC110: production's; never on a laptop
 NEXT_STALE_S = 30 * 60  # the status line says `next: stale` past this (status_line_v6.NEXT_STALE_S)
 
 
@@ -830,6 +833,20 @@ def check_hand_sessions(tree: dict[int, tuple[int, str]] | None = None, which=sh
     return out or [Check(s, "hand sessions", "PASS", "none runs over SSH outside tmux")]
 
 
+def check_host(vault: Path = VAULT_KEY) -> list[Check]:
+    """CC110: which box this is (``/etc/neurogen-host``; missing = server). A laptop holding production's vault key is
+    the wrong box, or a copied secret: WARN."""
+    s, name = "Host", "host"
+    try:
+        role = host_role.host_role()
+    except ValueError as e:
+        return [Check(s, name, "FAIL", str(e), f"write 'server' or 'laptop' into {host_role.marker_path()}")]
+    if role == "laptop" and vault.exists():
+        return [Check(s, name, "WARN", f"laptop, but {vault} is here (production's vault key): wrong box?",
+                      f"on the server, remove {host_role.marker_path()}; on a laptop, remove the copied key")]
+    return [Check(s, name, "PASS", role)]
+
+
 def check_earlyoom(which=shutil.which, run=_run) -> list[Check]:
     """CC98: the server's last line against running out of memory (docs/command-center.md › earlyoom)."""
     s, name = "Server", "earlyoom"
@@ -852,7 +869,8 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
         why = "not a JSON object"
     prompts = cfg.get("prompts") if cfg and isinstance(cfg.get("prompts"), dict) else {}
     project = str(prompts.get("repo") or "") or None
-    checks = check_tools()
+    checks = check_host()  # CC110: first, so every other line is read as this box's
+    checks += check_tools()
     checks += check_install(clone, cfg, why, cfg_path)
     checks += check_settings(clone, home, project)
     checks += check_hooks(clone, tracker, time.time() if now is None else now)

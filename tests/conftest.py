@@ -37,6 +37,13 @@ def no_real_claude(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def host_is_server(monkeypatch, tmp_path):
+    """CC110: no test reads the box's real ``/etc/neurogen-host`` (on a laptop every production-only command would
+    refuse); a missing marker = server, as on production. A test that wants a laptop writes its own marker."""
+    monkeypatch.setenv("NEUROGEN_HOST_FILE", str(tmp_path / "no-neurogen-host"))
+
+
+@pytest.fixture(autouse=True)
 def no_next_cache(monkeypatch):
     """CC56: commands rewrite next.json and push owner changes; no test does unless it asks (CC_NEXT_CACHE=1)."""
     monkeypatch.setenv("CC_NEXT_CACHE", "0")
