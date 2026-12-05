@@ -935,7 +935,7 @@ def _claim_on_server(data: dict[str, Any], rel: str, sid: str, ref: str) -> None
     env = {**os.environ, "CLAUDE_SESSION_ID": sid, "CLAUDE_CODE_SESSION_ID": sid}
     try:
         r = subprocess.run([sys.executable, str(SCRIPTS_DIR / "command_center.py"), "run", rel], env=env,
-                           capture_output=True, text=True, timeout=90)
+                           capture_output=True, text=True, timeout=50)  # the hook's own limit is 60 s
     except (OSError, subprocess.SubprocessError) as e:
         log_error("claim_on_server", e)
         r = None

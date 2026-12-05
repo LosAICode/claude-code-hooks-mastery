@@ -7274,7 +7274,12 @@ def _main(argv: list[str] | None = None) -> int:
     if args.host and os.environ.get("CC_REMOTE_GATEWAY") != "1":
         print("--host is set by the laptop gateway only (scripts/cc_remote.py)", file=sys.stderr)
         return 2
-    if args.cmd == "heartbeat" or (args.cmd or "view") in cc_proxy.FORWARDED and host_role.host_role() == "laptop":
+    try:
+        laptop = args.cmd == "heartbeat" or (args.cmd or "view") in cc_proxy.FORWARDED and host_role.host_role() == "laptop"
+    except ValueError as e:
+        print(f"host: {e}", file=sys.stderr)
+        return 2
+    if laptop:
         return cc_proxy.main(load_config(), args)  # CC111: the server is the one writer
     now = datetime.fromisoformat(args.now).timestamp() if args.now else time.time()
     if args.cmd == "doctor":  # CC57: before the config is read, so a broken config is diagnosed, not refused

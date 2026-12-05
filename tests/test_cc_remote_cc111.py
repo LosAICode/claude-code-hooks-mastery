@@ -393,3 +393,17 @@ def test_hook_run_on_the_laptop_unreachable(laptop, monkeypatch):
     assert not s.get("prompt_claimed")
     assert "server unreachable: claim not made" in (s.get("claim_notice") or notice or "")
     assert meta(laptop["repo"], laptop["rel"])["status"] == "pending"
+
+
+def test_a_read_from_a_laptop_session_sends_its_heartbeat_first(laptop, capfd):
+    """The gateway takes a --session only from the newest heartbeat, so a session's first call (a read) sends one."""
+    assert cc.main(["inbox", "--mine"]) == 0
+    assert [c[-1] for c in ssh_calls(laptop)] == ["heartbeat", f"cc --session {LAP} inbox --mine"]
+
+
+def test_a_bad_host_marker_is_one_line_not_a_traceback(srv, capsys, monkeypatch):
+    bad = srv["tmp"] / "bad-host"
+    bad.write_text("desktop\n")
+    monkeypatch.setenv("NEUROGEN_HOST_FILE", str(bad))
+    assert run("view") == 2
+    assert "host role must be 'server' or 'laptop'" in capsys.readouterr().err

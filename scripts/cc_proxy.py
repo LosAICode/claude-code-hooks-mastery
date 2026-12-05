@@ -1,6 +1,6 @@
 """CC111 (2026-12-05): on a laptop (CC110's role), ``command_center.py`` sends the commands that write prompt state, and
-the views of it, to the server's gateway (``cc_remote.py``) over ``ssh -o BatchMode=yes <host.server_ssh>``. A write
-sends a heartbeat first (this laptop's live sessions) and uploads its file arguments (``set --tests/--red``,
+the views of it, to the server's gateway (``cc_remote.py``) over ``ssh -o BatchMode=yes <host.server_ssh>``. A write,
+or any call from a session, sends a heartbeat first (this laptop's live sessions); a write uploads its file arguments (``set --tests/--red``,
 ``ask --file``); the server's output and exit code come back as they are. When the server cannot be reached nothing is
 written anywhere: ``server unreachable: claim not made`` (exit 3).
 
@@ -142,7 +142,7 @@ def main(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         sid = own[0] if len(own) == 1 else None
     lost = "claim not made" if sub in ("claim", "run") else "nothing sent"
     try:
-        if sub == "heartbeat" or sub in cc_remote.WRITE:
+        if sub == "heartbeat" or sub in cc_remote.WRITE or sid:  # the gateway takes ids of the newest heartbeat only
             r = send_heartbeat(cfg)
             if r.returncode != 0 or sub == "heartbeat":
                 sys.stdout.write(r.stdout.decode("utf-8", "replace"))
