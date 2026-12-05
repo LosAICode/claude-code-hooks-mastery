@@ -654,6 +654,9 @@ def next_prompts(view: Any, umap: dict[str, Any] | None, parallel: bool,
             why.append(unmet)
         if p.rel in held_by:
             why.append(held_by[p.rel])
+        laptop = pc.laptop_hold(p.meta)  # CC108: reserved for laptop hand work
+        if laptop:
+            why.append(f"held for laptop work on {laptop}")
         mates = [q.id or q.name for q, _, _ in busy if q.module == p.module]
         if run_last and mates:
             why.append(f"run last, and {', '.join(mates)} of {p.module} is running or on a branch")

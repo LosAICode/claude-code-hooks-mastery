@@ -870,6 +870,12 @@ def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> Non
         meta = pc.parse_frontmatter((Path(str(spec["repo"])) / rel).read_text())[0]
         holder = str(meta.get("session_id") or "")
         now_status = str(meta.get("status") or "pending")
+        branch = pc.laptop_hold(meta)  # CC108
+        if branch:
+            data["claim_notice"] = (f"{pc.laptop_refusal(label(rel, '/'), branch)}. This session holds no prompt; "
+                                    "nothing was claimed.")
+            data["prompt_mentioned"] = rel
+            return
         if holder and holder != sid and holder in live:
             why = f"held by live {holder[:8]} since {meta.get('updated') or '?'}: claim refused"
         else:

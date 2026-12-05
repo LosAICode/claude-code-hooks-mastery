@@ -483,6 +483,57 @@ def check_command_center(clone: Path, online: bool, run=_run) -> list[Check]:
     return out
 
 
+LAPTOP_STALE_DAYS = 7  # CC108: a laptop hold with no new commit on origin this long is likely forgotten
+
+
+def check_laptop_holds(cfg: dict[str, Any], now: float, run=_run) -> list[Check]:
+    """CC108: each laptop hold (``claim <ref> --laptop``) whose branch got no commit on origin in 7 days, or was never
+    pushed 7 days after the claim. A hold never expires by itself: this is the reminder. Fetches each branch into
+    ``refs/remotes/origin/`` (the one write, into a repo's ``.git``), bounded, never asking for a password."""
+    import prompt_center as pc
+
+    s = "Command Center"
+    cc_txt = f"python3 {CLONE / 'scripts' / 'command_center.py'}"
+    try:
+        holds = [(p, b) for p in pc.scan(cfg) if (b := pc.laptop_hold(p.meta))]
+    except Exception as e:  # noqa: BLE001  (a broken prompts tree is the Command Center checks' finding)
+        return [Check(s, "laptop holds", "WARN", f"prompts not readable: {type(e).__name__}: {e}",
+                      f"{cc_txt}   (shows the whole error)")]
+    if not holds:
+        return [Check(s, "laptop holds", "PASS", "none")]
+    spec = cfg.get("prompts") or {}
+    repos = [str(spec.get("repo") or "")] + [str(r["path"]) for r in spec.get("repos") or [] if r.get("path")]
+    repos = [os.path.expanduser(r) for r in dict.fromkeys(repos) if r]
+    out = []
+    for p, branch in holds:
+        ref = f"{p.module}/{p.id or p.name}"
+        newest = None
+        for repo in repos:
+            git = ["env", "GIT_TERMINAL_PROMPT=0", "git", "-C", repo]
+            rc, _, _ = run([*git, "fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                           timeout=30)
+            if rc != 0:
+                continue
+            rc, o, _ = run([*git, "log", "-1", "--format=%ct", f"refs/remotes/origin/{branch}"], timeout=10)
+            if rc == 0 and o.strip().isdigit():
+                newest = max(newest or 0, int(o.strip()))
+        fix = f"{cc_txt} claim {ref} --release   (or push {branch} from the laptop, or adopt-branch {ref})"
+        if newest is not None:
+            days = (now - newest) / 86400
+            out.append(Check(s, f"laptop hold {ref}", "PASS", f"{branch}: last commit {days:.0f} day(s) ago")
+                       if days <= LAPTOP_STALE_DAYS else
+                       Check(s, f"laptop hold {ref}", "WARN",
+                             f"{ref} held for laptop work on {branch}: no commit on origin in {days:.0f} days", fix))
+            continue
+        since = pc._parse_iso(p.meta.get("updated"))
+        days = (now - since) / 86400 if since is not None else None
+        out.append(Check(s, f"laptop hold {ref}", "PASS", f"{branch}: not pushed yet, held {days:.0f} day(s)")
+                   if days is not None and days <= LAPTOP_STALE_DAYS else
+                   Check(s, f"laptop hold {ref}", "WARN", f"{ref} held for laptop work on {branch}: never pushed, held "
+                         + (f"{days:.0f} days" if days is not None else "since an unknown time"), fix))
+    return out
+
+
 def check_next(clone: Path, tracker: Path, now: float, run=_run) -> list[Check]:
     """CC56: with this clone's ``next-cache`` cron line installed, ``next.json`` (the status line's ``next:``) must be
     under 30 minutes old (the cron writes it every 10)."""
@@ -883,6 +934,7 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     checks += check_earlyoom()
     if prompts:
         checks += check_command_center(clone, online)
+        checks += check_laptop_holds(cfg or {}, time.time() if now is None else now)
         checks += check_next(clone, tracker, time.time() if now is None else now)
         checks += check_coordinator(prompts, clone, home)
         checks += check_optional(prompts, cfg or {}, cfg_path, clone=clone)
