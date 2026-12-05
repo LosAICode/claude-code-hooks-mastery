@@ -732,7 +732,71 @@ def live_session_ids(sessions: list[dict[str, Any]], now: float, stale_after: fl
     """The live sessions by ``is_live`` (CC26 Do 3: a session waiting on the owner past 2 h is live while its process
     is; CC42: a dead or reused pid is not, even inside 2 h)."""
     alive = _alive_map(alive)
-    return {str(s["session_id"]) for s in sessions if is_live(s, now, alive, stale_after)}
+    return {str(s["session_id"]) for s in sessions if is_live(s, now, alive, stale_after)} | laptop_live_sids(now)
+
+
+# --- laptop sessions (CC111): live by the server-stamped heartbeat ---------------------------------------------------
+
+LAPTOP_LIVE_S = 600
+
+
+def _tracker_base() -> Path:
+    return Path(os.environ.get("SESSION_TRACKER_DIR") or str(Path.home() / ".claude" / "session-tracker"))
+
+
+def laptop_heartbeat_path() -> Path:
+    return _tracker_base() / "hosts" / "laptop.json"
+
+
+def laptop_heartbeat() -> dict[str, Any] | None:
+    """The newest laptop heartbeat the gateway stored (``received_at`` is server time), or None."""
+    try:
+        got = json.loads(laptop_heartbeat_path().read_text())
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def laptop_live_s() -> float:
+    """``host.laptop_live_s`` from the tracker config (a positive number), else 600."""
+    path = os.environ.get("SESSION_TRACKER_CONFIG") or str(_tracker_base() / "config.json")
+    try:
+        got = (json.loads(Path(path).read_text()).get("host") or {}).get("laptop_live_s")
+    except (OSError, ValueError, AttributeError):
+        got = None
+    ok = isinstance(got, (int, float)) and not isinstance(got, bool) and got > 0
+    return float(got) if ok else float(LAPTOP_LIVE_S)
+
+
+def laptop_live_sids(now: float, hb: dict[str, Any] | None = None) -> set[str]:
+    """The laptop sessions the newest heartbeat lists while it is at most ``laptop_live_s`` old; else none."""
+    hb = laptop_heartbeat() if hb is None else hb
+    got = _parse_iso((hb or {}).get("received_at"))
+    if hb is None or got is None or now - got > laptop_live_s():
+        return set()
+    return {str(s.get("sid")) for s in hb.get("sessions") or [] if isinstance(s, dict) and s.get("sid")}
+
+
+def laptop_session(meta: dict[str, Any]) -> str | None:
+    """CC111: the laptop session a ``host: laptop`` running prompt belongs to. It stays held when the laptop goes
+    offline: only ``--force`` (or CC117's adopt) takes it over, never a missing heartbeat."""
+    sid = str(meta.get("session_id") or "")
+    if str(meta.get("host") or "") != "laptop" or str(meta.get("status") or "") != "running" or not sid:
+        return None
+    return sid
+
+
+def laptop_session_refusal(ref: str, meta: dict[str, Any], now: float) -> str:
+    """CC111: what a claim, run or set of a laptop session's prompt is told, live or offline."""
+    sid = laptop_session(meta) or str(meta.get("session_id") or "")
+    hb = laptop_heartbeat()
+    if sid in laptop_live_sids(now, hb or {}):
+        state = "laptop live"
+    elif hb and hb.get("received_at"):
+        state = f"laptop offline since {hb['received_at']}"
+    else:
+        state = "no laptop heartbeat yet"
+    return f'{ref} is held by laptop session {sid[:8]} ({state}); claim {ref} --force "<why>" takes it over'
 
 
 def deploy_coordinator(spec: Any) -> dict[str, Any]:
@@ -856,7 +920,9 @@ def live_holder(meta: dict[str, Any], live: set[str], me: str | None) -> str | N
     """CC41 Do 3: the live session other than ``me`` that holds a prompt (its ``session_id``), else None. The one
     liveness test the holder check uses: ``live`` is ``view.live``, CC42's ``is_live`` rule."""
     sid = str(meta.get("session_id") or "")
-    return sid if sid and sid in live and sid != (me or "") else None
+    if not sid or sid == (me or ""):
+        return None
+    return sid if sid in live or laptop_session(meta) else None  # CC111: a laptop session holds while offline too
 
 
 def laptop_hold(meta: dict[str, Any]) -> str | None:
@@ -1063,7 +1129,7 @@ def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
 
     Claimable: ``pending``, ``blocked``, no frontmatter, or ``running`` for a session that is no longer live.
     A prompt never moves backwards from on-branch/on-main/deployed/done/skipped/superseded. CC108: a laptop-held one
-    only with ``laptop_ok`` (``adopt-branch``).
+    only with ``laptop_ok`` (``adopt-branch``); CC111: so is another laptop session's running one (a forced claim).
     """
     spec = _spec(spec)
     path = Path(str(spec["repo"])) / rel
@@ -1073,6 +1139,8 @@ def mark_running(spec: dict[str, Any], rel: str, sid: str, live_sids: set[str],
         if prev == "running" and str(meta.get("session_id") or "") in live_sids:
             return None
         if laptop_hold(meta) and not laptop_ok:
+            return None
+        if laptop_session(meta) not in (None, sid) and not laptop_ok:  # CC111: a forced claim only
             return None
         if prev not in ("pending", "blocked", "running"):
             return None

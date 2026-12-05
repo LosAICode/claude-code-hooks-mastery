@@ -1,11 +1,14 @@
 {
   "_comment": "Copy to ~/.claude/session-tracker/config.json (or point SESSION_TRACKER_CONFIG at it). Keep project paths there, not in this repo.",
   "host": {
-    "_comment": "CC110: this box's slot and memory limits (scripts/slots.py); these are the server's defaults. Which box this is comes from /etc/neurogen-host, not from here.",
+    "_comment": "CC110: this box's slot and memory limits (scripts/slots.py); these are the server's defaults. CC111: server_ssh = the laptop's ssh alias for the server; laptop_live_s = how long a laptop heartbeat keeps its sessions live (server); upload_max_bytes = the gateway's upload cap (server). Which box this is comes from /etc/neurogen-host, not from here.",
     "slots": {"test": 2, "sandbox": 1, "build": 1},
     "memory_max": {"test": "2G", "sandbox": "3G", "build": "2G"},
     "min_available_gb": 1.5,
-    "psi_limit": 20
+    "psi_limit": 20,
+    "server_ssh": "ng-server",
+    "laptop_live_s": 600,
+    "upload_max_bytes": 8388608
   },
   "deploy_patterns": [
     "scripts/deploy\\.sh",
