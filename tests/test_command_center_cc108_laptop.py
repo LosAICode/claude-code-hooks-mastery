@@ -287,6 +287,14 @@ def test_adopt_branch_refuses_a_branch_missing_on_origin(lap, capsys):
     assert meta(lap["repo"], lap["rel"])["holder"] == "laptop"
 
 
+def test_adopt_branch_refuses_a_hand_written_branch_that_is_not_laptop(lap, capsys):
+    hold(lap)
+    path = Path(lap["repo"]) / lap["rel"]
+    path.write_text(path.read_text().replace(f"branch: {BRANCH}", "branch: --orphan"))
+    out = out_err(capsys, "adopt-branch", "zeta/L1", code=2)
+    assert "not a laptop branch" in out and not (lap["tmp"] / "wts" / "zeta-l1-laptop").exists()
+
+
 def test_adopt_branch_refuses_an_existing_worktree_path(lap, capsys):
     push_branch(lap)
     hold(lap)

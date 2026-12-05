@@ -4804,6 +4804,10 @@ def cmd_adopt_branch(view: View, args: argparse.Namespace) -> int:
         print(f"adopt-branch: {ref} has no laptop hold (`claim {ref} --laptop laptop/<name>` sets one)",
               file=sys.stderr)
         return 2
+    if not LAPTOP_BRANCH.fullmatch(branch):  # a hand-written branch: key never went through claim --laptop
+        print(f"adopt-branch: {branch!r} is not a laptop branch (laptop/<name>): fix the prompt's branch or "
+              f"`claim {ref} --release`", file=sys.stderr)
+        return 2
     sid = claim_session(None, view.live)
     if sid is None:
         print("adopt-branch: run it from a live server session (the prompt runs under it)", file=sys.stderr)
