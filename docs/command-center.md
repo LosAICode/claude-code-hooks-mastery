@@ -2083,3 +2083,52 @@ and no other session claims it; the pushed branch then enters the normal test, v
   `fix: claim <ref> --release`. It fetches each held branch (bounded, no password prompt).
 
 Tests: `tests/test_command_center_cc108_laptop.py`.
+
+## Laptop sessions (CC111, 2026-12-05)
+
+A Claude Code session on the laptop claims, sets, requests and asks as a server session does, but every write happens
+on the server (register `Documentation/Laptop-Command-Center-2026-12-04.md`, D2 and D10). The server stays the only
+claim authority and the one flocked writer, so no prompt ever starts twice.
+
+- **Gateway** `scripts/cc_remote.py`, the forced command of the laptop's key in root's `authorized_keys`. It reads
+  `SSH_ORIGINAL_COMMAND` and allows only:
+  - `cc [--session <laptop sid>] <sub> …` for `claim`, `run`, `set`, `request`, `ask`, `view`, `next`, `status`,
+    `prompts`, `inbox`, `asks`. It runs `command_center.py --host laptop <sub> …` with the sid as `CLAUDE_SESSION_ID`.
+    Options must be spelled in full (argparse abbreviations are refused). `--session` inside the subcommand,
+    `--no-commit`, `view --board` and `--html` are refused. A `set --tests/--red` or `ask --file` path that exists on the
+    server must lie inside the uploads folder. `run` needs `--session`.
+  - `heartbeat`: JSON on stdin (64 KB cap), `{"sessions": [{sid, prompt, cwd, branch, last_tool, last_seen}]}`. Sids
+    that are not uuids are dropped. It is stored as `<tracker>/hosts/laptop.json` with `received_at` = server time.
+  - `upload <tests|red|ask> <name>`: stdin goes to `/var/lib/neurogen-ops/laptop-uploads/<date>/<id>-<name>`
+    (`host.upload_max_bytes`, default 8 MB; over the cap nothing is kept). It prints the server path.
+  - `git-upload-pack '/opt/neurogenserver'` and `git-upload-pack '/opt/claude-code-hooks-mastery'` (read only, CC112).
+
+  Anything else, a shell included, is refused with one line `cc_remote: refused: <why>` (exit 2). Every call is
+  logged to `/var/log/cc-remote.log` (`ALLOW`/`REFUSE`, the peer address, the command).
+- **The key:** `cc_remote.py --print-authorized-key <laptop .pub>` prints the exact line:
+  `command="<python> …/cc_remote.py",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding <key>`. The owner
+  adds it by hand. Deleting that line revokes the laptop.
+- **Liveness:** a sid listed in the newest heartbeat is live while the heartbeat is at most `host.laptop_live_s` old
+  (default 600). `prompt_center.live_session_ids` adds those sids, so `/cc`, holder checks, the hook and the desk all
+  see them. A `run` from the laptop writes `host: laptop` with the claim. That prompt's session stays held while the
+  laptop is offline: claims, runs and sets by others are refused with
+  `<ref> is held by laptop session <sid8> (laptop live | laptop offline since <received_at> | no laptop heartbeat yet);
+  claim <ref> --force "<why>" takes it over`. Nothing takes it over automatically, and `mark_running` refuses it on
+  the hook path too.
+- **Taking it over:** `claim <ref> --force "<why>"` (or a forced `set`) by a server session. The claim clears `host`
+  and appends the why to notes. Any server claim writes no `host`, so a stale key from an earlier laptop claim goes.
+  CC108 holds (`holder: laptop`) are unchanged.
+- **The proxy on the laptop** (role `laptop`, CC110): `command_center.py` sends the subcommands above over `ssh -o
+  BatchMode=yes -o ConnectTimeout=10 <host.server_ssh>` (default `ng-server`; `CC_SSH_BIN` replaces `ssh`).
+  - A write first sends a heartbeat of the laptop's live sessions, then uploads its file arguments (a results directory
+    sends the file `set --tests` would read; a `.txt` with a `.json` twin sends the json) and forwards the command with
+    the server paths.
+  - It prints the server's output and exits with the server's code. When ssh cannot reach the server (exit 255) it
+    prints `server unreachable: claim not made` (or `nothing sent`), exits 3 and writes nothing.
+  - `command_center.py heartbeat` sends one heartbeat by hand. CC114/CC116 put it on a timer.
+  - The `run <path>` hook on the laptop runs `command_center.py run <rel>` the same way. The session records the claim
+    only when the server made it.
+  - The laptop's own prompt files catch up when its tree is fetched (CC112).
+- `--host laptop` is honoured only when `CC_REMOTE_GATEWAY=1` (the gateway sets it); typed by hand it is refused.
+
+Tests: `tests/test_cc_remote_cc111.py`.

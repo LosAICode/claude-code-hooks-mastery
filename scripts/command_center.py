@@ -70,6 +70,7 @@ from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks" / "utils"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cc_proxy  # noqa: E402  (CC111)
 import host_role  # noqa: E402  (CC110)
 import prompt_center as pc  # noqa: E402
 import prompt_issues as pi  # noqa: E402
@@ -1786,6 +1787,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
             clear = list(args.clear or []) + (["needs_owner"] if args.needs_owner == "" else [])
             if args.status in pc.CLOSED and p.meta.get("proof_owed"):
                 clear.append("proof_owed")  # CC26 Do 2: owed until done
+            if holder and pc.laptop_session(p.meta) == holder:
+                clear.append("host")  # CC111: forced over a laptop session: no longer the laptop's
             deployed = args.deployed or (f"none: {args.no_deploy}" if args.no_deploy and args.status == "done" else None)
             # CC41 Do 6: the Pending/Completed move happens inside the prompt's lock, with the write
             written = pc.set_status(view.spec, p.rel, args.status, clear=clear, commit=args.commit, deployed=deployed,
@@ -2019,6 +2022,8 @@ def holder_refusal(view: View, p: pc.Prompt, args: argparse.Namespace, me: str |
     holder = pc.live_holder(p.meta, view.live, me if me is not None else own_sid())
     if not holder or getattr(args, "force", None):
         return None
+    if pc.laptop_session(p.meta) == holder:  # CC111: live or offline, the same way out
+        return f"{pc.laptop_session_refusal(ref_of(p), p.meta, view.now)}: nothing written"
     return (f"{ref_of(p)} is held by live session {holder[:8]} ({p.status}): nothing written. Ask that session, or "
             f"if the owner said so (or it is gone in all but its tracker file), add --force \"<why>\" (the why goes "
             f"into notes and that session's inbox)")
@@ -2420,11 +2425,12 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
         print(why_not, file=sys.stderr)
         return 2
     holder = forced_holder(view, p, args, me=sid)
-    extra = None
+    # CC111: a laptop session's claim (through cc_remote.py) says so; any other claim drops a stale host key
+    extra: dict[str, Any] = {"host": "laptop" if getattr(args, "host", None) == "laptop" else None}
     if holder:
         live = live - {holder}  # forced: the holder counts as gone for this claim
         args.status = p.status if p.status in pc.TAKEOVER else "running"
-        extra = {"notes": notes_value(view, p, args, me=sid)}  # written with the claim itself, or not at all
+        extra["notes"] = notes_value(view, p, args, me=sid)  # written with the claim itself, or not at all
     if p.status in pc.TAKEOVER:
         rc = take_over(view, p, sid, live, args.no_commit, rerun_line(args), extra=extra)
         if rc == 0 and holder:
@@ -2436,7 +2442,8 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
             tail_step("plan-room", lambda: warn_plan_room(view, len(live)), say_done=False)
         return rc
     with signals_held():  # CC35 Do 2: the claim and its commit are written whole
-        prev = pc.mark_running(view.spec, p.rel, sid, live - {sid}, extra=extra)
+        prev = pc.mark_running(view.spec, p.rel, sid, live - {sid}, extra=extra,
+                               laptop_ok=bool(holder) and pc.laptop_session(p.meta) == holder)
         if prev is None:
             holder = str(p.meta.get("session_id") or "")[:8]
             print(f"{p.module} {p.id or p.name} is {p.status}" + (f" ({holder}, live)" if p.status == "running" else "")
@@ -6940,7 +6947,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--now", help=argparse.SUPPRESS)
+    ap.add_argument("--host", choices=("laptop",), help=argparse.SUPPRESS)  # CC111: set by cc_remote.py only
     sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("heartbeat", help="CC111 (laptop): send this laptop's live sessions to the server now")
     view = sub.add_parser("view", help="(default) show the prompts")
     for parser in (ap, view):
         parser.add_argument("--module", help="one module's prompts")
@@ -7262,6 +7271,11 @@ def _main(argv: list[str] | None = None) -> int:
     if refused:  # CC110: before anything is read or written
         print(refused, file=sys.stderr)
         return host_role.REFUSED_RC
+    if args.host and os.environ.get("CC_REMOTE_GATEWAY") != "1":
+        print("--host is set by the laptop gateway only (scripts/cc_remote.py)", file=sys.stderr)
+        return 2
+    if args.cmd == "heartbeat" or (args.cmd or "view") in cc_proxy.FORWARDED and host_role.host_role() == "laptop":
+        return cc_proxy.main(load_config(), args)  # CC111: the server is the one writer
     now = datetime.fromisoformat(args.now).timestamp() if args.now else time.time()
     if args.cmd == "doctor":  # CC57: before the config is read, so a broken config is diagnosed, not refused
         import cc_doctor

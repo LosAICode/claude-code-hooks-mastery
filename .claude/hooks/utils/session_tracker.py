@@ -860,12 +860,18 @@ def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> Non
                                 "session runs (one per session), each in its own step:\n"
                                 + "\n".join(f"  {CC_SCRIPT} claim {label(r, '/')} --session {sid[:8]}" for r in rels))
         return
+    if _host_role() == "laptop":  # CC111: the server is the one claim authority
+        _claim_on_server(data, rel, sid, label(rel, "/"))
+        return
     d = tracker_dir()
-    live = pc.live_session_ids(pc.load_sessions(d) if d.is_dir() else [], time.time()) - {sid}
+    now = time.time()
+    live = pc.live_session_ids(pc.load_sessions(d) if d.is_dir() else [], now) - {sid}
     p = by_rel.get(rel)
     status = str((p.meta if p else {}).get("status") or "pending")
     took_over = status in pc.TAKEOVER
-    prev = pc.take_over(spec, rel, sid, live) if took_over else pc.mark_running(spec, rel, sid, live)
+    here = {"host": None}  # CC111: a server session's claim is not a laptop's (a stale host key goes)
+    prev = (pc.take_over(spec, rel, sid, live, extra=here) if took_over
+            else pc.mark_running(spec, rel, sid, live, extra=here))
     if prev is None:
         meta = pc.parse_frontmatter((Path(str(spec["repo"])) / rel).read_text())[0]
         holder = str(meta.get("session_id") or "")
@@ -874,6 +880,11 @@ def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> Non
         if branch:
             data["claim_notice"] = (f"{pc.laptop_refusal(label(rel, '/'), branch)}. This session holds no prompt; "
                                     "nothing was claimed.")
+            data["prompt_mentioned"] = rel
+            return
+        if pc.laptop_session(meta) not in (None, sid):  # CC111
+            data["claim_notice"] = (f"{pc.laptop_session_refusal(label(rel, '/'), meta, now)}. This session holds no "
+                                    "prompt; nothing was claimed.")
             data["prompt_mentioned"] = rel
             return
         if holder and holder != sid and holder in live:
@@ -894,6 +905,50 @@ def _claim_prompt(data: dict[str, Any], prompt: str, cfg: dict[str, Any]) -> Non
     if spec.get("commit_claims", True):
         what = f"taken over ({sid[:8]})" if took_over else f"running ({sid[:8]})"
         data["prompt_claim_commit"] = pc.commit_prompt_files(spec, [rel], f"docs(prompts): {label(rel)} {what}")
+
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[3] / "scripts"
+UNREACHABLE = "server unreachable: claim not made"
+
+
+def _host_role() -> str:
+    """CC110's role of this box (``server`` when the marker is missing or cannot be read)."""
+    try:
+        import sys
+
+        if str(SCRIPTS_DIR) not in sys.path:
+            sys.path.append(str(SCRIPTS_DIR))
+        import host_role
+
+        return host_role.host_role()
+    except Exception as e:
+        log_error("host_role", e)
+        return "server"
+
+
+def _claim_on_server(data: dict[str, Any], rel: str, sid: str, ref: str) -> None:
+    """CC111: on a laptop, ``run <path>`` claims on the server through the gateway (``command_center.py run``
+    forwards it); this record notes the claim only when the server made it."""
+    import subprocess
+    import sys
+
+    env = {**os.environ, "CLAUDE_SESSION_ID": sid, "CLAUDE_CODE_SESSION_ID": sid}
+    try:
+        r = subprocess.run([sys.executable, str(SCRIPTS_DIR / "command_center.py"), "run", rel], env=env,
+                           capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.SubprocessError) as e:
+        log_error("claim_on_server", e)
+        r = None
+    said = [x for x in ((r.stdout + "\n" + r.stderr) if r else "").splitlines() if x.strip()]
+    if r is None or r.returncode != 0:
+        why = UNREACHABLE if r is None or any(UNREACHABLE in x for x in said) else (said[-1] if said else "refused")
+        data["claim_notice"] = f"{ref}: {why}. This session holds no prompt; nothing was claimed."
+        data["prompt_mentioned"] = rel
+        return
+    m = next((re.search(r": (\S+) → running", x) for x in said if " → running" in x), None)
+    data.update(prompt_file=rel, prompt_claimed=True, prompt_prev_status=m.group(1) if m else "pending")
+    data["released_prompts"] = [r_ for r_ in data.get("released_prompts") or [] if r_ != rel]
+    data["claim_notice"] = f"{ref}: claimed on the server (host: laptop)"
 
 
 def _second_claim_warning(sid: str, ref: str) -> str:
