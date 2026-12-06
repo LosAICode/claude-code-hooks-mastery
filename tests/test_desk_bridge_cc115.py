@@ -323,3 +323,75 @@ def test_pick_is_refused_unless_the_laptop_is_the_builder(desk, tmp_path):
     assert gateway("conduct-pick --slots 1").returncode == 4
     for bad in ("conduct-pick --slots 9", "conduct-pick --slots x", "conduct-pick", "conduct-pick --slots 1 --x"):
         assert gateway(bad).returncode == 2, bad
+
+
+# --- review fixes: the server's memory guard, the board's size, the laptop's press results -------------------------
+
+
+def pick_here(capsys, n=1):
+    rc = run("conduct-pick", "--slots", str(n))
+    return rc, [x["ref"] for x in json.loads(capsys.readouterr().out.strip().splitlines()[-1])["picks"]]
+
+
+def test_pick_ignores_the_servers_memory_guard_but_not_the_weeks_pace(desk, tmp_path, monkeypatch, capsys):
+    import slots
+
+    set_conduct(tmp_path, builder_host="laptop")
+    monkeypatch.setattr(slots, "guard_reason", lambda: "MemAvailable 0.50 GB < 1.50 GB")  # the server's, not the laptop's
+    assert pick_here(capsys) == (0, ["ops/CC99"])
+    pc.set_laptop_hold(json.loads((tmp_path / "config.json").read_text())["prompts"],
+                       "docs/Prompts/ops/Ops-CC99-X.md", None)
+    (tmp_path / "usage.json").write_text(json.dumps({"fetched": NOW, "week_cost": 21.4 * 95}))  # 95% of the week
+    assert pick_here(capsys) == (0, [])
+
+
+def test_a_maximum_snapshot_adds_at_most_the_laptop_share_and_keeps_server_rows(desk, tmp_path):
+    import desk_bridge as bridge
+
+    pa.add("ops/CC99", SRV, "question", text="server q", now=T - 60)
+    tick(desk)
+    before = board(desk)
+    long = "é—x" * 700  # non-ASCII: board.json escapes it, six bytes a character
+    one = snap()
+    put_snapshot(tmp_path, {
+        **one,
+        "sessions": [{**one["sessions"][0], "sid_full": f"cc115000-0000-4000-8000-{i:012d}", "last_seen": f"t{i:03d}",
+                      **{k: long for k in ("title", "why", "last_text", "last_tool", "cwd", "branch", "last_commit")}}
+                     for i in range(200)],
+        "working": [{**one["working"][0], "since": f"t{i:03d}", "title": long, "what": long, "task": long}
+                    for i in range(200)],
+        "asks": [{**one["asks"][0], "id": f"a{i:02d}", "at": f"2026-10-30T15:{i:02d}:00-04:00", "text": long,
+                  "plan_text": long * 4} for i in range(20)]})
+    tick(desk)
+    after = board(desk)
+    path = desk / "board.json"
+    assert path.stat().st_size < 1024 * 1024
+    lap = {"cards": [c for c in after["board"]["cards"] if c.get("host")],
+           "working": [w for w in after["board"]["working"] if w.get("host")],
+           "sessions": [r for r in after["sessions"]["rows"] if r.get("host")]}
+    assert lap["cards"] and lap["working"] and lap["sessions"]
+    assert sum(bridge._size(v) for v in lap.values()) <= bridge.LAPTOP_MAX
+    assert len(lap["sessions"]) <= bridge.SESSIONS_MAX and len(lap["working"]) <= bridge.WORKING_MAX
+    assert lap["cards"][-1]["id"] == "a19" and lap["sessions"][-1]["last_seen"] == "t199"  # the oldest go first
+    assert [c for c in after["board"]["cards"] if not c.get("host")] == before["board"]["cards"]
+    assert [r for r in after["sessions"]["rows"] if not r.get("host")] == before["sessions"]["rows"]
+    assert [w for w in after["board"]["working"] if not w.get("host")] == before["board"]["working"]
+
+
+def test_the_laptops_result_replaces_routed_on_the_board_only(desk, tmp_path):
+    put_snapshot(tmp_path, snap())
+    ask = pa.add("ops/CC99", SRV, "question", text="server q", now=T - 60)
+    tick(desk, "p1", "message", sid=LAP, text="hi")
+    tick(desk, "p2", "answer", ask_id=ask["id"], answer_kind="approve", text="ok")
+    kept = results(desk)
+    put_snapshot(tmp_path, snap(results=[
+        {"id": "p1", "kind": "message", "ok": False, "text": "message lap: not on the laptop's board any more",
+         "applied_at": "2026-10-30T16:01:00-04:00"},
+        {"id": "p2", "kind": "answer", "ok": False, "text": "the laptop never had this press"}]))
+    tick(desk)
+    rows = {r["id"]: r for r in board(desk)["results"]}
+    assert rows["p1"]["routed"] == "laptop" and rows["p1"]["ok"] is False
+    assert rows["p1"]["text"] == "message lap: not on the laptop's board any more"
+    assert rows["p1"]["applied_at"] == "2026-10-30T16:01:00-04:00"
+    assert rows["p2"] == next(r for r in kept if r["id"] == "p2")  # a server press: the laptop's word is ignored
+    assert results(desk) == kept  # results.json itself is unchanged

@@ -4703,7 +4703,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                     desk["part_errors"].append(f"{k} unreadable ({type(e).__name__})")
             try:
                 pdesk.write_board(dcfg["dir"], pdesk.doc(
-                    view.now, built[0], extras, pdesk.load_results(dcfg["dir"]),
+                    view.now, built[0], extras, bridge.results(pdesk.load_results(dcfg["dir"]), snap),
                     pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions, **blocks))
                 desk["written_at"] = view.now
             except OSError as e:
@@ -4752,10 +4752,9 @@ def pick_branch(ref: str) -> str:
 def cmd_conduct_pick(view: View, args: argparse.Namespace) -> int:
     """CC115 ``conduct-pick --slots N``: with ``prompts.conduct.builder_host`` = laptop, hold up to N of the conductor's
     candidates for the laptop, in its pick order. Each is skipped for what ``decide`` skips it for (but the server's
-    cap: N is the laptop's) and held with CC108's laptop hold under the prompt's lock, so two picks never share a ref.
+    cap and memory guard: N and the memory are the laptop's) and held with CC108's laptop hold under the prompt's lock, so two picks never share a ref.
     Prints ``{"picks": [{ref, path, title}]}``. It never lists ``claude agents``."""
     import prompt_conduct as pcd
-    import slots
 
     c = pcd.config(view.spec)
     if c.get("builder_host") != "laptop":
@@ -4769,7 +4768,8 @@ def cmd_conduct_pick(view: View, args: argparse.Namespace) -> int:
         umap = view.unit_map()
     except (OSError, ValueError):
         umap = None
-    stop = "conduct is off" if not c.get("enabled") else pcd.start_stop(c, slots.guard_reason(), tick_gauges(view)[1])
+    # the server's memory guard is not the laptop's (each box has its own slots); the week's pace is the account's
+    stop = "conduct is off" if not c.get("enabled") else pcd.start_stop(c, None, tick_gauges(view)[1])
     sessions = pcd.load_state().get("sessions") or {}
     holders = {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")}
     by_ref = {ref_of(p): p for p in view.prompts}

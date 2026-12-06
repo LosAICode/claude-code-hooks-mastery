@@ -42,6 +42,16 @@ STR_MAX = 2000
 LIST_MAX = 200
 OFFLINE_S = 600
 ROUTED = ("answer", "stop", "message", "start", "adopt")
+# What the laptop may add to board.json (the page drops a file over 1 MiB; the server's own part is ~550 KB): at most
+# these rows, the newest kept, each group within its bytes as board.json encodes them (``_size``)
+CARDS_MAX, CARDS_BYTES = ASKS_MAX, 64 * 1024
+SESSIONS_MAX, SESSIONS_BYTES = 40, 96 * 1024
+WORKING_MAX, WORKING_BYTES = 20, 32 * 1024
+LAPTOP_MAX = CARDS_BYTES + SESSIONS_BYTES + WORKING_BYTES
+SESSION_CAPS = {"title": 120, "why": 160, "last_tool": 120, "last_text": 600, "last_commit": 160, "cwd": 300,
+                "branch": 120}  # command_center.desk_session_rows' caps; last_text keeps its end
+WORKING_CAPS = {"title": 120, "what": 160, "task": 120}
+FIELD_CAP = 80  # any other text field of a laptop row
 SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HB_FIELDS = ("prompt", "cwd", "branch", "last_tool", "last_seen")  # cc_remote.SESSION_FIELDS
 SESSION_STR = ("origin", "ref", "title", "why", "stage", "started", "last_seen", "last_tool", "last_text", "cwd",
@@ -151,42 +161,85 @@ def _rows(snap: dict[str, Any] | None, key: str) -> list[dict[str, Any]]:
     return [r for r in got if isinstance(r, dict)] if isinstance(got, list) else []
 
 
+def _size(x: Any) -> int:
+    """The bytes ``x`` takes in board.json (``prompt_desk._atomic``: json, indent 1, non-ASCII escaped)."""
+    return len(json.dumps(x, indent=1, default=str))
+
+
+def _keep(rows: list[dict[str, Any]], when: str, n: int, budget: int) -> list[dict[str, Any]]:
+    """The newest (by ``when``) of ``rows`` while at most ``n`` and ``budget`` bytes; in their own order."""
+    kept, used = set(), 0
+    for i in sorted(range(len(rows)), key=lambda i: str(rows[i].get(when) or ""), reverse=True)[:n]:
+        size = _size(rows[i]) + 2
+        if used + size > budget:
+            break
+        kept.add(i)
+        used += size
+    return [r for i, r in enumerate(rows) if i in kept]
+
+
+def _text(row: dict[str, Any], key: str, caps: dict[str, int]) -> str:
+    got = str(row.get(key) or "")
+    cap = caps.get(key, FIELD_CAP)
+    return got[max(0, len(got) - cap):] if key == "last_text" else got[:cap]
+
+
 def session_rows(snap: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The laptop's sessions as ``board.json`` session rows (``command_center.desk_session_rows``' keys only)."""
+    """The laptop's sessions as ``board.json`` session rows (``command_center.desk_session_rows``' keys and caps), the
+    newest ``SESSIONS_MAX`` within ``SESSIONS_BYTES``."""
     out = []
     for s in _rows(snap, "sessions"):
         sid = _sid(s)
         if not SID.fullmatch(sid):
             continue
         mem = s.get("mem_mb")
-        out.append({**{k: str(s.get(k) or "") for k in SESSION_STR}, "sid": sid[:8], "sid_full": sid,
+        out.append({**{k: _text(s, k, SESSION_CAPS) for k in SESSION_STR}, "sid": sid[:8], "sid_full": sid,
                     "group": s.get("group") if s.get("group") in GROUPS else "idle",
                     "tty": str(s["tty"]) if s.get("tty") else None, "process": bool(s.get("process")),
                     "mem_mb": mem if isinstance(mem, int) and not isinstance(mem, bool) else None, "host": HOST})
-    return out
+    return _keep(out, "last_seen", SESSIONS_MAX, SESSIONS_BYTES)
 
 
 def working_rows(snap: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """The laptop's Working now rows (``command_center.working_rows``' keys only)."""
-    return [{**{k: str(w.get(k) or "") for k in WORKING_STR}, "sid": str(w.get("sid") or "")[:8],
-             "tty": str(w["tty"]) if w.get("tty") else None,
-             **({"task": str(w["task"])[:120]} if w.get("task") else {}), "host": HOST}
-            for w in _rows(snap, "working")]
+    """The laptop's Working now rows (``command_center.working_rows``' keys), the newest ``WORKING_MAX`` within
+    ``WORKING_BYTES``."""
+    return _keep([{**{k: _text(w, k, WORKING_CAPS) for k in WORKING_STR}, "sid": str(w.get("sid") or "")[:8],
+                   "tty": str(w["tty"])[:FIELD_CAP] if w.get("tty") else None,
+                   **({"task": _text(w, "task", WORKING_CAPS)} if w.get("task") else {}), "host": HOST}
+                  for w in _rows(snap, "working")], "since", WORKING_MAX, WORKING_BYTES)
 
 
 def cards(snap: dict[str, Any] | None, server_ask_ids: set[str]) -> list[dict[str, Any]]:
     """The laptop's open asks as ask cards (``prompt_sync.cards``' shape), the plan text from the snapshot; an id the
-    server has too stays the server's."""
+    server has too stays the server's. Each text at most ``PLAN_MAX`` characters; the newest ``CARDS_MAX`` within
+    ``CARDS_BYTES``."""
     out = []
     for a in _rows(snap, "asks"):
         aid = str(a.get("id") or "")
         if not aid or aid in server_ask_ids or a.get("applied_at"):
             continue
         body = "\n\n".join(x for x in (str(a.get("text") or ""), str(a.get("plan_text") or "")) if x)
-        out.append({"id": aid, "ref": str(a.get("prompt") or ""), "title": "", "kind": a.get("kind"),
-                    "at": a.get("at"), "cost": a.get("cost_credits"), "text": body, "truncated": False,
-                    "file": None, "blocks_window": None, "images": [], "sent": a.get("answer_kind") or None,
+        cost = a.get("cost_credits")
+        out.append({"id": aid[:FIELD_CAP], "ref": str(a.get("prompt") or "")[:FIELD_CAP], "title": "",
+                    "kind": str(a.get("kind") or "")[:20], "at": str(a.get("at") or "")[:40],
+                    "cost": cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+                    "text": body[:PLAN_MAX], "truncated": len(body) > PLAN_MAX,
+                    "file": None, "blocks_window": None, "images": [],
+                    "sent": str(a["answer_kind"])[:20] if a.get("answer_kind") else None,
                     "blocks": 0, "held_refs": [], "host": HOST})
+    return _keep(out, "at", CARDS_MAX, CARDS_BYTES)
+
+
+def results(rows: list[dict[str, Any]], snap: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """``results.json``'s rows with the laptop's word on each press routed to it: a ``routed`` row whose id the snapshot's
+    ``results`` carry shows the laptop's ``ok``, ``text`` and ``applied_at``. Any other row stays as it is."""
+    got = {str(r.get("id")): r for r in _rows(snap, "results") if r.get("id")}
+    out = []
+    for r in rows:
+        lap = got.get(str(r.get("id"))) if r.get("routed") else None
+        out.append(r if lap is None else {
+            **r, "ok": lap.get("ok") is True, "text": ps.redact(str(lap.get("text") or ""))[:300],
+            **({"applied_at": str(lap["applied_at"])[:40]} if lap.get("applied_at") else {})})
     return out
 
 
