@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ CONDUCTOR_NEWEST = 5  # CC94: how many conductor sessions' transcripts are read,
 HOOK_GRACE_S = 120  # CC94: a session this young may not have run its first hook yet
 AUDIT_TIMEOUT_S = 300  # CC57: `audit` takes ~115 s on the command center's box (1000+ prompts)
 VAULT_KEY = Path("/etc/neurogenserver/vault.key")  # CC110: production's; never on a laptop
+SYNC_STALE_MIN = 30  # CC112: a laptop's last good sync older than this WARNs
 NEXT_STALE_S = 30 * 60  # the status line says `next: stale` past this (status_line_v6.NEXT_STALE_S)
 
 
@@ -898,6 +900,26 @@ def check_host(vault: Path = VAULT_KEY) -> list[Check]:
     return [Check(s, name, "PASS", role)]
 
 
+def check_sync(tracker: Path, now: float) -> list[Check]:
+    """CC112 (2026-12-06): on a laptop, how old its last good sync is (``<tracker>/sync-state.json``, written by
+    ``laptop_sync.py``). The server prints no line."""
+    try:
+        if host_role.host_role() != "laptop":
+            return []
+    except ValueError:
+        return []  # check_host FAILs it
+    s, name, fix = "Host", "sync", f"python3 {CLONE}/scripts/laptop_sync.py"
+    got, why = read_json(tracker / "sync-state.json")
+    try:
+        age = int((now - datetime.fromisoformat(got["last_good"]).timestamp()) // 60)
+    except (TypeError, KeyError, ValueError):
+        return [Check(s, name, "WARN", f"no good sync yet ({tracker / 'sync-state.json'}: {why or 'no last_good'})",
+                      fix)]
+    if age > SYNC_STALE_MIN:
+        return [Check(s, name, "WARN", f"last good sync {age} min ago (over {SYNC_STALE_MIN})", fix)]
+    return [Check(s, name, "PASS", f"last good sync {age} min ago")]
+
+
 def check_earlyoom(which=shutil.which, run=_run) -> list[Check]:
     """CC98: the server's last line against running out of memory (docs/command-center.md › earlyoom)."""
     s, name = "Server", "earlyoom"
@@ -921,6 +943,7 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     prompts = cfg.get("prompts") if cfg and isinstance(cfg.get("prompts"), dict) else {}
     project = str(prompts.get("repo") or "") or None
     checks = check_host()  # CC110: first, so every other line is read as this box's
+    checks += check_sync(tracker, time.time() if now is None else now)
     checks += check_tools()
     checks += check_install(clone, cfg, why, cfg_path)
     checks += check_settings(clone, home, project)

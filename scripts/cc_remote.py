@@ -7,6 +7,9 @@ forced command (no shell, no forwarding); it reads ``SSH_ORIGINAL_COMMAND`` and 
     heartbeat                     JSON on stdin: the laptop's live sessions → <tracker>/hosts/laptop.json
     upload <tests|red|ask> <name> stdin → /var/lib/neurogen-ops/laptop-uploads/<date>/<id>-<name>; prints the path
     git-upload-pack '<repo>'      read-only fetch of /opt/neurogenserver or /opt/claude-code-hooks-mastery (CC112)
+    fetch-input [--stat] <name>   CC112 (2026-12-06): one sandbox input of /var/lib/neurogen-test, read-only:
+                                  schema.sql, refdata.sql, axe, tiktoken-cache, cdn-mirror (a dir comes as a tar of
+                                  its regular non-dot files); --stat prints {"name","kind","size","mtime","files"}
 
 Anything else is refused with one line (exit 2) and logged to /var/log/cc-remote.log, as every call is.
 
@@ -18,8 +21,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tarfile
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -27,7 +32,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / ".claude" / "hooks" / "utils"))
 CC = HERE / "command_center.py"
-REPOS = ("/opt/neurogenserver", "/opt/claude-code-hooks-mastery")
+REPOS = tuple(p for p in (os.environ.get("CC_REMOTE_REPOS") or "/opt/neurogenserver:/opt/claude-code-hooks-mastery")
+              .split(":") if p)  # CC112: the tests' temp repos (sshd passes no client env to a forced command)
+INPUTS = {"schema.sql": "schema.sql", "refdata.sql": "refdata.sql", "axe": "cache/axe-4.12.0.min.js",
+          "tiktoken-cache": "tiktoken-cache", "cdn-mirror": "cdn-mirror"}  # CC112: name → path under inputs_root()
 WRITE = ("claim", "run", "set", "request", "ask")
 READ = ("view", "next", "status", "prompts", "inbox", "asks")
 DENY_FLAGS = ("--session", "--no-commit", "--board", "--html")  # the sid comes from the gateway; no writes off the books
@@ -46,6 +54,10 @@ class Refused(Exception):
 
 def uploads_root() -> Path:
     return Path(os.environ.get("CC_REMOTE_UPLOADS") or "/var/lib/neurogen-ops/laptop-uploads")
+
+
+def inputs_root() -> Path:
+    return Path(os.environ.get("CC_REMOTE_INPUTS") or "/var/lib/neurogen-test")
 
 
 def host_cfg() -> dict:
@@ -113,15 +125,21 @@ def _heartbeat_sids() -> set[str]:
 
 
 def classify(tokens: list[str]) -> tuple:
-    """What the laptop asked for: ("cc", sid|None, [sub, *args]), ("heartbeat",), ("upload", kind, name) or
-    ("git", repo). Raises Refused with the one line the laptop is told."""
+    """What the laptop asked for: ("cc", sid|None, [sub, *args]), ("heartbeat",), ("upload", kind, name),
+    ("git", repo) or ("input", name, stat). Raises Refused with the one line the laptop is told."""
     if not tokens:
-        raise Refused("no shell on this key: it runs cc, heartbeat, upload and git-upload-pack only")
+        raise Refused("no shell on this key: it runs cc, heartbeat, upload, git-upload-pack and fetch-input only")
     head, rest = tokens[0], tokens[1:]
     if head == "git-upload-pack":
         if len(rest) == 1 and rest[0].rstrip("/") in REPOS:
             return ("git", rest[0].rstrip("/"))
         raise Refused(f"git-upload-pack {' '.join(rest)[:80]}: only {' and '.join(REPOS)}")
+    if head == "fetch-input":
+        stat = rest[:1] == ["--stat"]
+        names = rest[1:] if stat else rest
+        if len(names) == 1 and names[0] in INPUTS:
+            return ("input", names[0], stat)
+        raise Refused(f"fetch-input {' '.join(rest)[:80]}: only {', '.join(INPUTS)}")
     if head == "heartbeat" and not rest:
         return ("heartbeat",)
     if head == "upload" and len(rest) == 2 and rest[0] in UPLOAD_KINDS:
@@ -130,7 +148,7 @@ def classify(tokens: list[str]) -> tuple:
             return ("upload", rest[0], name)
         raise Refused("upload: no file name")
     if head != "cc":
-        raise Refused(f"{head[:40]}: not offered (cc, heartbeat, upload, git-upload-pack only)")
+        raise Refused(f"{head[:40]}: not offered (cc, heartbeat, upload, git-upload-pack, fetch-input only)")
     sid = None
     if rest[:1] == ["--session"]:
         if len(rest) < 2 or not SID.fullmatch(rest[1]):
@@ -208,6 +226,43 @@ def upload(kind: str, name: str) -> int:
     return 0
 
 
+def input_files(path: Path) -> list[Path]:
+    """A dir input's files: regular, no symlinks, no dot names (``cdn-mirror/.lock``), sorted."""
+    out = []
+    for d, dirs, files in os.walk(path):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        out += [Path(d) / f for f in files if not f.startswith(".") and not os.path.islink(Path(d) / f)
+                and os.path.isfile(Path(d) / f)]
+    return sorted(out)
+
+
+def fetch_input(name: str, stat: bool) -> int:
+    path = inputs_root() / INPUTS[name]
+    if not path.exists():
+        print(f"cc_remote: fetch-input {name}: missing on the server", file=sys.stderr)
+        return 1
+    if path.is_dir():
+        files = input_files(path)
+        sts = [f.stat() for f in files]
+        info = {"name": name, "kind": "dir", "size": sum(s.st_size for s in sts),
+                "mtime": max((s.st_mtime for s in sts), default=0), "files": len(files)}
+    else:
+        st = path.stat()
+        info = {"name": name, "kind": "file", "size": st.st_size, "mtime": st.st_mtime, "files": 1}
+    if stat:
+        print(json.dumps(info))
+        return 0
+    if info["kind"] == "file":
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, sys.stdout.buffer)
+    else:
+        with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
+            for f in files:
+                tar.add(str(f), arcname=str(f.relative_to(path)), recursive=False)
+    sys.stdout.buffer.flush()
+    return 0
+
+
 def authorized_key(pubkey: Path) -> str:
     key = pubkey.read_text().strip()
     if not re.fullmatch(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+|sk-\S+) [A-Za-z0-9+/=]+( \S.*)?", key):
@@ -241,6 +296,8 @@ def main(argv: list[str]) -> int:
             return heartbeat()
         if what[0] == "upload":
             return upload(what[1], what[2])
+        if what[0] == "input":
+            return fetch_input(what[1], what[2])
         return forward(what[1], what[2])
     except Refused as e:
         log("REFUSE", cmd, str(e))
