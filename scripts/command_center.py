@@ -3492,6 +3492,8 @@ def close_window(view: View, path: str | None, done: bool, word: str | None = No
         print(f"restart window NOT removed ({e}): remove {path} by hand; it expires by itself", file=sys.stderr)
     word = word or ("deploy done" if done else "deploy stopped (a step failed); window closed")
     print("")
+    # CC120: printed even with no live session to tell; /deploy and the deploy windows push main only after this line
+    print(f"{word}: commits to main are open again")
     tell_all(view, f"{word}: commits to main are open again")
 
 

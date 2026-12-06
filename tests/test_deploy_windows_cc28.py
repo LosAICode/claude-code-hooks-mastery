@@ -1,8 +1,10 @@
 """CC28 (2026-11-10, #961): deploy windows by day. Pure: deploy-ready, the launcher, the run's log, locks, sleep and
 the clock are fakes; nothing here reads prod, takes a lock or restarts a unit."""
 import json
+import subprocess
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,7 +29,8 @@ def wait(name, detail="x"):
 
 
 class Fake(dw.Window):
-    def __init__(self, reads, cfg=CFG, dry_run=False, held=(), exit_code=0, launch_rc=None):
+    def __init__(self, reads, cfg=CFG, dry_run=False, held=(), exit_code=0, launch_rc=None, done=True,
+                 push=("pushed", "abc..def  main -> main")):
         super().__init__(cfg, "11:00", dry_run=dry_run)
         self.reads = list(reads)
         self.now = 0.0
@@ -40,6 +43,9 @@ class Fake(dw.Window):
         self.launch_rc = launch_rc
         self.launch = self._launch
         self.read_exit = lambda log: exit_code
+        self.deploy_done = lambda log: done  # CC120: never the real log, never the real git push
+        self.pushed = []
+        self.push = lambda: (self.pushed.append(1), push)[1]
         self.dry_plan = lambda quote: f"PLAN for {quote}"
         self.say = self.said.append
 
@@ -216,3 +222,92 @@ def test_a_hung_deploy_ready_or_launcher_is_a_record_not_a_crash():
     w.ready = lambda: (124, None, "TimeoutExpired")
     rec = w.run()
     assert rec["result"] == "failed" and rec["needs"] == "owner" and not w.launched
+
+
+# --- CC120 (owner 12-06): push main to GitHub only after a successful deploy ------------------------------
+
+
+def test_a_done_window_pushes_main_once_and_says_so():
+    w = Fake([ready()])
+    rec = w.run()
+    assert rec["result"] == "shipped" and rec["push"] == "pushed" and "needs" not in rec and w.pushed == [1]
+    assert "main pushed to GitHub: abc..def  main -> main" in rec["why"]
+
+
+@pytest.mark.parametrize("code,launch_rc", [(1, None), (None, None), (0, 2)])
+def test_a_failed_run_never_pushes(code, launch_rc):
+    w = Fake([ready()], exit_code=code, launch_rc=launch_rc)
+    assert w.run()["result"] == "failed" and w.pushed == []
+
+
+def test_exit_zero_without_deploy_done_does_not_push_and_asks_the_owner():
+    w = Fake([ready()], done=False)
+    rec = w.run()
+    assert rec["result"] == "shipped" and rec["push"] == "not pushed" and rec["needs"] == "owner" and w.pushed == []
+    assert dw.DONE_LINE in rec["why"]
+
+
+def test_nothing_wait_and_dry_run_never_push():
+    for w in (Fake([ready(steps=())]), Fake([ready([wait("verify")])]), Fake([ready()], dry_run=True)):
+        w.run()
+        assert w.pushed == []
+
+
+def test_github_ahead_is_reported_for_the_owner():
+    w = Fake([ready()], push=("not pushed", "GitHub has commits main lacks (behind 2, ahead 9): ..."))
+    rec = w.run()
+    assert rec["push"] == "not pushed" and rec["needs"] == "owner" and "behind 2, ahead 9" in rec["why"]
+
+
+def test_deploy_done_reads_the_closing_line_not_the_window_open_quote(tmp_path):
+    log = tmp_path / "run.log"
+    opened = "Tell: a · restart window open until 21:31: no code commits to main until 'deploy done' (delivered)\n"
+    log.write_text(opened + "EXIT=0\n")
+    assert dw.deploy_done(str(log)) is False
+    log.write_text(opened + "\ndeploy done: commits to main are open again\nEXIT=0\n")
+    assert dw.deploy_done(str(log)) is True
+    log.write_text(opened + "\ndeploy stopped (a step failed); window closed: commits to main are open again\nEXIT=1\n")
+    assert dw.deploy_done(str(log)) is False
+    assert dw.deploy_done(str(tmp_path / "none.log")) is False
+
+
+class Git:
+    """A fake ``subprocess.run`` for git: one (returncode, stdout, stderr) per subcommand; records every call."""
+
+    def __init__(self, **rcs):
+        self.rcs, self.calls = rcs, []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        rc, out, err = self.rcs.get(cmd[3].replace("-", "_"), (0, "", ""))
+        return SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+
+def test_push_main_fast_forward_pushes_without_force(tmp_path):
+    git = Git(push=(0, "", "To github.com:x/y.git\n   abc..def  main -> main\n"))
+    assert dw.push_main(run=git, repo=tmp_path) == ("pushed", "abc..def  main -> main")
+    assert [c[3:] for c in git.calls] == [["fetch", "origin", "main"],
+                                         ["merge-base", "--is-ancestor", "origin/main", "main"],
+                                         ["push", "origin", "main"]]
+    assert all(c[:3] == ["git", "-C", str(tmp_path)] for c in git.calls)
+    assert not any("--force" in a or a == "-f" for c in git.calls for a in c)
+
+
+def test_push_main_github_ahead_does_not_push(tmp_path):
+    git = Git(merge_base=(1, "", ""), rev_list=(0, "2\t9\n", ""))
+    res, line = dw.push_main(run=git, repo=tmp_path)
+    assert res == "not pushed" and "behind 2, ahead 9" in line and "scratch worktree" in line
+    assert not any(c[3] == "push" for c in git.calls)
+
+
+@pytest.mark.parametrize("sub", ["fetch", "merge_base", "push"])
+def test_push_main_a_git_error_is_failed(tmp_path, sub):
+    git = Git(**{sub: (128, "", "fatal: could not read from remote\n")})
+    res, line = dw.push_main(run=git, repo=tmp_path)
+    assert res == "failed" and "fatal: could not read from remote" in line
+
+
+def test_push_main_a_hung_git_is_failed_not_a_crash(tmp_path):
+    def hung(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 1)
+    assert dw.push_main(run=hung, repo=tmp_path)[0] == "failed"

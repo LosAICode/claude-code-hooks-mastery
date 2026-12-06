@@ -234,3 +234,17 @@ def test_a_lock_timeout_results_file_is_no_pass(tmp_path):
     assert summary is None and "NOT RUN (not a test result)" in why
     f.write_text(json.dumps({"results": [{"file": "x"}], "tally": {"PASS": 1}}))
     assert pp.read_verdict(f)[0].endswith("| OK")
+
+
+def test_close_window_prints_deploy_done_with_no_session_to_tell(tmp_path, capsys, monkeypatch):
+    """CC120: the deploy windows push main only after this line, so it is printed even when no session is live."""
+    monkeypatch.setattr(cc, "_live_others", lambda view: [])
+    win = tmp_path / "window.json"
+    win.write_text("{}")
+    cc.close_window(None, str(win), done=True)
+    out = capsys.readouterr().out
+    assert "deploy done: commits to main are open again" in out and "Tell:" not in out and not win.exists()
+    win.write_text("{}")
+    cc.close_window(None, str(win), done=False)
+    out = capsys.readouterr().out
+    assert "deploy stopped" in out and "deploy done" not in out

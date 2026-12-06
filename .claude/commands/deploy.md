@@ -23,8 +23,9 @@ Then:
    prompts' proofs owed) are delivered by the inbox too. A failed step: say which, and quote the log's "Then:" line; do not rerun it
    without the owner.
 5. Push main to GitHub, only after a successful deploy (owner 12-06; the 2-hourly `git-auto-sync.sh` cron is off): only
-   when the log ends `EXIT=0` and its `Tell:` lines say "deploy done", never "deploy stopped". Any other ending: no push,
-   say so. Run `git -C /opt/neurogenserver fetch origin main`, then
+   when the log ends `EXIT=0` and has the line `deploy done: commits to main are open again` (the "restart window open"
+   lines only quote 'deploy done'), and no "deploy stopped". Any other ending: no push, say so. The deploy windows push
+   the same way (`deploy_windows.py`, CC120). Run `git -C /opt/neurogenserver fetch origin main`, then
    `git -C /opt/neurogenserver merge-base --is-ancestor origin/main main`. Exit 0: `git -C /opt/neurogenserver push
    origin main`, and quote its last line. Non-zero (GitHub has commits main lacks): do not push, never `--force`, never
    merge in the live tree; report `git -C /opt/neurogenserver rev-list --left-right --count origin/main...main`

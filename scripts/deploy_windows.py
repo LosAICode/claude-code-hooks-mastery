@@ -15,6 +15,9 @@ even-hour git auto-sync and of the 21:00 night). One window:
    window at once: it needs a session or the owner, and the report says which.
 5. OK → ``deploy_launch.sh "<standing OK> (window HH:MM)"`` with ``CC_DEPLOY_ACTOR=window HH:MM`` (the deploy
    record's session), then waits for ``EXIT=`` in its log. A failed run is reported and never rerun here.
+6. CC120 (owner 12-06): after ``EXIT=0`` and the log's "deploy done: commits to main are open again" line, push
+   neurogen main to GitHub, fast-forward only (``merge-base --is-ancestor origin/main main``): never ``--force``, never
+   a merge in the live tree. If GitHub has commits main lacks, the record says so and the owner decides.
 
 ``--dry-run`` prints the decision and ``deploy-run --dry-run``'s plan; it restarts nothing, waits for nothing and
 writes no record. Records: ``~/.claude/session-tracker/deploys/windows/<date>T<HHMM>.json`` and one line per window
@@ -43,6 +46,8 @@ TRACKER_CONFIG = Path(os.environ.get("SESSION_TRACKER_CONFIG") or Path.home() / 
 NIGHT_LOCK = "/run/lock/neurogen-nightly.lock"
 DEPLOY_LOCK = "/run/lock/cc-deploy-run.lock"
 RUN_WAIT_S = 60 * 60  # a full plan takes ~15 min; give up reading its log after an hour (the run itself goes on)
+NG = Path("/opt/neurogenserver")
+DONE_LINE = "deploy done: commits to main are open again"  # command_center.close_window, on a successful run
 
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
@@ -166,6 +171,47 @@ def read_exit(log: str, sleep: Callable[[float], None] = time.sleep, clock: Call
         sleep(15)
 
 
+def deploy_done(log: str) -> bool:
+    """CC120: the run's log closed its restart window with "deploy done" (the "window open" lines only quote it)."""
+    try:
+        text = Path(log).read_text(errors="replace")
+    except OSError:
+        return False
+    return DONE_LINE in text and "deploy stopped" not in text
+
+
+def push_main(run: Callable[..., Any] = subprocess.run, repo: Path = NG) -> tuple[str, str]:
+    """CC120 (owner 12-06): push neurogen main to GitHub after a successful deploy, fast-forward only.
+
+    Returns (result, line): ``pushed`` (git's last line), ``not pushed`` (GitHub has commits main lacks: behind,
+    ahead; the owner merges origin/main in a scratch worktree) or ``failed`` (why). Never ``--force``."""
+    def git(*args: str, timeout: int = 120) -> Any:
+        return run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout)
+
+    def last(r: Any) -> str:
+        lines = [ln for ln in f"{r.stdout or ''}\n{r.stderr or ''}".splitlines() if ln.strip()]
+        return lines[-1].strip() if lines else ""
+
+    try:
+        r = git("fetch", "origin", "main")
+        if r.returncode:
+            return "failed", f"git fetch origin main exit {r.returncode}: {last(r)}"
+        r = git("merge-base", "--is-ancestor", "origin/main", "main")
+        if r.returncode == 1:
+            counts = (git("rev-list", "--left-right", "--count", "origin/main...main").stdout or "").split()
+            ba = f"behind {counts[0]}, ahead {counts[1]}" if len(counts) == 2 else "counts unreadable"
+            return "not pushed", (f"GitHub has commits main lacks ({ba}): origin/main needs merging in a scratch "
+                                  "worktree first, the owner's call")
+        if r.returncode:
+            return "failed", f"git merge-base exit {r.returncode}: {last(r)}"
+        r = git("push", "origin", "main", timeout=900)
+        if r.returncode:
+            return "failed", f"git push origin main exit {r.returncode}: {last(r)}"
+        return "pushed", last(r)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "failed", f"git: {e}"
+
+
 class Window:
     """One window. Every outside effect is an attribute, so the tests swap fakes in."""
 
@@ -174,6 +220,8 @@ class Window:
         self.ready = run_ready
         self.launch = launch
         self.read_exit = read_exit
+        self.deploy_done = deploy_done
+        self.push = push_main
         self.lock_held = lock_held
         self.sleep = time.sleep
         self.clock = time.time
@@ -232,7 +280,14 @@ class Window:
         rec["log"] = got
         code = self.read_exit(got)
         if code == 0:
-            return self._end(rec, "shipped", f"{len(rec['units'])} units: {', '.join(rec['units'])}")
+            why = f"{len(rec['units'])} units: {', '.join(rec['units'])}"
+            if self.deploy_done(got):
+                rec["push"], line = self.push()
+                why += f"; main {rec['push']} to GitHub: {line}"
+            else:
+                rec["push"] = "not pushed"
+                why += f'; main not pushed: the log has no "{DONE_LINE}" line'
+            return self._end(rec, "shipped", why, needs=None if rec["push"] == "pushed" else "owner")
         if code is None:
             return self._end(rec, "failed", f"no EXIT= in {got} after {RUN_WAIT_S // 60} min", needs="owner")
         return self._end(rec, "failed", f"deploy-run EXIT={code} (log {got}); never rerun without the owner",
