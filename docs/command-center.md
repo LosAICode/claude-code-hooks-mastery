@@ -2196,8 +2196,10 @@ wrote, then mirrors the server. How server sessions write memory does not change
       bytes reuses that copy and is not reported again.
     - `MEMORY.md`, `memory_index_more.md`, `memory_index_archive.md` are never sent whole (refused).
   - `memory-ingest --index`: `{added: [...], removed: [...]}`, the laptop's `MEMORY.md` lines since its last pull. An
-    added `- ` line whose file has no line yet is added; a line already there counts as present; a reworded line (its
-    file has a line) and every removed line are reported (reply + owner inbox), never applied.
+    added `- ` line that links a file the server has, and whose file has no line yet, is added; a line already there
+    counts as present; a reworded line (its file has a line), a line linking no file or a file the server lacks, and
+    every removed line are reported (reply + owner inbox), never applied. A conflict copy's stem is cut to 120
+    characters, so its name still passes the name rule.
   - Every `MEMORY.md` write is read → temp → `os.replace` (`memory_trim._atomic_write`), refused when the file moved
     since the read and retried 3 times, and refused outright if the new text lacks any line the old one had. No `##
     Current work` heading: the index is left alone and the reply says so.
@@ -2210,16 +2212,22 @@ wrote, then mirrors the server. How server sessions write memory does not change
     is diffed against `base-MEMORY.md` and sent with `--index` (`not applied: <line> (<why>)`); on the first sync
     there is no base, so its lines are not sent (a stale laptop index would undo `memory_trim`). Reported, not applied:
     a changed `memory_index_more.md`/`_archive.md`, a locally deleted file. A name the server cannot take
-    (`notes.txt`) is kept here and never sent. A refused or failed send stops the run before the pull (exit 1).
+    (`notes.txt`) is kept here and never sent (reported once per change). A refused or failed send, or a reply the
+    script does not know, stops the run before the pull (exit 1). With no state (a first sync, or a lost
+    `manifest.json`) a file the server also has with other bytes is not sent, since there is no base to tell who
+    changed it: the laptop's copy is saved to `<tracker>/memory-sync/first-sync/<name>` and the server's is pulled.
   - **Pull:** the files whose sha differs come as tars, every member checked (a regular file named in the request,
     its sha as listed). The folder is read again first: a file a session wrote during the sync is left for the next
     run (`written here during the sync, pulled next run`). Each file is written temp → `os.replace` with the server's
     mtime, `MEMORY.md` last; local files the server no longer has are removed; a file with the server's bytes gets the
     server's mtime. Dot entries (the folder's `.git`) are never touched. Then the folder equals the server's, byte for
     byte. Files are replaced one at a time, each atomically, not the folder as a whole: a folder swap needs two
-    renames (a crash between them leaves no folder) and would drop `.git`.
+    renames (a crash between them leaves no folder) and would drop `.git`. A narrow window remains between that
+    last read and the replace: a session write landing exactly there is lost (sessions write memory seldom; the
+    window is one file write long).
 - **Exit:** 0 = `memory: up to date` or one line per change (`memory: pulled <n> files, removed <m>`); 1 = a file
-  refused or failed, nothing pulled; 3 = server unreachable, nothing synced; 4 = not a laptop; 2 = a bad host marker.
+  refused or failed, nothing pulled; 3 = server unreachable (`nothing synced`, or `<n> sent before it, nothing
+  pulled` when it dropped mid-run); 4 = not a laptop; 2 = a bad host marker.
 - Run it by hand or by cron until the CC116 tick calls it before the snapshot.
 
 Tests: `tests/test_memory_sync_cc118.py`.

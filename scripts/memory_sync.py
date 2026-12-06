@@ -135,25 +135,32 @@ def write_file(memdir: Path, name: str, data: bytes, mtime_ns: int) -> None:
             os.unlink(tmp)
 
 
-def write_state(path: Path, text: str) -> None:
+def write_state(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_bytes(data)
     os.replace(tmp, path)
 
 
-def index_diff(local: bytes, base: str) -> tuple[list[str], list[str]]:
+def index_diff(local: bytes, base: bytes) -> tuple[list[str], list[str]]:
     """``MEMORY.md``'s lines added and removed since the last pull (a moved line is no change; blank lines ignored)."""
-    cur, old = local.decode("utf-8", "replace").splitlines(), base.splitlines()
+    cur = ms.lines_of(local.decode("utf-8", "replace"))
+    old = ms.lines_of(base.decode("utf-8", "replace"))
     added = [x for x in (Counter(cur) - Counter(old)).elements() if x.strip()]
     removed = [x for x in (Counter(old) - Counter(cur)).elements() if x.strip()]
     return added, removed
 
 
 def push(cfg: dict[str, Any], local: dict[str, bytes], last: dict[str, Any], server: dict[str, Any],
-         base_index: str | None, lines: list[str]) -> tuple[bool, set[str]]:
-    """Send what the laptop wrote; (anything changed on the server, names kept here unsent). Raises Failed after
-    printing every file's result, when one was refused or failed."""
-    changed, keep, failed = False, set(), False
+         base_index: bytes | None, lines: list[str], kept_before: dict[str, str], sdir: Path,
+         progress: dict[str, int]) -> tuple[bool, dict[str, str]]:
+    """Send what the laptop wrote; (anything changed on the server, names kept here unsent → their sha). Raises
+    Failed after printing every file's result, when one was refused or failed.
+
+    No state yet (a first sync, or a lost manifest): a file the server also has, with other bytes, is not sent (there
+    is no base to tell who changed it, and every one would be a conflict copy on the server); the laptop's copy is
+    saved to ``<tracker>/memory-sync/first-sync/`` before the pull replaces it."""
+    changed, failed = False, False
+    keep: dict[str, str] = {}
     added: list[str] = []
     removed: list[str] = []
     if "MEMORY.md" in local:
@@ -172,8 +179,15 @@ def push(cfg: dict[str, Any], local: dict[str, bytes], last: dict[str, Any], ser
                 lines.append(f"memory: {name}: changed here, not applied (the server's copy is pulled)")
             continue
         if not ms.NAME.fullmatch(name):
-            keep.add(name)
-            lines.append(f"memory: {name}: not sent (not a memory file name), kept here")
+            keep[name] = digest
+            if kept_before.get(name) != digest:  # once per change, not every run
+                lines.append(f"memory: {name}: not sent (not a memory file name), kept here")
+            continue
+        if not last and name in server:
+            saved = sdir / "first-sync" / name
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            write_state(saved, data)
+            lines.append(f"memory: {name}: first sync, differs from the server: not sent, laptop copy saved as {saved}")
             continue
         req = {"name": name, "base": (last.get(name) or {}).get("sha256"),
                "content_b64": base64.b64encode(data).decode(), "index_line": own_line.get(name)}
@@ -186,10 +200,15 @@ def push(cfg: dict[str, Any], local: dict[str, bytes], last: dict[str, Any], ser
         result = got.get("result")
         if result in ("new", "replaced"):
             changed = True
+            progress["sent"] += 1
             lines.append(f"memory: {name}: sent ({result})")
         elif result == "conflict":
             changed = True
+            progress["sent"] += 1
             lines.append(f"memory: {name}: conflict, kept on the server as {got.get('kept_as')}")
+        elif result != "same":
+            failed = True
+            lines.append(f"memory: {name}: failed: the server answered {str(result)[:40]!r}")
     for name in sorted(set(last) - set(local)):
         if name in server:
             lines.append(f"memory: {name}: deleted here, not applied (the server's copy is pulled)")
@@ -202,6 +221,7 @@ def push(cfg: dict[str, Any], local: dict[str, bytes], last: dict[str, Any], ser
             raise Failed(f"MEMORY.md: {e}; nothing pulled") from None
         if got.get("added"):
             changed = True
+            progress["sent"] += 1
             lines.append(f"memory: MEMORY.md: {len(got['added'])} line(s) added on the server")
         lines += [f"memory: MEMORY.md: not applied: {n['line']} ({n['why']})" for n in got.get("not_applied") or []]
         lines += [f"memory: MEMORY.md: {n}" for n in got.get("notes") or []]
@@ -215,28 +235,31 @@ def sync(cfg: dict[str, Any], tracker: Path) -> int:
     sdir = tracker / STATE_DIR
     sdir.mkdir(parents=True, exist_ok=True)
     try:
-        last = json.loads((sdir / "manifest.json").read_text())["files"]
-        last = {e["name"]: e for e in last}
+        saved = json.loads((sdir / "manifest.json").read_text())
+        last = {e["name"]: e for e in saved["files"]}
+        kept_before = saved.get("kept") if isinstance(saved.get("kept"), dict) else {}
     except (OSError, ValueError, KeyError, TypeError):
-        last = {}
+        last, kept_before = {}, {}
     try:
-        base_index: str | None = (sdir / "base-MEMORY.md").read_text(encoding="utf-8")
+        base_index: bytes | None = (sdir / "base-MEMORY.md").read_bytes() if last else None
     except OSError:
         base_index = None
     lines: list[str] = []
+    progress = {"sent": 0}
     try:
         server = fetch_manifest(cfg)  # first: an unreachable server stops the run before anything changes
         memdir.mkdir(parents=True, exist_ok=True)
         local = read_local(memdir)
         seen = {n: ms.sha256(b) for n, b in local.items()}
-        changed, keep = push(cfg, local, last, server, base_index, lines)
+        changed, keep = push(cfg, local, last, server, base_index, lines, kept_before, sdir, progress)
         if changed:
             server = fetch_manifest(cfg)
         want = [n for n, e in server.items() if n not in keep and seen.get(n) != e["sha256"]]
         entries, files = fetch_tar(cfg, want) if want else ({}, {})
     except cc_proxy.Unreachable as e:
         print("\n".join(lines), end="\n" if lines else "")
-        print(f"memory: server unreachable: nothing synced ({cc_proxy.server_ssh(cfg)}: {e})", file=sys.stderr)
+        what = (f"{progress['sent']} sent before it, nothing pulled" if progress["sent"] else "nothing synced")
+        print(f"memory: server unreachable: {what} ({cc_proxy.server_ssh(cfg)}: {e})", file=sys.stderr)
         return cc_proxy.UNREACHABLE_RC
     except Failed as e:
         print("\n".join(lines + [f"memory: {e}"]))
@@ -254,7 +277,7 @@ def sync(cfg: dict[str, Any], tracker: Path) -> int:
         written += 1
     for name in set(want) - set(files):  # gone from the server between the manifest and the tar
         final.pop(name, None)
-    for name in sorted(set(seen) - set(server) - keep):
+    for name in sorted(set(seen) - set(server) - set(keep)):
         if sha_now(memdir / name) != seen[name]:
             lines.append(f"memory: {name}: written here during the sync, pulled next run")
             continue
@@ -267,10 +290,11 @@ def sync(cfg: dict[str, Any], tracker: Path) -> int:
                 os.utime(p, ns=(int(e["mtime_ns"]), int(e["mtime_ns"])))
     if written or removed:
         lines.append(f"memory: pulled {written} file{'' if written == 1 else 's'}, removed {removed}")
-    write_state(sdir / "manifest.json", json.dumps({"files": sorted(final.values(), key=lambda e: e["name"])}) + "\n")
+    write_state(sdir / "manifest.json", (json.dumps({"files": sorted(final.values(), key=lambda e: e["name"]),
+                                                      "kept": keep}) + "\n").encode())
     idx, pulled = memdir / "MEMORY.md", final.get("MEMORY.md")
     if pulled and sha_now(idx) == pulled["sha256"]:  # the base moves only when the index is the server's
-        write_state(sdir / "base-MEMORY.md", idx.read_text(encoding="utf-8"))
+        write_state(sdir / "base-MEMORY.md", idx.read_bytes())
     print("\n".join(lines) or "memory: up to date")
     return 0
 

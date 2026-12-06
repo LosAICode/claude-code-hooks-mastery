@@ -50,6 +50,7 @@ PULL_NAMES_MAX = 200
 LINES_MAX = 500
 LINE_MAX = 1000
 TRIES = 3
+STEM_MAX = 120
 OWNER_INBOX = "owner-inbox"  # prompt_next.OWNER_INBOX (not imported: it loads the whole command center)
 FROM = "laptop memory sync (CC118)"
 
@@ -209,6 +210,11 @@ def _entry_line(line: Any) -> bool:
         and len(line) <= LINE_MAX
 
 
+def lines_of(text: str) -> list[str]:
+    """An index's lines, split on newlines only (``splitlines`` also splits on U+2028 and friends)."""
+    return text.split("\n")
+
+
 def _target(line: str) -> str | None:
     m = LINK.search(line)
     return m.group(1) if m else None
@@ -256,8 +262,8 @@ def ingest(memdir: Path, req: Any, now: float | None = None) -> dict[str, Any]:
 
                 try:
                     memory_trim._atomic_write(path, data.decode("utf-8"), got[1].st_mtime_ns)
-                except memory_trim.Raced:
-                    continue
+                except (memory_trim.Raced, FileNotFoundError):
+                    continue  # written or deleted meanwhile: decide again
                 return {"name": name, "result": "replaced"}
             why = ("deleted on the server" if cur is None else "also written on the server" if base is None
                    else "changed on the server since the laptop's copy")
@@ -266,7 +272,7 @@ def ingest(memdir: Path, req: Any, now: float | None = None) -> dict[str, Any]:
 
 
 def _conflict(memdir: Path, name: str, data: bytes, now: float, why: str) -> dict[str, Any]:
-    stem = name[:-3]
+    stem = name[:-3][:STEM_MAX]  # the copy's name still fits NAME, so later laptop edits to it can be sent
     for p in sorted(memdir.glob(f"{stem}.laptop-*.md")):
         got = _read(p)
         if got and got[0] == data:
@@ -309,8 +315,12 @@ def _apply_index(memdir: Path, added: list[Any], removed: list[Any]) -> dict[str
         if got is None:
             out["notes"].append("no MEMORY.md on the server: index left alone")
             return out
-        text = got[0].decode("utf-8", "replace")
-        have = text.splitlines()
+        try:
+            text = got[0].decode("utf-8")
+        except UnicodeDecodeError:
+            out["notes"].append("MEMORY.md on the server is not UTF-8: index left alone")
+            return out
+        have = lines_of(text)
         linked = {t for t in map(_target, have) if t}
         new: list[str] = []
         for line in added:
@@ -318,11 +328,15 @@ def _apply_index(memdir: Path, added: list[Any], removed: list[Any]) -> dict[str
                 out["not_applied"].append({"line": str(line)[:LINE_MAX], "why": "not one index entry line"})
             elif line in have or line in new:
                 out["present"] += 1
+            elif _target(line) is None:
+                out["not_applied"].append({"line": line, "why": "links no memory file"})
             elif _target(line) in linked:
                 out["not_applied"].append({"line": line, "why": f"{_target(line)} already has a line"})
+            elif not (memdir / _target(line)).is_file():
+                out["not_applied"].append({"line": line, "why": f"{_target(line)} is not on the server"})
             else:
                 new.append(line)
-                linked.add(_target(line) or "")
+                linked.add(_target(line))
         out["not_applied"] += [{"line": ln[:LINE_MAX], "why": "removed on the laptop"}
                                for ln in removed if isinstance(ln, str) and ln in have]
         if not new:
@@ -332,7 +346,7 @@ def _apply_index(memdir: Path, added: list[Any], removed: list[Any]) -> dict[str
         except ValueError:
             out["notes"].append("no '## Current work' heading in MEMORY.md: index left alone")
             return out
-        if Counter(have) - Counter(new_text.splitlines()):
+        if Counter(have) - Counter(lines_of(new_text)):
             out["notes"].append("the index write would drop a line: nothing written")
             return out
         try:

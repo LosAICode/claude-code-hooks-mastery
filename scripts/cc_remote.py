@@ -287,12 +287,14 @@ def memory_ingest(index: bool) -> int:
         got = json.loads(_read_capped(ms.REQUEST_MAX) or b"null")
     except Refused as e:
         raise Refused(f"memory-ingest {e}") from None
-    except ValueError:
+    except (ValueError, RecursionError):
         raise Refused("memory-ingest: not JSON") from None
     try:
         reply = (ms.ingest_index if index else ms.ingest)(ms.memory_dir(), got)
     except ms.Refused as e:
         raise Refused(f"memory-ingest: {e}") from None
+    except OSError as e:  # never a server path in the reply
+        raise Refused(f"memory-ingest: the server could not write it ({e.strerror or type(e).__name__})") from None
     print(json.dumps(reply))
     return 0
 

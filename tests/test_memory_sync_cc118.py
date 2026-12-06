@@ -242,6 +242,7 @@ def test_a_symlink_on_the_server_is_refused(mem):
 
 
 def test_index_add_for_a_file_with_no_line(mem):
+    fill(mem, {"feedback_laptop.md": memfile("feedback_laptop.md")})
     line = "- [Laptop fact](feedback_laptop.md) 12-06: from the laptop"
     got = ms.ingest_index(mem, {"added": [line], "removed": []}, now=WHEN)
     assert got["added"] == [line]
@@ -274,6 +275,42 @@ def test_a_reworded_line_is_reported_not_applied(mem):
     assert len(owner_msgs()) == 1
 
 
+def test_index_lines_must_link_a_file_the_server_has(mem):
+    got = ms.ingest_index(mem, {"added": ["- a fact with no file", "- [x](feedback_missing.md) x"], "removed": []},
+                          now=WHEN)
+    assert got["added"] == []
+    assert [n["why"] for n in got["not_applied"]] == ["links no memory file", "feedback_missing.md is not on the server"]
+    assert (mem / "MEMORY.md").read_text() == INDEX
+
+
+def test_a_non_utf8_index_is_left_alone(mem):
+    fill(mem, {"MEMORY.md": INDEX.encode() + b"- broken \xf0\x9f\n", "feedback_new.md": b"x\n"})
+    got = ms.ingest_index(mem, {"added": ["- [n](feedback_new.md) x"], "removed": []}, now=WHEN)
+    assert got["added"] == [] and any("not UTF-8" in n for n in got["notes"])
+    assert (mem / "MEMORY.md").read_bytes() == INDEX.encode() + b"- broken \xf0\x9f\n"
+
+
+def test_a_file_deleted_on_the_server_mid_replace_becomes_a_conflict(mem, monkeypatch):
+    real = memory_trim._atomic_write
+
+    def deleting(path, text, mtime_ns):
+        if path.name == "feedback_one.md" and path.exists():
+            path.unlink()  # a server session removes it between the read and the write
+        return real(path, text, mtime_ns)
+
+    monkeypatch.setattr(memory_trim, "_atomic_write", deleting)
+    base = sha((mem / "feedback_one.md").read_bytes())
+    got = ms.ingest(mem, req("feedback_one.md", b"laptop edit\n", base=base), now=WHEN)
+    assert got["result"] == "conflict" and (mem / got["kept_as"]).read_bytes() == b"laptop edit\n"
+
+
+def test_a_long_names_conflict_copy_still_fits_the_name_rule(mem):
+    name = "p" * 150 + ".md"
+    fill(mem, {name: b"server\n"})
+    got = ms.ingest(mem, req(name, b"laptop\n", base="0" * 64), now=WHEN)
+    assert got["result"] == "conflict" and ms.NAME.fullmatch(got["kept_as"])
+
+
 def test_index_lines_must_be_entries(mem):
     got = ms.ingest_index(mem, {"added": ["## A heading", "- two\nlines"], "removed": []}, now=WHEN)
     assert got["added"] == [] and [n["why"] for n in got["not_applied"]] == ["not one index entry line"] * 2
@@ -295,6 +332,8 @@ def test_crash_between_temp_and_replace_leaves_file_and_index_intact(mem, monkey
     def boom(src, dst):
         raise OSError("crash injected between temp and os.replace")
 
+    fill(mem, {"feedback_new.md": b"x\n"})
+    before = {p.name: p.read_bytes() for p in mem.iterdir() if p.is_file()}
     monkeypatch.setattr(os, "replace", boom)
     base = sha(before["feedback_one.md"])
     with pytest.raises(OSError, match="crash injected"):
@@ -329,6 +368,7 @@ def test_index_write_raced_by_a_server_session_is_retried_and_keeps_both(mem, mo
         return real(path, text, mtime_ns)
 
     monkeypatch.setattr(memory_trim, "_atomic_write", racing)
+    fill(mem, {"feedback_laptop.md": b"x\n"})
     line = "- [Laptop fact](feedback_laptop.md) 12-06"
     got = ms.ingest_index(mem, {"added": [line], "removed": []}, now=WHEN)
     assert got["added"] == [line] and len(calls) == 2
@@ -338,6 +378,7 @@ def test_index_write_raced_by_a_server_session_is_retried_and_keeps_both(mem, mo
 
 def test_an_index_write_that_would_drop_a_line_is_refused(mem, monkeypatch):
     monkeypatch.setattr(ms, "_insert", lambda text, new: text.replace("- **[Rule two](feedback_two.md)** also\n", ""))
+    fill(mem, {"feedback_new.md": b"x\n"})
     got = ms.ingest_index(mem, {"added": ["- [n](feedback_new.md) x"], "removed": []}, now=WHEN)
     assert got["added"] == [] and any("would drop" in n for n in got["notes"])
     assert (mem / "MEMORY.md").read_text() == INDEX
@@ -396,6 +437,7 @@ def test_gateway_ingest_replies_one_json_line_and_refuses_with_exit_2(mem, tmp_p
     assert r.returncode == 2 and b"never sent whole" in r.stderr
     r = gateway("memory-ingest", b"x" * (ms.REQUEST_MAX + 1))
     assert r.returncode == 2 and b"over" in r.stderr
+    fill(mem, {"a_new.md": b"x\n"})
     r = gateway("memory-ingest --index", json.dumps({"added": ["- [a](a_new.md) x"], "removed": []}).encode())
     assert r.returncode == 0 and json.loads(r.stdout)["added"] == ["- [a](a_new.md) x"]
     log = (tmp_path / "cc-remote.log").read_text()
@@ -554,6 +596,28 @@ def test_first_sync_with_a_laptop_index_does_not_send_index_lines(box):
     assert "memory: MEMORY.md: first sync, laptop index lines not sent (no base to compare)" in out.splitlines()
     assert (box["srv"] / "MEMORY.md").read_text() == INDEX
     same_trees(box)
+
+
+def test_first_sync_saves_differing_laptop_files_instead_of_making_conflicts(box):
+    fill(box["lap"], {"feedback_one.md": b"an older laptop copy\n", "project_lap.md": b"only on the laptop\n"})
+    rc, out, err = run_sync()
+    assert rc == 0, (out, err)
+    saved = box["tracker"] / "memory-sync" / "first-sync" / "feedback_one.md"
+    assert f"memory: feedback_one.md: first sync, differs from the server: not sent, laptop copy saved as {saved}" \
+        in out.splitlines()
+    assert saved.read_bytes() == b"an older laptop copy\n"
+    assert "memory: project_lap.md: sent (new)" in out.splitlines()
+    assert not list(box["srv"].glob("*.laptop-*")) and not (box["srv_tracker"] / "inbox").exists()
+    same_trees(box)
+
+
+def test_a_kept_name_is_reported_once(box):
+    assert run_sync()[0] == 0
+    (box["lap"] / "notes.txt").write_text("laptop scratch\n")
+    assert "not sent" in run_sync()[1]
+    assert run_sync()[1] == "memory: up to date\n"
+    (box["lap"] / "notes.txt").write_text("changed\n")
+    assert "memory: notes.txt: not sent" in run_sync()[1]
 
 
 def test_a_file_written_here_during_the_sync_skips_the_pull(box, monkeypatch):
