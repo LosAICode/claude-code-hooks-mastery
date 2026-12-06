@@ -14,6 +14,11 @@ forced command (no shell, no forwarding); it reads ``SSH_ORIGINAL_COMMAND`` and 
                                   <tracker>/hosts/laptop-snapshot.json; it is the heartbeat too
     outbox-take [--resend]        CC115: the desk's presses and inbox lines for the laptop, {"items": [...]}
     conduct-pick --slots <1-8>    CC115: the next prompts for the laptop to build, each held for it (builder_host laptop)
+    memory-pull [--manifest] [name …]  CC118 (2026-12-06): read-only, the server's memory folder: --manifest prints
+                                  {"files": [{name, sha256, size, mtime, mtime_ns}]}; names (at most 200) come as a
+                                  tar, ``.manifest.json`` first (scripts/memory_store.py)
+    memory-ingest [--index]       CC118: one laptop memory file as JSON on stdin (1 MB cap), or with --index its
+                                  MEMORY.md added/removed lines; one JSON reply line (memory_store.ingest)
 
 Anything else is refused with one line (exit 2) and logged to /var/log/cc-remote.log, as every call is.
 
@@ -137,11 +142,11 @@ def _heartbeat_sids() -> set[str]:
 
 def classify(tokens: list[str]) -> tuple:
     """What the laptop asked for: ("cc", sid|None, [sub, *args]), ("heartbeat",), ("upload", kind, name),
-    ("git", repo), ("input", name, stat), ("snapshot",), ("outbox", resend) or ("pick", n). Raises Refused with the
-    one line the laptop is told."""
+    ("git", repo), ("input", name, stat), ("snapshot",), ("outbox", resend), ("pick", n), ("memory-pull", manifest,
+    names) or ("memory-ingest", index). Raises Refused with the one line the laptop is told."""
     if not tokens:
         raise Refused("no shell on this key: it runs cc, heartbeat, snapshot, outbox-take, conduct-pick, upload, "
-                      "git-upload-pack and fetch-input only")
+                      "git-upload-pack, fetch-input, memory-pull and memory-ingest only")
     head, rest = tokens[0], tokens[1:]
     if head == "git-upload-pack":
         if len(rest) == 1 and rest[0].rstrip("/") in REPOS:
@@ -163,6 +168,20 @@ def classify(tokens: list[str]) -> tuple:
         if len(rest) == 2 and rest[0] == "--slots" and rest[1] in PICK_SLOTS:
             return ("pick", rest[1])
         raise Refused(f"conduct-pick {' '.join(rest)[:80]}: only conduct-pick --slots <1-8>")
+    if head == "memory-pull":  # CC118
+        import memory_store
+
+        manifest = rest[:1] == ["--manifest"]
+        names = rest[1:] if manifest else rest
+        if (not names if manifest else len(names) <= memory_store.PULL_NAMES_MAX
+                and all(memory_store.FILE_NAME.fullmatch(n) for n in names)):
+            return ("memory-pull", manifest, names)
+        raise Refused(f"memory-pull {' '.join(rest)[:80]}: only memory-pull --manifest, or memory-pull <name …> "
+                      f"(flat file names, at most {memory_store.PULL_NAMES_MAX})")
+    if head == "memory-ingest":  # CC118
+        if rest in ([], ["--index"]):
+            return ("memory-ingest", bool(rest))
+        raise Refused(f"memory-ingest {' '.join(rest)[:80]}: only memory-ingest [--index], the request on stdin")
     if head == "upload" and len(rest) == 2 and rest[0] in UPLOAD_KINDS:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(rest[1]).name).lstrip(".")[:120]
         if name.strip("_"):
@@ -170,7 +189,7 @@ def classify(tokens: list[str]) -> tuple:
         raise Refused("upload: no file name")
     if head != "cc":
         raise Refused(f"{head[:40]}: not offered (cc, heartbeat, snapshot, outbox-take, conduct-pick, upload, "
-                      "git-upload-pack, fetch-input only)")
+                      "git-upload-pack, fetch-input, memory-pull, memory-ingest only)")
     sid = None
     if rest[:1] == ["--session"]:
         if len(rest) < 2 or not SID.fullmatch(rest[1]):
@@ -248,6 +267,35 @@ def outbox_take(resend: bool) -> int:
 
     d = desk_bridge.desk_dir()
     print(json.dumps({"items": desk_bridge.outbox_take(d, resend) if d else []}))
+    return 0
+
+
+def memory_pull(manifest_only: bool, names: list[str]) -> int:
+    """CC118: the server's memory folder, read-only (``memory_store.pull``)."""
+    import memory_store
+
+    memory_store.pull(memory_store.memory_dir(), names, manifest_only, sys.stdout.buffer)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+def memory_ingest(index: bool) -> int:
+    """CC118: one laptop memory file, or its MEMORY.md lines with --index (``memory_store.ingest[_index]``)."""
+    import memory_store as ms
+
+    try:
+        got = json.loads(_read_capped(ms.REQUEST_MAX) or b"null")
+    except Refused as e:
+        raise Refused(f"memory-ingest {e}") from None
+    except (ValueError, RecursionError):
+        raise Refused("memory-ingest: not JSON") from None
+    try:
+        reply = (ms.ingest_index if index else ms.ingest)(ms.memory_dir(), got)
+    except ms.Refused as e:
+        raise Refused(f"memory-ingest: {e}") from None
+    except OSError as e:  # never a server path in the reply
+        raise Refused(f"memory-ingest: the server could not write it ({e.strerror or type(e).__name__})") from None
+    print(json.dumps(reply))
     return 0
 
 
@@ -347,6 +395,10 @@ def main(argv: list[str]) -> int:
             return upload(what[1], what[2])
         if what[0] == "input":
             return fetch_input(what[1], what[2])
+        if what[0] == "memory-pull":
+            return memory_pull(what[1], what[2])
+        if what[0] == "memory-ingest":
+            return memory_ingest(what[1])
         return forward(what[1], what[2])
     except Refused as e:
         log("REFUSE", cmd, str(e))

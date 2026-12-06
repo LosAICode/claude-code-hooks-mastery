@@ -2171,3 +2171,63 @@ The laptop follows the server's **live** `main` (GitHub's lags up to 2 h) and co
 - Run it by hand or by cron (`*/2`) until the CC116 tick calls it.
 
 Tests: `tests/test_laptop_sync_cc112.py`.
+
+### Memory on the laptop (CC118, 2026-12-06)
+
+Sessions on both machines follow the same rules and facts (register D9). The server's memory folder
+(`~/.claude/projects/-opt-claude-code-hooks-mastery/memory/`) stays the master copy: the laptop pushes what its sessions
+wrote, then mirrors the server. How server sessions write memory does not change.
+
+- **Gateway verbs** (in `cc_remote.py`, the work in `scripts/memory_store.py`; `CC_MEMORY_DIR` replaces the folder for
+  tests and the proof, else the usage config's `memory_md` folder):
+  - `memory-pull --manifest` (read-only): one JSON line `{"files": [{name, sha256, size, mtime, mtime_ns}]}` of the
+    top-level regular files (no dot names, so no `.git` and no temp files; no symlinks, no folders).
+    `memory-pull <name …>` (at most 200 flat names): a tar, `.manifest.json` first, then those files, each read once so
+    its bytes match its line.
+  - `memory-ingest` (JSON on stdin, 1 MB cap): `{name, base, content_b64, index_line}`, one JSON reply line, exit 0;
+    a refusal is one line on stderr, exit 2. Names `^[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.md$`, UTF-8, at most 512 KB.
+    Under `flock <tracker>/memory-ingest.lock`:
+    - no server file and no base → `new`: written (temp → `os.link`, never over a file), its index line added at the
+      top of `## Current work` (the laptop's own line when it wrote one, else `- [<name>](<file>) — <description>`
+      from the frontmatter);
+    - same bytes → `same`; server sha = base → `replaced` (temp → `os.replace`);
+    - anything else → `conflict`: the laptop's copy is kept as `<stem>.laptop-<YYYYMMDD-HHMM>.md`, the server file is
+      untouched, one owner-inbox line (`prompt_inbox`, id `owner-inbox`, kind `memory`); a retried push with the same
+      bytes reuses that copy and is not reported again.
+    - `MEMORY.md`, `memory_index_more.md`, `memory_index_archive.md` are never sent whole (refused).
+  - `memory-ingest --index`: `{added: [...], removed: [...]}`, the laptop's `MEMORY.md` lines since its last pull. An
+    added `- ` line that links a file the server has, and whose file has no line yet, is added; a line already there
+    counts as present; a reworded line (its file has a line), a line linking no file or a file the server lacks, and
+    every removed line are reported (reply + owner inbox), never applied. A conflict copy's stem is cut to 120
+    characters, so its name still passes the name rule.
+  - Every `MEMORY.md` write is read → temp → `os.replace` (`memory_trim._atomic_write`), refused when the file moved
+    since the read and retried 3 times, and refused outright if the new text lacks any line the old one had. No `##
+    Current work` heading: the index is left alone and the reply says so.
+- **Script** `python3 /opt/claude-code-hooks-mastery/scripts/memory_sync.py` (Python 3.9), role `laptop` only (exit 4),
+  one at a time (`flock <tracker>/memory-sync.lock`). Config: `host.sync.memory_dir` (default the usage config's
+  folder). State in `<tracker>/memory-sync/`: `manifest.json` (last pulled) and `base-MEMORY.md` (last pulled index).
+  - `memory-pull --manifest` first: an unreachable server stops the run before anything changes (exit 3).
+  - **Push:** each local file whose sha differs from the last pulled manifest goes to `memory-ingest` with that sha as
+    its base (`memory: <name>: sent (new)`, `sent (replaced)`, `conflict, kept on the server as <copy>`). `MEMORY.md`
+    is diffed against `base-MEMORY.md` and sent with `--index` (`not applied: <line> (<why>)`); on the first sync
+    there is no base, so its lines are not sent (a stale laptop index would undo `memory_trim`). Reported, not applied:
+    a changed `memory_index_more.md`/`_archive.md`, a locally deleted file. A name the server cannot take
+    (`notes.txt`) is kept here and never sent (reported once per change). A refused or failed send, or a reply the
+    script does not know, stops the run before the pull (exit 1). With no state (a first sync, or a lost
+    `manifest.json`) a file the server also has with other bytes is not sent, since there is no base to tell who
+    changed it: the laptop's copy is saved to `<tracker>/memory-sync/first-sync/<name>` and the server's is pulled.
+  - **Pull:** the files whose sha differs come as tars, every member checked (a regular file named in the request,
+    its sha as listed). The folder is read again first: a file a session wrote during the sync is left for the next
+    run (`written here during the sync, pulled next run`). Each file is written temp → `os.replace` with the server's
+    mtime, `MEMORY.md` last; local files the server no longer has are removed; a file with the server's bytes gets the
+    server's mtime. Dot entries (the folder's `.git`) are never touched. Then the folder equals the server's, byte for
+    byte. Files are replaced one at a time, each atomically, not the folder as a whole: a folder swap needs two
+    renames (a crash between them leaves no folder) and would drop `.git`. A narrow window remains between that
+    last read and the replace: a session write landing exactly there is lost (sessions write memory seldom; the
+    window is one file write long).
+- **Exit:** 0 = `memory: up to date` or one line per change (`memory: pulled <n> files, removed <m>`); 1 = a file
+  refused or failed, nothing pulled; 3 = server unreachable (`nothing synced`, or `<n> sent before it, nothing
+  pulled` when it dropped mid-run); 4 = not a laptop; 2 = a bad host marker.
+- Run it by hand or by cron until the CC116 tick calls it before the snapshot.
+
+Tests: `tests/test_memory_sync_cc118.py`.
