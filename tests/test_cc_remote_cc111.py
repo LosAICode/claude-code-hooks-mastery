@@ -168,6 +168,9 @@ def test_host_flag_is_the_gateways_only(srv, capsys):
     "upload key x.json",
     "heartbeat extra",
     "cc 'unclosed",
+    "fetch-input ../../etc/passwd",  # CC112
+    "fetch-input nightly",
+    "fetch-input schema.sql extra",
 ])
 def test_gateway_refuses_and_logs(srv, cmd):
     r = gateway(cmd)
@@ -194,6 +197,8 @@ def test_gateway_refuses_and_logs(srv, cmd):
     (f"cc --session {LAP} request zeta/L1 --verify PASS --proof-cost 0", "cc"),
     (f"cc --session {LAP} ask question --text 'which alias?'", "cc"),
     ("cc set zeta/L1 on-branch --tests 'none: docs'", "cc"),
+    ("fetch-input schema.sql", "input"),  # CC112
+    ("fetch-input --stat cdn-mirror", "input"),
 ])
 def test_gateway_allows(srv, cmd, kind):
     import shlex

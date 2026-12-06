@@ -2132,3 +2132,42 @@ claim authority and the one flocked writer, so no prompt ever starts twice.
 - `--host laptop` is honoured only when `CC_REMOTE_GATEWAY=1` (the gateway sets it); typed by hand it is refused.
 
 Tests: `tests/test_cc_remote_cc111.py`.
+
+### Laptop sync (CC112, 2026-12-06)
+
+The laptop follows the server's **live** `main` (GitHub's lags up to 2 h) and copies the sandbox inputs CC113 needs
+(register D3, D7). The server stays the only writer of `main` and of prompt state.
+
+- **Gateway verb** `fetch-input [--stat] <name>` (read-only, in `cc_remote.py`). The names are a fixed table under
+  `/var/lib/neurogen-test` (`CC_REMOTE_INPUTS` in tests): `schema.sql`, `refdata.sql`, `axe`
+  (`cache/axe-4.12.0.min.js`), `tiktoken-cache` (dir), `cdn-mirror` (dir). A file is streamed as it is; a dir comes as a
+  tar of its regular, non-dot files (no symlinks, no `cdn-mirror/.lock`). `--stat` prints one JSON line
+  `{"name","kind","size","mtime","files"}` (a dir: total size, newest mtime, file count). Any other name, an extra word
+  or a path is refused (exit 2, logged); a server file that is missing exits 1 with one line. `CC_REMOTE_REPOS`
+  (colon-separated) replaces the two repo paths for the tests only: sshd passes no client env to a forced command.
+- **Script** `python3 /opt/claude-code-hooks-mastery/scripts/laptop_sync.py` (Python 3.9). It runs on role `laptop`
+  only (`host: server: laptop_sync runs on the laptop only`, exit 4), one at a time (`flock <tracker>/sync.lock`;
+  `sync: another sync is running`, exit 0). Config, all optional: `host.server_ssh`, `host.sync.clones` (server path
+  → local path; default the same paths), `host.sync.inputs_dir` (default `/var/lib/neurogen-test`).
+  - First it stats the five inputs: an unreachable server stops the run there, before anything changes.
+  - **Repos:** remote `server` = `<server_ssh>:<path>` is added if missing (an existing one is never changed); `git
+    fetch server main:refs/remotes/server/main` over `ssh -o BatchMode=yes -o ConnectTimeout=10` (`CC_SSH_BIN`
+    replaces `ssh`); then `git merge --ff-only refs/remotes/server/main`, the only way `main` is written, printing
+    `sync: <repo>: main <old7> → <new7> (<n> commits)`. Left alone, one line each: `local main has <n> commits not on
+    the server`, `checkout is on <branch>, not main: left alone`, `checkout of main is dirty (<n> files): left alone`
+    (tracked files only).
+  - **Inputs:** fetched when the server's `(size, mtime, files)` differs from the last copy's, or the local copy is
+    missing. A file must arrive with the stat's byte count; it goes to a temp file beside the target, then `os.replace`,
+    then the server's mtime (CC113's 48 h rule reads it). A dir's tar is checked member by member (regular files,
+    relative, no `..`), unpacked beside the target and swapped in by rename. **axe**'s SHA-512 must equal `AXE_SHA512`
+    in the local NeuroGenServer clone's `tests/browser/ux_walk.py` (the one pin); else `sync: input axe: SHA-512
+    mismatch: kept the old copy`.
+- **State** `<tracker>/sync-state.json`: `{"last_run", "last_good", "items": {"repo:<clone>": {"ok","at","head",
+  "detail"}, "input:<name>": {"ok","at","server","detail"}}}` (`server` = the stat of the copy held). `last_good` moves
+  only when every item is ok. `cc doctor` on a laptop (section Host) PASSes `last good sync <n> min ago` and WARNs
+  past 30 minutes or with no file, fix `python3 <clone>/scripts/laptop_sync.py`; the server prints no line.
+- **Exit:** 0 = `sync: up to date` or one line per change; 1 = an item was left alone or failed; 3 = `server
+  unreachable: nothing synced (<host>: …)` (the old `last_good` stays); 4 = not a laptop; 2 = a bad host marker.
+- Run it by hand or by cron (`*/2`) until the CC116 tick calls it.
+
+Tests: `tests/test_laptop_sync_cc112.py`.
