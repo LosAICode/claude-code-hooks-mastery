@@ -10,6 +10,10 @@ forced command (no shell, no forwarding); it reads ``SSH_ORIGINAL_COMMAND`` and 
     fetch-input [--stat] <name>   CC112 (2026-12-06): one sandbox input of /var/lib/neurogen-test, read-only:
                                   schema.sql, refdata.sql, axe, tiktoken-cache, cdn-mirror (a dir comes as a tar of
                                   its regular non-dot files); --stat prints {"name","kind","size","mtime","files"}
+    snapshot                      CC115 (2026-12-06): JSON on stdin, the laptop's desk (scripts/desk_bridge.py) →
+                                  <tracker>/hosts/laptop-snapshot.json; it is the heartbeat too
+    outbox-take [--resend]        CC115: the desk's presses and inbox lines for the laptop, {"items": [...]}
+    conduct-pick --slots <1-8>    CC115: the next prompts for the laptop to build, each held for it (builder_host laptop)
 
 Anything else is refused with one line (exit 2) and logged to /var/log/cc-remote.log, as every call is.
 
@@ -43,6 +47,8 @@ PATH_FLAGS = {"set": ("--tests", "--red"), "ask": ("--file",)}
 UPLOAD_KINDS = ("tests", "red", "ask")
 SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HEARTBEAT_MAX = 64 * 1024
+SNAPSHOT_MAX = 256 * 1024
+PICK_SLOTS = tuple(str(n) for n in range(1, 9))
 UPLOAD_MAX = 8 * 1024 * 1024
 KEY_OPTIONS = "no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding"
 SESSION_FIELDS = ("prompt", "cwd", "branch", "last_tool", "last_seen")
@@ -70,6 +76,11 @@ def host_cfg() -> dict:
 def upload_max() -> int:
     got = host_cfg().get("upload_max_bytes")
     return got if isinstance(got, int) and not isinstance(got, bool) and got > 0 else UPLOAD_MAX
+
+
+def snapshot_max() -> int:
+    got = host_cfg().get("snapshot_max_bytes")
+    return got if isinstance(got, int) and not isinstance(got, bool) and got > 0 else SNAPSHOT_MAX
 
 
 def log(verdict: str, cmd: str, why: str = "") -> None:
@@ -126,9 +137,11 @@ def _heartbeat_sids() -> set[str]:
 
 def classify(tokens: list[str]) -> tuple:
     """What the laptop asked for: ("cc", sid|None, [sub, *args]), ("heartbeat",), ("upload", kind, name),
-    ("git", repo) or ("input", name, stat). Raises Refused with the one line the laptop is told."""
+    ("git", repo), ("input", name, stat), ("snapshot",), ("outbox", resend) or ("pick", n). Raises Refused with the
+    one line the laptop is told."""
     if not tokens:
-        raise Refused("no shell on this key: it runs cc, heartbeat, upload, git-upload-pack and fetch-input only")
+        raise Refused("no shell on this key: it runs cc, heartbeat, snapshot, outbox-take, conduct-pick, upload, "
+                      "git-upload-pack and fetch-input only")
     head, rest = tokens[0], tokens[1:]
     if head == "git-upload-pack":
         if len(rest) == 1 and rest[0].rstrip("/") in REPOS:
@@ -142,13 +155,22 @@ def classify(tokens: list[str]) -> tuple:
         raise Refused(f"fetch-input {' '.join(rest)[:80]}: only {', '.join(INPUTS)}")
     if head == "heartbeat" and not rest:
         return ("heartbeat",)
+    if head == "snapshot" and not rest:  # CC115
+        return ("snapshot",)
+    if head == "outbox-take" and rest in ([], ["--resend"]):
+        return ("outbox", bool(rest))
+    if head == "conduct-pick":
+        if len(rest) == 2 and rest[0] == "--slots" and rest[1] in PICK_SLOTS:
+            return ("pick", rest[1])
+        raise Refused(f"conduct-pick {' '.join(rest)[:80]}: only conduct-pick --slots <1-8>")
     if head == "upload" and len(rest) == 2 and rest[0] in UPLOAD_KINDS:
         name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(rest[1]).name).lstrip(".")[:120]
         if name.strip("_"):
             return ("upload", rest[0], name)
         raise Refused("upload: no file name")
     if head != "cc":
-        raise Refused(f"{head[:40]}: not offered (cc, heartbeat, upload, git-upload-pack, fetch-input only)")
+        raise Refused(f"{head[:40]}: not offered (cc, heartbeat, snapshot, outbox-take, conduct-pick, upload, "
+                      "git-upload-pack, fetch-input only)")
     sid = None
     if rest[:1] == ["--session"]:
         if len(rest) < 2 or not SID.fullmatch(rest[1]):
@@ -205,6 +227,27 @@ def heartbeat() -> int:
     tmp.write_text(json.dumps(out, indent=1) + "\n")
     os.replace(tmp, path)
     print(f"heartbeat: {len(sessions)} laptop session(s) at {out['received_at']}")
+    return 0
+
+
+def snapshot() -> int:
+    """CC115: the laptop's desk, stored with the server's time (``desk_bridge.store``); it is the heartbeat too."""
+    import desk_bridge
+
+    try:
+        got = desk_bridge.store(_read_capped(snapshot_max()), datetime.now().timestamp())
+    except (Refused, ValueError) as e:
+        raise Refused(f"snapshot: {e}") from None
+    print(f"snapshot: {len(got['sessions'])} session(s), {len(got['asks'])} ask(s) at {got['received_at']}")
+    return 0
+
+
+def outbox_take(resend: bool) -> int:
+    """CC115: the desk's items for the laptop (``desk_bridge.outbox_take``)."""
+    import desk_bridge
+
+    d = desk_bridge.desk_dir()
+    print(json.dumps({"items": desk_bridge.outbox_take(d, resend) if d else []}))
     return 0
 
 
@@ -294,6 +337,12 @@ def main(argv: list[str]) -> int:
             os.execvp("git-upload-pack", ["git-upload-pack", what[1]])
         if what[0] == "heartbeat":
             return heartbeat()
+        if what[0] == "snapshot":
+            return snapshot()
+        if what[0] == "outbox":
+            return outbox_take(what[1])
+        if what[0] == "pick":
+            return forward(None, ["conduct-pick", "--slots", what[1]])
         if what[0] == "upload":
             return upload(what[1], what[2])
         if what[0] == "input":

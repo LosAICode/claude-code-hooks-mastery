@@ -948,7 +948,9 @@ def who(sid: str, names: dict[str, str], by_sid: dict[str, dict[str, Any]]) -> s
 
 def notify(sid: str | None, kind: str, text: str, ref: str | None = None) -> bool:
     """CC40: write one message into ``sid``'s inbox (by session id: a rename never loses it). False, and nothing
-    written, for no session, this process's own session, or a write that failed (the printed line still stands)."""
+    written, for no session, this process's own session, or a write that failed (the printed line still stands).
+    CC115: a laptop session's (its snapshot or heartbeat lists it) goes to the desk's outbox, for the laptop to take."""
+    import desk_bridge as bridge
     import prompt_inbox as pin
     import prompt_ready as pr
 
@@ -958,6 +960,10 @@ def notify(sid: str | None, kind: str, text: str, ref: str | None = None) -> boo
     try:
         if sid in pr.own_session_ids():
             return False
+        outbox = bridge.desk_dir() if sid in bridge.laptop_sids() else None
+        if outbox:
+            bridge.outbox_put(outbox, {"kind": "inbox", "sid": sid, "inbox_kind": kind, "text": text, "ref": ref})
+            return True
         pin.send(sid, kind, text, ref=ref, frm=pr.own_session() or "command_center")
         return True
     except (OSError, ValueError):
@@ -3934,7 +3940,6 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
     import prompt_asks as pa
     import prompt_conduct as pcd
     import slots
-    import usage_cache as uc
 
     try:
         r = subprocess.run([c["claude_bin"], "agents", "--json", "--all"], capture_output=True, text=True,
@@ -3949,11 +3954,7 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
     except (OSError, ValueError):
         umap = None
     cands = conduct_candidates(view, umap)
-    kb = slots.memory().get("available_kb")  # CC68: auto mode's cap follows MemAvailable (slots' own reader)
-    mem_gb = None if kb is None else kb / 1048576
-    ucfg = (view.spec or {}).get("usage")
-    pace = uc.summary(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg, view.now)["pct"] \
-        if isinstance(ucfg, dict) else None
+    mem_gb, pace = tick_gauges(view)
     state = pcd.load_state()
     plans = Path(os.path.expanduser(c["plans_dir"]))
     plan_files = {}
@@ -3974,6 +3975,18 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
             "idle_procs": pcd.idle_procs(state, agents, tree),  # CC97
             "hand_mb": (len(hand), sum(pcd.tree_mb(int(a["pid"]), tree) for a in hand)),  # reported, never closed
             "own_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")}, None
+
+
+def tick_gauges(view: View) -> tuple[float | None, float | None]:
+    """(MemAvailable in GB, this week's usage %), each None when unread: what a tick and ``conduct-pick`` stop on."""
+    import slots
+    import usage_cache as uc
+
+    kb = slots.memory().get("available_kb")  # CC68: auto mode's cap follows MemAvailable (slots' own reader)
+    ucfg = (view.spec or {}).get("usage")
+    pace = uc.summary(uc.load(str(ucfg.get("cache") or uc.DEFAULT_CACHE)), ucfg, view.now)["pct"] \
+        if isinstance(ucfg, dict) else None
+    return (None if kb is None else kb / 1048576), pace
 
 
 def conduct_candidates(view: View, umap: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -4434,6 +4447,22 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         path = set_auto_start(args.ref == "on")
         print(f"auto start {args.ref.upper()}: prompts.conduct.auto_start = {args.ref == 'on'} in {path}")
         return 0
+    if args.switch == "builder-host":  # CC115: the owner's words, as `hold` checks them
+        import prompt_quote as pqt
+
+        if args.ref not in ("server", "laptop"):
+            print("conduct builder-host needs server or laptop", file=sys.stderr)
+            return 1
+        quote = (args.owner or "").strip()
+        if not quote:
+            print('conduct builder-host needs --owner "<the owner\'s words>": it quotes the owner in this session, '
+                  "never a peer's message", file=sys.stderr)
+            return 2
+        if not pqt.check(quote, "conduct builder-host"):
+            return 2
+        path = _set_conduct_key("builder_host", lambda _: args.ref)[0]
+        print(f"builder host {args.ref}: prompts.conduct.builder_host = {args.ref!r} in {path}")
+        return 0
     if args.switch == "close":  # CC66: start nothing
         print(f"conduct close: {queue_close()}")
         return 0
@@ -4465,6 +4494,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     if args.queue:
         print(queue_line(view, pcd.config(view.spec).get("only")))
         return 0
+    import desk_bridge as bridge
     import prompt_asks as pa
     import prompt_desk as pdesk
     import prompt_sync as ps
@@ -4489,6 +4519,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             print(f"conduct: {why}: nothing done", file=sys.stderr)
             return 1
         sst = ps.load_state(scfg) if syncing else {}
+        snap = bridge.load()  # CC115: the laptop's newest snapshot, once per tick
 
         def pause_off() -> None:
             set_conduct_enabled(False)
@@ -4601,6 +4632,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                     return False
                 return True
 
+            server_asks = {str(a["id"]) for a in pa.load()}  # CC115: an id the server has stays the server's
             try:
                 desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
                                                {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
@@ -4609,7 +4641,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                                                stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
                                                message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
                                                filed=filed, decision=decision, adopt=adopt,
-                                               deploy_request=deploy_request)
+                                               deploy_request=deploy_request,
+                                               route=(lambda g: None if str(g.get("ask_id")) in server_asks
+                                                      else bridge.owner(g, snap)) if snap else None)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -4655,6 +4689,11 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 sessions = sessions_block(view, inp["agents"], out["state"], live, bg)
             except Exception as e:  # noqa: BLE001 - one part never stops the board
                 desk["part_errors"].append(f"sessions unreadable ({type(e).__name__})")
+            if snap:  # CC115: the laptop's rows, tagged host laptop; none of them without a snapshot
+                try:
+                    sessions = laptop_merge(built[0], sessions, snap, view.now)
+                except Exception as e:  # noqa: BLE001 - one part never stops the board
+                    desk["part_errors"].append(f"laptop snapshot unreadable ({type(e).__name__})")
             blocks: dict[str, Any] = {"needs_all": None, "done_recent": None}
             for k, f in (("needs_all", lambda: needs_all_block(beside["whole"], beside["extra"], view, beside["ready_refs"])),
                          ("done_recent", lambda: done_recent(view))):  # CC99: beside the board too
@@ -4664,7 +4703,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                     desk["part_errors"].append(f"{k} unreadable ({type(e).__name__})")
             try:
                 pdesk.write_board(dcfg["dir"], pdesk.doc(
-                    view.now, built[0], extras, pdesk.load_results(dcfg["dir"]),
+                    view.now, built[0], extras, bridge.results(pdesk.load_results(dcfg["dir"]), snap),
                     pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions, **blocks))
                 desk["written_at"] = view.now
             except OSError as e:
@@ -4684,6 +4723,72 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     for e in errors:
         print(f"conduct: {e}", file=sys.stderr)
     return 1 if errors else 0
+
+
+def laptop_merge(board: dict[str, Any], sessions: dict[str, Any] | None, snap: dict[str, Any],
+                 now: float) -> dict[str, Any] | None:
+    """CC115: the laptop snapshot's asks, Working now rows and sessions into this tick's board (``host: "laptop"``) and
+    ``board["laptop_host"]`` = {received_at, offline_since}; the sessions block with its rows added."""
+    import desk_bridge as bridge
+    import prompt_asks as pa
+
+    board["cards"] = board["cards"] + bridge.cards(snap, {str(a.get("id")) for a in pa.load()})
+    lap = bridge.working_rows(snap)
+    total = board["working_total"] + len(lap)
+    board.update(working_board(board["working"] + lap), working_total=total)
+    board["laptop_host"] = {"received_at": snap.get("received_at"), "offline_since": bridge.offline_since(snap, now)}
+    if sessions is None:
+        return None
+    rows = sessions["rows"] + bridge.session_rows(snap)
+    return {**sessions, "rows": rows,
+            "counts": {**{g: sum(r["group"] == g for r in rows) for g in SESSION_GROUPS}, "total": len(rows)}}
+
+
+def pick_branch(ref: str) -> str:
+    """CC115: the branch a pick holds a prompt on, ``laptop/<module>-<id>`` (CC108's ``LAPTOP_BRANCH``)."""
+    return "laptop/" + re.sub(r"[^a-z0-9._-]+", "-", ref.lower()).strip("-")
+
+
+def cmd_conduct_pick(view: View, args: argparse.Namespace) -> int:
+    """CC115 ``conduct-pick --slots N``: with ``prompts.conduct.builder_host`` = laptop, hold up to N of the conductor's
+    candidates for the laptop, in its pick order. Each is skipped for what ``decide`` skips it for (but the server's
+    cap and memory guard: N and the memory are the laptop's) and held with CC108's laptop hold under the prompt's lock, so two picks never share a ref.
+    Prints ``{"picks": [{ref, path, title}]}``. It never lists ``claude agents``."""
+    import prompt_conduct as pcd
+
+    c = pcd.config(view.spec)
+    if c.get("builder_host") != "laptop":
+        print(f"conduct-pick: refused, the builder host is {c.get('builder_host')}: "
+              "`conduct builder-host laptop --owner \"<the owner's words>\"` makes it the laptop", file=sys.stderr)
+        return host_role.REFUSED_RC
+    if not 1 <= args.slots <= 8:
+        print("conduct-pick: --slots is 1 to 8", file=sys.stderr)
+        return 2
+    try:
+        umap = view.unit_map()
+    except (OSError, ValueError):
+        umap = None
+    # the server's memory guard is not the laptop's (each box has its own slots); the week's pace is the account's
+    stop = "conduct is off" if not c.get("enabled") else pcd.start_stop(c, None, tick_gauges(view)[1])
+    sessions = pcd.load_state().get("sessions") or {}
+    holders = {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")}
+    by_ref = {ref_of(p): p for p in view.prompts}
+    picks: list[dict[str, Any]] = []
+    for cand in conduct_candidates(view, umap):
+        p = by_ref.get(cand["ref"])
+        if len(picks) >= args.slots:
+            break
+        if p is None or pcd.candidate_skip(cand, c, sessions, holders, set(view.live), stop)[0]:
+            continue
+        if pc.set_laptop_hold(view.spec, p.rel, pick_branch(cand["ref"])) is None:
+            continue  # another pick held it first
+        picks.append({"ref": cand["ref"], "path": cand["path"], "title": p.title or p.name})
+    if picks:
+        with signals_held(), contextlib.redirect_stdout(sys.stderr):  # stdout is the JSON
+            commit_change(view, sorted({by_ref[x["ref"]].module for x in picks}), [by_ref[x["ref"]].rel for x in picks],
+                          "docs(prompts): held for the laptop builder: " + ", ".join(x["ref"] for x in picks), False)
+    print(json.dumps({"picks": picks}))
+    return 0
 
 
 ADOPT_ENV_DROP = ("CLAUDECODE", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT")
@@ -5308,7 +5413,8 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
                     "waiting": sum(1 for r in rows if r["state"] == "waiting_owner"),
                     "mode": out.get("mode", "fixed"), "cap_max": c["cap_max"],
                     "mem_gb": None if inp.get("mem_gb") is None else round(inp["mem_gb"], 1),
-                    "auto_approve_plans": bool(c.get("auto_approve_plans"))},  # CC77
+                    "auto_approve_plans": bool(c.get("auto_approve_plans")),  # CC77
+                    **({"builder_host": c["builder_host"]} if c.get("builder_host", "server") != "server" else {})},
         "pace": {"pct": summ.get("pct"), "stop": c["pace_stop_pct"], "week_gone": summ.get("week_gone_pct")},
         **working_board(working),
         "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
@@ -7059,13 +7165,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     cnd = sub.add_parser("conduct", help="CC60: one conductor tick (start next prompts in background sessions, "
                                          "resume answered asks, flag stalls); on|off = the kill switch")
     cnd.add_argument("switch", nargs="?", choices=["on", "off", "add", "remove", "close", "auto-start", "auto-approve",
-                                                   "adopt"],
+                                                   "adopt", "builder-host"],
                      help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
                           "close: start nothing (CC66); auto-start on|off: off = only what you queued starts (CC84); "
                           "auto-approve on|off: plans inside the rails (CC77); "
-                          "adopt <ref>: the next tick takes over an on-branch prompt with no live holder (CC70)")
+                          "adopt <ref>: the next tick takes over an on-branch prompt with no live holder (CC70); "
+                          "builder-host server|laptop --owner: who starts prompts (CC115)")
     cnd.add_argument("ref", nargs="?", help="add|remove|adopt: the prompt (module/ID, file name or path); "
-                                            "auto-start|auto-approve: on or off")
+                                            "auto-start|auto-approve: on or off; builder-host: server or laptop")
+    cnd.add_argument("--owner", metavar="WORDS", help="builder-host: the owner's words, quoted (checked like hold's)")
     cnd.add_argument("--open", action="store_true",
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
@@ -7073,6 +7181,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     cnd.add_argument("--mem-floor", dest="mem_floor", type=float, metavar="GB",
                      help="CC68, with --dry-run only: decide as if prompts.conduct.mem_floor_gb were GB")
     cnd.add_argument("--json", action="store_true")
+    pk = sub.add_parser("conduct-pick", help="CC115: with builder_host laptop, hold the next N prompts for the laptop "
+                                             '(prints {"picks": [{ref, path, title}]})')
+    pk.add_argument("--slots", type=int, required=True, help="how many (1-8): the laptop's free slots")
     adp = sub.add_parser("adopt", help="CC65: hand a hand session whose terminal is gone to the conductor "
                                        "(claude --bg --resume; its asks reach the Approval Desk)")
     adp.add_argument("sid", help="the session id or a prefix of it (4+ characters)")
@@ -7389,6 +7500,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_adopt_branch(view, args)
     if args.cmd == "conduct":
         return cmd_conduct(view, args)
+    if args.cmd == "conduct-pick":
+        return cmd_conduct_pick(view, args)
     if args.cmd == "deploy-plan":
         return cmd_deploy_plan(view, args)
     if args.cmd == "deploy-ready":

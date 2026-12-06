@@ -11,6 +11,8 @@ The page (a NeuroGenServer master-admin route, CC73-CC75) and the conductor tick
   ``apply_queue_op``), then renames it ``.done``: taken in exactly once. A malformed file becomes ``.bad`` and is never
   applied. A file whose apply raised stays, and its result row names why (the next tick tries it again).
 - ``results.json``: the last ``RESULTS_CAP`` presses, ``{id, kind, at, applied_at, ok, text}``; the board carries them.
+  CC115: a press ``take_in``'s ``route`` gives to the laptop is not applied here: it goes to ``outbox/laptop/``
+  (``desk_bridge.outbox_put``) and its row adds ``routed: "laptop"``.
 
 Kinds: ``answer`` (``ask_id``, ``answer_kind`` approve|change|hold, ``text``), ``start`` / ``cancel`` / ``remove``
 (``ref``), ``queue`` (``text`` close|open), ``pause`` / ``resume`` (``prompts.conduct.enabled``), ``auto_start`` and
@@ -261,9 +263,14 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
             filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None,
             decision: Callable[[str, str | dict[str, str]], tuple[bool, str]] | None = None,
             adopt: Callable[[str], tuple[bool, str]] | None = None,
-            deploy_request: Callable[[str], tuple[bool, str]] | None = None) -> dict[str, int]:
+            deploy_request: Callable[[str], tuple[bool, str]] | None = None,
+            route: Callable[[dict[str, Any]], str | None] | None = None) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
-    ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick)."""
+    ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick). CC115: ``route(press)``
+    names the host an ``answer``, ``stop``, ``message``, ``start`` or ``adopt`` press is for (None: this server's);
+    such a press goes to that host's outbox, unapplied (a routed ``start``/``adopt`` ref need not be a server prompt)."""
+    import desk_bridge
+
     d = Path(directory)
     inbox = d / "inbox"
     rows = load_results(d)
@@ -285,7 +292,9 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
                 got = json.loads(path.read_text())
             except (OSError, ValueError, UnicodeDecodeError):
                 why = "not JSON"
-        why = why or check(got, path.stem, known_ref)
+        host = route(got) if route and why is None and isinstance(got, dict) and got.get("kind") in \
+            desk_bridge.ROUTED else None
+        why = why or check(got, path.stem, (lambda _: True) if host and got["kind"] in ("start", "adopt") else known_ref)
         if why is None and (inbox / f"{path.stem}.done").exists():
             why = "id already taken in"
         if why:
@@ -294,8 +303,15 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
                              got.get("at") if isinstance(got, dict) else None, now, False, f"malformed: {why}"))
             counts["bad"] += 1
             continue
-        good.append((ps._epoch(got["at"]), got["id"], path, got))
-    for _, fid, path, got in sorted(good, key=lambda g: (g[0], g[1])):
+        good.append((ps._epoch(got["at"]), got["id"], path, got, host))
+    for _, fid, path, got, host in sorted(good, key=lambda g: (g[0], g[1])):
+        if host:  # CC115: the laptop applies it; nothing here runs
+            desk_bridge.outbox_put(d, got)
+            _park(path, ".done", now)
+            rows = [r for r in rows if r.get("id") != fid]
+            rows.append({**_row(fid, got["kind"], got["at"], now, True, f"routed to the {host}"), "routed": host})
+            counts["taken"] += 1
+            continue
         try:
             ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start,
                              stop, message, filed, decision, adopt, deploy_request)
@@ -341,7 +357,8 @@ def conductor(board: dict[str, Any], auto_start: bool, stops: list[str]) -> dict
     their numbers here: this file is never hashed, while ``board["stops"]`` is (a billed sync)."""
     k = board["conduct"]
     return {"enabled": k["on"], "auto_start": auto_start, "cap_mode": k["mode"], "stops": list(stops),
-            **{x: k[x] for x in ("auto_approve_plans", "cap", "working", "cap_max", "mem_gb")}}
+            **{x: k[x] for x in ("auto_approve_plans", "cap", "working", "cap_max", "mem_gb")},
+            **({"builder_host": k["builder_host"]} if "builder_host" in k else {})}  # CC115: shown when not server
 
 
 def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], results: list[dict[str, Any]],

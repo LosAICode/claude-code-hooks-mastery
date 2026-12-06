@@ -88,6 +88,7 @@ DEFAULTS: dict[str, Any] = {
     "only": [],  # CC61: when set, only these refs start (the cap-1 proof run)
     "auto_start": True,  # CC84: false = only what the owner queued (``only``, ``owner_starts``) starts; not Pause all
     "auto_approve_plans": False,  # CC77 (owner 11-29): the tick approves a waiting plan inside the rails
+    "builder_host": "server",  # CC115: "laptop" = the server tick starts no prompt; the laptop picks (conduct-pick)
 }
 
 
@@ -648,6 +649,42 @@ def _resume_for(e: dict[str, Any], ask: dict[str, Any]) -> tuple[str, str] | Non
     return e["stage"], (words or APPROVED) if how == "approve" else (words or "Change it.")
 
 
+def start_stop(c: dict[str, Any], guard: str | None, pace: float | None) -> str:
+    """Why nothing new starts this tick (the memory guard, the week's pace), "" when starts may go on."""
+    if guard:
+        return plain_guard(guard)
+    if pace is None:
+        return "No usage data, so this week's pace is unknown: nothing new starts"
+    if pace >= c["pace_stop_pct"]:
+        return (f"This week's usage is {pace:.0f}%, at or over the {c['pace_stop_pct']}% limit: "
+                "running sessions finish, none start")
+    return ""
+
+
+def candidate_skip(cand: dict[str, Any], c: dict[str, Any], sessions: dict[str, dict[str, Any]],
+                   holders: dict[str, str], live: set[str], stop: str | None) -> tuple[str, str]:
+    """(why the candidate does not start, "" when it may; the filed gate's line). Every reason but the cap: ``decide``
+    adds the server's cap, CC115's ``conduct-pick`` takes the laptop's ``--slots`` instead."""
+    ref = cand["ref"]
+    holder = holders.get(ref)
+    queued = set(c.get("only") or []) | set(c.get("owner_starts") or [])
+    auto = c.get("cap_mode") == "auto"
+    paid = paid_reason(cand.get("cost")) if auto and ref not in queued and ref not in sessions else ""
+    ok, filed = filed_gate(cand)  # CC78: a Start or the queue does not open a filed prompt, only its Accept does
+    why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
+           "not in `only`" if c.get("only") and ref not in c["only"] and ref not in sessions else
+           "costs credits: waits on your Start" if paid else
+           filed if not ok and ref not in sessions else
+           "auto start is off: waits for your Start" if not c["auto_start"] and ref not in queued
+           and ref not in sessions else
+           f"tracked ({sessions[ref]['state']})" if ref in sessions else
+           f"held by live session {holder[:8]}" if holder and holder in live else
+           stop or "")
+    if ref in sessions and sessions[ref]["state"] == "parked":
+        why = "parked"
+    return why, filed
+
+
 def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
     """One tick's actions and the state after them (assuming they succeed; ``apply`` patches failures).
 
@@ -797,19 +834,14 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                  retired=[*e.get("retired", []), live_sid], sid=None)
         report["state"] = "working"
         working += 1
-    stop = None
-    if inp["guard"]:
-        stop = plain_guard(inp["guard"])
-    elif inp["pace"] is None:
-        stop = "No usage data, so this week's pace is unknown: nothing new starts"
-    elif inp["pace"] >= c["pace_stop_pct"]:
-        stop = (f"This week's usage is {inp['pace']:.0f}%, at or over the {c['pace_stop_pct']}% limit: "
-                "running sessions finish, none start")
-    stop = stop or low or None
+    stop = start_stop(c, inp["guard"], inp["pace"]) or low or None
     if stop:
         out["stops"].append(stop)
     if not c["auto_start"]:  # CC84: never ``stop`` itself: what the owner queued (or adopted) still starts
         out["stops"].append("auto start is off: only prompts you Start will run")
+    laptop = c.get("builder_host") == "laptop"
+    if laptop:  # CC115: the laptop picks (conduct-pick); this tick starts no candidate
+        out["stops"].append("builder host: laptop")
     out.update(mode="auto" if auto else "fixed", cap=cap if auto and not stop else (working if auto else cap),
                ready_waits=[])
     room = (c["cap_max"] if auto else c["cap"]) - working
@@ -838,26 +870,13 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                              "resume" else "fresh land-only session"})
     if "adopt" in st or keep:
         st["adopt"] = keep
-    queued = set(c.get("only") or []) | set(c.get("owner_starts") or [])
     for cand in inp["candidates"]:
         ref = cand["ref"]
-        holder = inp["holder"].get(ref)
-        paid = paid_reason(cand.get("cost")) if auto and ref not in queued and ref not in sessions else ""
-        ok, filed = filed_gate(cand)  # CC78: a Start or the queue does not open a filed prompt, only its Accept does
+        why, filed = candidate_skip(cand, c, sessions, inp["holder"], inp["live"], stop)
         cand = {k: v for k, v in cand.items() if k != "text"}  # the body is the gate's input, not a row's
-        why = (f"needs owner: {cand['needs_owner']}" if cand.get("needs_owner") else
-               "not in `only`" if c.get("only") and ref not in c["only"] and ref not in sessions else
-               "costs credits: waits on your Start" if paid else
-               filed if not ok and ref not in sessions else
-               "auto start is off: waits for your Start" if not c["auto_start"] and ref not in queued
-               and ref not in sessions else
-               f"tracked ({sessions[ref]['state']})" if ref in sessions else
-               f"held by live session {holder[:8]}" if holder and holder in inp["live"] else
-               stop if stop else
-               f"auto cap {cap} of max {c['cap_max']} reached ({working} working)" if auto and working >= cap else
-               f"cap {c['cap']} reached ({working} working)" if not auto and working >= c["cap"] else "")
-        if ref in sessions and sessions[ref]["state"] == "parked":
-            why = "parked"
+        why = "the laptop is the builder" if laptop else why or (
+            f"auto cap {cap} of max {c['cap_max']} reached ({working} working)" if auto and working >= cap else
+            f"cap {c['cap']} reached ({working} working)" if not auto and working >= c["cap"] else "")
         if why:
             out["next"].append({**cand, "verdict": "skip", "why": why})
             owner = why in ("parked", "not in `only`") or why.startswith(("needs owner", "costs credits", FILED_WAITS))
