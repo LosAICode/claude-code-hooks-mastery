@@ -2125,7 +2125,8 @@ claim authority and the one flocked writer, so no prompt ever starts twice.
     the server paths.
   - It prints the server's output and exits with the server's code. When ssh cannot reach the server (exit 255) it
     prints `server unreachable: claim not made` (or `nothing sent`), exits 3 and writes nothing.
-  - `command_center.py heartbeat` sends one heartbeat by hand. CC114/CC116 put it on a timer.
+  - `command_center.py heartbeat` sends one heartbeat by hand. The CC116 tick's snapshot is the heartbeat too
+    (every 2 minutes once CC114 puts `cc conduct` on a timer).
   - The `run <path>` hook on the laptop runs `command_center.py run <rel>` the same way. The session records the claim
     only when the server made it.
   - The laptop's own prompt files catch up when its tree is fetched (CC112).
@@ -2168,7 +2169,7 @@ The laptop follows the server's **live** `main` (GitHub's lags up to 2 h) and co
   past 30 minutes or with no file, fix `python3 <clone>/scripts/laptop_sync.py`; the server prints no line.
 - **Exit:** 0 = `sync: up to date` or one line per change; 1 = an item was left alone or failed; 3 = `server
   unreachable: nothing synced (<host>: …)` (the old `last_good` stays); 4 = not a laptop; 2 = a bad host marker.
-- Run it by hand or by cron (`*/2`) until the CC116 tick calls it.
+- The CC116 tick (`cc conduct` on the laptop) runs it first; by hand it runs the same way.
 
 Tests: `tests/test_laptop_sync_cc112.py`.
 
@@ -2228,6 +2229,41 @@ wrote, then mirrors the server. How server sessions write memory does not change
 - **Exit:** 0 = `memory: up to date` or one line per change (`memory: pulled <n> files, removed <m>`); 1 = a file
   refused or failed, nothing pulled; 3 = server unreachable (`nothing synced`, or `<n> sent before it, nothing
   pulled` when it dropped mid-run); 4 = not a laptop; 2 = a bad host marker.
-- Run it by hand or by cron until the CC116 tick calls it before the snapshot.
+- The CC116 tick runs it right after `laptop_sync.py`, before the snapshot; by hand it runs the same way.
 
 Tests: `tests/test_memory_sync_cc118.py`.
+
+### Laptop conductor (CC116)
+
+On a laptop (`/etc/neurogen-host` = `laptop`), `cc conduct` runs the laptop's tick (`scripts/laptop_conduct.py`)
+instead of the server's. Every 2 minutes (CC114's timer) it runs five steps in this order, and prints one line each:
+
+1. **sync:** `laptop_sync.py`, then `memory_sync.py`. Exit 3 from either = the server is unreachable: nothing goes over
+   SSH for the rest of the tick. Any other failure = `sync failed: no new starts`; the rest still runs and reports.
+2. **outbox:** `outbox-take` (CC115). Each press the desk routed here goes through `prompt_desk.apply` with the server
+   tick's own callbacks: an answer is written to the local ask (decide resumes its session in step 3), a stop runs
+   `desk_stop` (one `claude stop`, the entry parked, the prompt's asks closed), a message lands in the local inbox, a
+   Start resumes a prompt parked here, an Adopt queues it. An inbox line from the server lands in the local inbox.
+   Each press's result `{id, ok, text, applied_at}` waits in `<tracker>/laptop-conduct.json` until a snapshot
+   carrying it is accepted, then it shows on the desk under that press.
+3. **starts:** `decide`/`apply` as on the server, with no local candidates: new starts come only from
+   `conduct-pick --slots <free local slots>`, each launched with the laptop's own copy of the prompt. With
+   `builder_host` = server the pick is refused: `builder_host is server: no picks`. A pick whose launch fails gives
+   its hold back (`cc claim <ref> --release` on the server). The conductor's re-claim of a resumed copy (`do: claim`)
+   is sent as `cc --session <sid> claim <ref>` after a heartbeat (CC111). A claim through the gateway may take a
+   laptop-held prompt (the hold is for it); a server session is still refused. The week's pace is the server's: it is
+   checked in `conduct-pick`, not here.
+4. **freed:** CC97's free in auto mode, on the laptop's own limits: tracker config `host.conduct.cap` (default 2) and
+   `host.conduct.mem_floor_gb` (default 2.5; CC114 sets both).
+5. **snapshot:** sessions, Working now rows, open asks with their plan text, `conductor` (`parked`, `adoptable`),
+   usage and the press results, at most 240 KiB (plan texts go first), sent with `snapshot`.
+
+- **Server unreachable:** no new starts, running sessions go on, presses wait on the server. `cc doctor` on the laptop
+  shows `conduct snapshot` with the last good snapshot time (WARN past 10 minutes, when the desk shows the laptop
+  offline).
+- **`conduct --dry-run`:** each step's plan. No sync, no `outbox-take` (it renames on the server), no snapshot; the
+  pick is `conduct-pick --dry-run`, which prints the picks and holds nothing.
+- The queue and the builder host are the server's: `conduct add|remove|close|adopt|builder-host` and `--queue` exit 4
+  on a laptop. `conduct on|off`, `auto-approve` and `auto-start` change the laptop's own config.
+
+Tests: `tests/test_laptop_conduct_cc116.py`.

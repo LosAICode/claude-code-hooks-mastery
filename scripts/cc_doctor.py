@@ -920,6 +920,30 @@ def check_sync(tracker: Path, now: float) -> list[Check]:
     return [Check(s, name, "PASS", f"last good sync {age} min ago")]
 
 
+CONDUCT_STALE_S = 600  # desk_bridge.OFFLINE_S: the desk shows the laptop offline from then on
+
+
+def check_laptop_conduct(tracker: Path, now: float) -> list[Check]:
+    """CC116 (2026-12-06): on a laptop, when its conductor tick last got a snapshot to the server
+    (``<tracker>/laptop-conduct.json``). The server prints no line."""
+    try:
+        if host_role.host_role() != "laptop":
+            return []
+    except ValueError:
+        return []  # check_host FAILs it
+    s, name, fix = "Host", "conduct snapshot", "run `cc conduct` here; check `ssh <host.server_ssh>`"
+    got, why = read_json(tracker / "laptop-conduct.json")
+    last = (got or {}).get("last_good_snapshot") if isinstance(got, dict) else None
+    try:
+        age = int((now - datetime.fromisoformat(str(last)).timestamp()) // 60)
+    except (TypeError, ValueError):
+        return [Check(s, name, "WARN", f"no snapshot reached the server yet ({why or 'no last_good_snapshot'})", fix)]
+    if age * 60 >= CONDUCT_STALE_S:
+        return [Check(s, name, "WARN", f"last good snapshot {last} ({age} min ago): the desk shows this laptop "
+                                       "offline", fix)]
+    return [Check(s, name, "PASS", f"last good snapshot {last} ({age} min ago)")]
+
+
 def check_earlyoom(which=shutil.which, run=_run) -> list[Check]:
     """CC98: the server's last line against running out of memory (docs/command-center.md › earlyoom)."""
     s, name = "Server", "earlyoom"
@@ -944,6 +968,7 @@ def run(clone: Path, home: Path, tracker: Path, cfg_path: Path, online: bool = F
     project = str(prompts.get("repo") or "") or None
     checks = check_host()  # CC110: first, so every other line is read as this box's
     checks += check_sync(tracker, time.time() if now is None else now)
+    checks += check_laptop_conduct(tracker, time.time() if now is None else now)
     checks += check_tools()
     checks += check_install(clone, cfg, why, cfg_path)
     checks += check_settings(clone, home, project)

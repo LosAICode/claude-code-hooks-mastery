@@ -2426,13 +2426,17 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
         return 2
     # CC41 Do 3: a live holder's prompt is not handed to another session without --force "<why>" (live 11-14: L33's
     # head read as pending, so `claim --session` could take it from its live session)
-    why_not = holder_refusal(view, p, args, me=sid)
+    # CC116: a laptop session's claim (through the gateway) takes a laptop-held prompt, the one the hold is for (a
+    # conduct-pick, or the owner's hand hold); the hold goes, its branch stays. A server session stays refused.
+    pick = getattr(args, "host", None) == "laptop" and bool(pc.laptop_hold(p.meta))
+    why_not = None if pick else holder_refusal(view, p, args, me=sid)
     if why_not:
         print(why_not, file=sys.stderr)
         return 2
     holder = forced_holder(view, p, args, me=sid)
     # CC111: a laptop session's claim (through cc_remote.py) says so; any other claim drops a stale host key
-    extra: dict[str, Any] = {"host": "laptop" if getattr(args, "host", None) == "laptop" else None}
+    extra: dict[str, Any] = {"host": "laptop" if getattr(args, "host", None) == "laptop" else None,
+                             **({"holder": None} if pick else {})}
     if holder:
         live = live - {holder}  # forced: the holder counts as gone for this claim
         args.status = p.status if p.status in pc.TAKEOVER else "running"
@@ -2449,7 +2453,7 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
         return rc
     with signals_held():  # CC35 Do 2: the claim and its commit are written whole
         prev = pc.mark_running(view.spec, p.rel, sid, live - {sid}, extra=extra,
-                               laptop_ok=bool(holder) and pc.laptop_session(p.meta) == holder)
+                               laptop_ok=pick or bool(holder) and pc.laptop_session(p.meta) == holder)
         if prev is None:
             holder = str(p.meta.get("session_id") or "")[:8]
             print(f"{p.module} {p.id or p.name} is {p.status}" + (f" ({holder}, live)" if p.status == "running" else "")
@@ -4447,6 +4451,15 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         path = set_auto_start(args.ref == "on")
         print(f"auto start {args.ref.upper()}: prompts.conduct.auto_start = {args.ref == 'on'} in {path}")
         return 0
+    try:
+        laptop = host_role.host_role() == "laptop"
+    except ValueError as e:
+        print(f"host: {e}", file=sys.stderr)
+        return 2
+    if laptop:  # CC116: the laptop's tick (sync, the desk's presses, the server's picks, free, snapshot)
+        import laptop_conduct
+
+        return laptop_conduct.main(sys.modules[__name__], view, args)
     if args.switch == "builder-host":  # CC115: the owner's words, as `hold` checks them
         import prompt_quote as pqt
 
@@ -4753,7 +4766,8 @@ def cmd_conduct_pick(view: View, args: argparse.Namespace) -> int:
     """CC115 ``conduct-pick --slots N``: with ``prompts.conduct.builder_host`` = laptop, hold up to N of the conductor's
     candidates for the laptop, in its pick order. Each is skipped for what ``decide`` skips it for (but the server's
     cap and memory guard: N and the memory are the laptop's) and held with CC108's laptop hold under the prompt's lock, so two picks never share a ref.
-    Prints ``{"picks": [{ref, path, title}]}``. It never lists ``claude agents``."""
+    Prints ``{"picks": [{ref, path, title}]}``. It never lists ``claude agents``. CC116 ``--dry-run``: what it would
+    pick, nothing held (the laptop's ``conduct --dry-run``)."""
     import prompt_conduct as pcd
 
     c = pcd.config(view.spec)
@@ -4780,10 +4794,10 @@ def cmd_conduct_pick(view: View, args: argparse.Namespace) -> int:
             break
         if p is None or pcd.candidate_skip(cand, c, sessions, holders, set(view.live), stop)[0]:
             continue
-        if pc.set_laptop_hold(view.spec, p.rel, pick_branch(cand["ref"])) is None:
+        if not args.dry_run and pc.set_laptop_hold(view.spec, p.rel, pick_branch(cand["ref"])) is None:
             continue  # another pick held it first
         picks.append({"ref": cand["ref"], "path": cand["path"], "title": p.title or p.name})
-    if picks:
+    if picks and not args.dry_run:
         with signals_held(), contextlib.redirect_stdout(sys.stderr):  # stdout is the JSON
             commit_change(view, sorted({by_ref[x["ref"]].module for x in picks}), [by_ref[x["ref"]].rel for x in picks],
                           "docs(prompts): held for the laptop builder: " + ", ".join(x["ref"] for x in picks), False)
@@ -7184,6 +7198,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     pk = sub.add_parser("conduct-pick", help="CC115: with builder_host laptop, hold the next N prompts for the laptop "
                                              '(prints {"picks": [{ref, path, title}]})')
     pk.add_argument("--slots", type=int, required=True, help="how many (1-8): the laptop's free slots")
+    pk.add_argument("--dry-run", action="store_true", help="CC116: print the picks, hold nothing")
     adp = sub.add_parser("adopt", help="CC65: hand a hand session whose terminal is gone to the conductor "
                                        "(claude --bg --resume; its asks reach the Approval Desk)")
     adp.add_argument("sid", help="the session id or a prefix of it (4+ characters)")

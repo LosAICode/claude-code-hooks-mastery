@@ -165,9 +165,9 @@ def classify(tokens: list[str]) -> tuple:
     if head == "outbox-take" and rest in ([], ["--resend"]):
         return ("outbox", bool(rest))
     if head == "conduct-pick":
-        if len(rest) == 2 and rest[0] == "--slots" and rest[1] in PICK_SLOTS:
-            return ("pick", rest[1])
-        raise Refused(f"conduct-pick {' '.join(rest)[:80]}: only conduct-pick --slots <1-8>")
+        if len(rest) in (2, 3) and rest[0] == "--slots" and rest[1] in PICK_SLOTS and rest[2:] in ([], ["--dry-run"]):
+            return ("pick", rest[1], bool(rest[2:]))  # CC116: --dry-run holds nothing
+        raise Refused(f"conduct-pick {' '.join(rest)[:80]}: only conduct-pick --slots <1-8> [--dry-run]")
     if head == "memory-pull":  # CC118
         import memory_store
 
@@ -390,7 +390,7 @@ def main(argv: list[str]) -> int:
         if what[0] == "outbox":
             return outbox_take(what[1])
         if what[0] == "pick":
-            return forward(None, ["conduct-pick", "--slots", what[1]])
+            return forward(None, ["conduct-pick", "--slots", what[1], *(["--dry-run"] if what[2] else [])])
         if what[0] == "upload":
             return upload(what[1], what[2])
         if what[0] == "input":
