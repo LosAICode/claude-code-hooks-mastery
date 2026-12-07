@@ -835,6 +835,10 @@ def grouped(rows: list[tuple[str, str, str]], min_group: int = 3) -> list[str]:
     return out
 
 
+WAITING_HEAD = ("Waiting on the owner ({n}) → running, its session quiet on an open ask: it resumes on the answer; "
+                "do not release the claim")
+
+
 def work(s: dict[str, Any], w: int | None = None) -> list[str]:
     """CC39 Do 8: ``command_center.py work`` (``/cc work``): the session work the landing only counts. Each section
     says its hint once; repeated rows are grouped."""
@@ -860,6 +864,10 @@ def work(s: dict[str, Any], w: int | None = None) -> list[str]:
                     "".join(f" · {work_text(x)}" for x in f.get("work") or [])
             block.append(f"  {ref} · {fit(r['prompt'].title or r['prompt'].name, 40)} · {what}")
         blocks.append(block)
+    if q.get("waiting"):  # CC122
+        blocks.append([WAITING_HEAD.format(n=len(q["waiting"]))]
+                      + [f"  {CC.ref_of(r['prompt'])} · {fit(r['prompt'].title or r['prompt'].name, 40)} · "
+                         f"{r['wait']['text']}" for r in q["waiting"]])
     if q["next"]:
         blocks.append([f"Next up ({q['counts']['startable']} startable) → run <path> to start; `next` says why the rest wait"]
                       + [f"  {r['module']}/{r['prompt'].id or r['prompt'].name} · {fit(r['prompt'].title or r['prompt'].name, 50)}"
@@ -915,6 +923,9 @@ def work_queue_lines(s: dict[str, Any], mod_w: int, ref_w: int, width_: int = WI
                       + [x for r in q["stalled"]
                          for x in ("  " + _row(r["module"], r["prompt"], stalled_tail(r), mod_w),
                                    f"         → {stalled_action_text(CC.ref_of(r['prompt']), r['facts'])}")])
+    if q.get("waiting"):  # CC122
+        blocks.append(["  " + WAITING_HEAD.format(n=len(q["waiting"]))]
+                      + ["  " + _row(r["module"], r["prompt"], r["wait"]["text"], mod_w) for r in q["waiting"]])
     if q["top"]:
         blocks.append([f"  Top 5 of {q['top_total']} open prompts (`/cc-top` for more)"]
                       + ["  " + top_line(r, ref_w, width_) for r in q["top"]])
@@ -988,6 +999,7 @@ def json_data(view: Any, s: dict[str, Any], with_prompts: bool = False) -> dict[
         "running": [{**brief(p), "session": r["sid8"] if r else None, "state": r["state"] if r else None,
                      "age_s": r["age_s"] if r else None} for m in mods for p, r in m["running"]],
         "stalled": [brief(p) for m in mods for p in m["stalled"]],
+        "waiting": [{**brief(p), "waits": w} for m in mods for p, w in m["waiting"]],  # CC122
         "blocked": [{**brief(p), "needs_owner": CC.meta_str(p, "needs_owner")} for m in mods for p in m["blocked"]],
         "sessions": s["sessions"],
         "parked": [{**brief(r["prompt"]), "tip": r["tip"], "age_s": r["age_s"]} for r in s["work_queue"]["parked"]],
@@ -1134,6 +1146,11 @@ def render_html(view: Any, s: dict[str, Any]) -> str:
                          f"<tr><td>{_h_prompt(r['prompt'], r['module'])}<br><span class=muted>{e(stalled_tail(r))}</span>"
                          f"<code class=act>{e(stalled_action_text(CC.ref_of(r['prompt']), r['facts']))}</code></td></tr>"
                          for r in q["stalled"]]))
+    if q.get("waiting"):  # CC122
+        parts.append(f"<h3>Waiting on the owner ({len(q['waiting'])})</h3><p class=muted>its session resumes on the "
+                     "owner's answer: do not release the claim</p>" + _h_table([
+                         f"<tr><td>{_h_prompt(r['prompt'], r['module'])}<br><span class=muted>{e(r['wait']['text'])}"
+                         "</span></td></tr>" for r in q["waiting"]]))
     if q["top"]:
         parts.append(f"<h3>Top 5 of {q['top_total']} open prompts</h3>" + _h_table([
             f"<tr><td class=muted>{r['rank']}</td><td>{e(r['module'])} <b>{e(r['id'] or r['name'])}</b> "

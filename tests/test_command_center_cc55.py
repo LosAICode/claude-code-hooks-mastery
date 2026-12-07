@@ -305,3 +305,111 @@ def test_a_landing_with_uncommitted_work_is_not_run_next(tree, capsys, tmp_path)
 ])
 def test_late_marks_landing_after_3_days_and_waits_deploy_after_1(stage, age_h, late):
     assert pp.is_late(stage, age_h * 3600) is late
+
+
+# --- CC122: a running prompt whose session waits on an owner ask is not stalled ------------------------------------
+
+HOLDER = "490c7739-aaaa-bbbb-cccc-000000000001"
+RESUMED = "5e5e5e5e-0000-0000-0000-000000000002"
+
+
+def waiting(tree, ident="W", holder=HOLDER):
+    from test_command_center_cc18 import add
+
+    return add(tree, "Zeta", ident, "running", session_id=holder)
+
+
+def conductor(ref, **entry):
+    import prompt_conduct as pcd
+
+    st = pcd.load_state()
+    st["sessions"][ref] = {"ref": ref, "stage": "plan", "launched_at": 0, "stage_at": 0, "retired": [], **entry}
+    pcd.save_state(st)
+
+
+def test_running_prompt_with_open_plan_ask_is_not_skip(tree, capsys):
+    """Live 12-06 (LS20261206): comms/27's session waited on its plan ask; the sweep said "set comms/27 pending"."""
+    import prompt_asks as pa
+
+    waiting(tree)
+    ask = pa.add("zeta/W", HOLDER, "plan", file="/plans/w.md")
+    r = row_of(salvage_json(capsys), "zeta/W")
+    assert r["outcome"] == "needs owner"
+    assert ask["id"] in r["next"] and "490c7739" in r["next"] and "pending" not in r["next"]
+
+
+def test_running_prompt_with_no_ask_stays_skip(tree, capsys):
+    waiting(tree)
+    r = row_of(salvage_json(capsys), "zeta/W")
+    assert r["outcome"] == "skip" and "set zeta/W pending" in r["next"]
+
+
+def test_an_ask_from_another_session_does_not_count(tree, capsys):
+    import prompt_asks as pa
+
+    waiting(tree)
+    pa.add("zeta/W", "someone0-0000-0000-0000-000000000009", "plan")
+    assert row_of(salvage_json(capsys), "zeta/W")["outcome"] == "skip"
+
+
+def test_an_answered_ask_with_no_conductor_entry_stays_stalled(tree, capsys):
+    import prompt_asks as pa
+
+    waiting(tree)
+    ask = pa.add("zeta/W", HOLDER, "plan")
+    pa.answer(ask["id"], "go", "approve")
+    assert row_of(salvage_json(capsys), "zeta/W")["outcome"] == "skip"
+
+
+def test_conductor_waiting_owner_under_a_resumed_sid(tree, capsys):
+    import prompt_asks as pa
+
+    waiting(tree)
+    conductor("zeta/W", sid=RESUMED, retired=[HOLDER], state="waiting_owner")
+    ask = pa.add("zeta/W", RESUMED, "question", text="which one?")
+    r = row_of(salvage_json(capsys), "zeta/W")
+    assert r["outcome"] == "needs owner" and ask["id"] in r["next"]
+
+
+def test_conductor_queued_with_no_open_ask_waits(tree, capsys):
+    waiting(tree)
+    conductor("zeta/W", sid=HOLDER, state="queued")
+    r = row_of(salvage_json(capsys), "zeta/W")
+    assert r["outcome"] == "needs owner" and "conductor session 490c7739" in r["next"]
+
+
+def test_a_parked_conductor_entry_stays_stalled(tree, capsys):
+    import prompt_asks as pa
+
+    waiting(tree)
+    conductor("zeta/W", sid=HOLDER, state="parked")
+    pa.add("zeta/W", HOLDER, "plan")  # a desk Stop answers its asks; a stray open one still leaves it parked
+    assert row_of(salvage_json(capsys), "zeta/W")["outcome"] == "skip"
+
+
+def test_land_sweep_and_work_name_the_ask_and_never_say_pending(tree, gh, capsys):
+    import prompt_asks as pa
+    from test_command_center_cc18 import out_of
+
+    waiting(tree)
+    ask = pa.add("zeta/W", HOLDER, "plan")
+    body = out_of(capsys, "land-sweep", "--date", "2026-10-30", "--dry-run").split("## The landings", 1)[1]
+    body = body.split("\n## Do\n", 1)[0]
+    assert "**zeta/W**" in body and "**needs owner**" in body
+    assert ask["id"] in body and "set zeta/W pending" not in body
+    wq = cc.view_sections(view())["work_queue"]
+    assert "zeta/W" not in [cc.ref_of(s["prompt"]) for s in wq["stalled"]]
+    assert [(cc.ref_of(w["prompt"]), w["wait"]["ask_id"]) for w in wq["waiting"]] == [("zeta/W", ask["id"])]
+    out = out_of(capsys, "work")
+    assert "Waiting on the owner (1)" in out and ask["id"] in out
+
+
+def test_a_waiting_prompt_is_no_stale_claim(tree):
+    """/verify 12-07: tidy's STALE CLAIM line ("claim … --force" takes it over) is the same hazard as "set pending"."""
+    import prompt_asks as pa
+    from test_command_center_cc18 import add
+
+    for ident in "WV":  # V is the control: same holder, no ask on it
+        add(tree, "Zeta", ident, "running", session_id=HOLDER, updated=OLD)
+    pa.add("zeta/W", HOLDER, "plan")
+    assert [c["ref"] for c in cc.stale_claims(view(), edits=False)] == ["zeta/V"]

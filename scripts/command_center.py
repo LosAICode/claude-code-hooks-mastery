@@ -150,6 +150,10 @@ class View:
         self._memo: dict[str, Any] = {}
         self.runs = pc.join(self.prompts, self.sessions, cfg, now, alive=self.alive)
         self.modules = pc.progress(self.prompts, self.runs, (self.spec or {}).get("project_order"))  # CC48
+        waits = owner_waits(self)  # CC122: a stalled prompt whose session waits on the owner is not stalled
+        for m in self.modules:
+            m["waiting"] = [(p, waits[p.rel]) for p in m["stalled"] if p.rel in waits]
+            m["stalled"] = [p for p in m["stalled"] if p.rel not in waits]
 
     # CC43 Do 3: each store is read once per view, on first use
     def _once(self, key: str, load: Callable[[], Any]) -> Any:
@@ -316,6 +320,48 @@ def _since(p: pc.Prompt) -> float | None:
         except OSError:
             pass
     return since
+
+
+WAITING_STATES = ("waiting_owner", "queued")  # CC122: the conductor's "asked the owner" and "answered, resumes"
+
+
+def owner_waits(view: View) -> dict[str, dict[str, Any]]:
+    """CC122 (live 12-06: comms/27, AFF2): a ``running`` prompt reads ``stalled`` once its session has no process, but
+    a background session that filed an ask and ended its turn is waiting on the owner, not gone. {rel: {ask_id, kind,
+    sid8, text}} for each stalled prompt whose holder (or the conductor's resumed copy of it) has an open ask on it, or
+    whose conductor entry waits (``waiting_owner``) or is answered and queued to resume. A ``parked`` entry stays
+    stalled. Reads the stores only when some prompt is stalled."""
+
+    def load() -> dict[str, dict[str, Any]]:
+        stalled = [p for p in view.prompts if p.meta.get("session_id") and view.status_of(p) == "stalled"]
+        if not stalled:
+            return {}
+        import prompt_asks as pa
+        import prompt_conduct as pcd
+
+        asks, sessions = pa.open_asks(), pcd.load_state()["sessions"]
+        out: dict[str, dict[str, Any]] = {}
+        for p in stalled:
+            ref, holder = ref_of(p), str(p.meta["session_id"])
+            e = sessions.get(ref) or {}
+            ids = {str(s) for s in [e.get("sid"), *(e.get("retired") or [])] if s}
+            if holder not in ids:
+                e, ids = {}, set()
+            if e.get("state") == "parked":
+                continue
+            ids.add(holder)
+            ask = next((a for a in asks if a.get("prompt") == ref and str(a.get("session_id") or "") in ids), None)
+            if ask:
+                sid8 = pcd.short_id(str(ask["session_id"]))
+                out[p.rel] = {"ask_id": ask["id"], "kind": ask.get("kind") or "", "sid8": sid8,
+                              "text": f"waits on the owner: {ask.get('kind') or ''} ask {ask['id']} (session {sid8})"}
+            elif e.get("state") in WAITING_STATES:
+                sid8 = pcd.short_id(str(e.get("sid") or holder))
+                out[p.rel] = {"ask_id": None, "kind": e["state"], "sid8": sid8,
+                              "text": f"its conductor session {sid8} waits on the owner"}
+        return out
+
+    return view._once("owner_waits", load)
 
 
 def ref_of(p: pc.Prompt) -> str:
@@ -775,11 +821,11 @@ def stale_claims(view: View, edits: bool = True) -> list[dict[str, Any]]:
     by_sid = {str(s["session_id"]): s for s in view.sessions}
     repos = {os.path.normpath(str(view.spec["repo"]))} | {os.path.normpath(str(r["path"]))
                                                            for r in view.spec.get("repos") or [] if r.get("path")}
-    out = []
+    out, waits = [], owner_waits(view)
     for p in view.prompts:
         sid = str(p.meta.get("session_id") or "")
-        if str(p.meta.get("status") or p.status) != "running" or not sid or sid in view.live:
-            continue
+        if str(p.meta.get("status") or p.status) != "running" or not sid or sid in view.live or p.rel in waits:
+            continue  # CC122: one waiting on the owner is no stale claim to take over
         s = by_sid.get(sid)
         seen = pc._parse_iso((s or {}).get("last_seen")) or pc._parse_iso(p.meta.get("updated"))
         if seen is None or view.now - seen <= STALE_CLAIM_S:
@@ -871,7 +917,9 @@ def view_sections(view: View) -> dict[str, Any]:
         "sessions": rows,
         "session_counts": counts,
         "work_queue": {
-            "counts": queue, "stalled": stalled, "top": top["top"][:5], "top_all": top["top"], "top_total": top["total"],
+            "counts": queue, "stalled": stalled,
+            "waiting": [{"module": m["module"], "prompt": p, "wait": w} for m in mods for p, w in m["waiting"]],  # CC122
+            "top": top["top"][:5], "top_all": top["top"], "top_total": top["total"],
             "next": [{"module": m["module"], "prompt": m["next"], **dict(zip(("ask", "ask_kind"), ask_of(m["next"])))}
                      for m, _ in nxt],
             "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
@@ -1464,6 +1512,9 @@ def render_module_table(view: View, m: dict[str, Any]) -> str:
         if status in ("running", "stalled"):
             who = live[0]["sid8"] if live else str(p.meta.get("session_id") or (runs[0]["sid8"] if runs else ""))[:8]
             st += f" ({who})" if who else ""
+        wait = owner_waits(view).get(p.rel) if status == "stalled" else None
+        if wait:  # CC122
+            st += f" · waits on owner ({wait['ask_id'] or wait['kind']})"
         st += progress_tail(p).replace("  ", " ")
         commit = commit_cell(p)
         cells = [p.order or "", f"`{p.name}`", st, meta_str(p, "needs_owner"), f"`{commit}`" if commit else "",
@@ -1503,7 +1554,8 @@ def render_board(view: View) -> str:
         pct = int(round(100 * m["finished"] / m["total"])) if m["total"] else 0
         cells_bar = "█" * (pct // 20) + "░" * (5 - pct // 20)  # CC39: not the imported ``bar``
         running = ", ".join(f"{r['sid8']} {p.id or p.name}" if r else (p.id or p.name) for p, r in m["running"])
-        stalled = ", ".join(f"⚠ {p.id or p.name}" for p in m["stalled"])
+        stalled = ", ".join([f"⚠ {p.id or p.name}" for p in m["stalled"]]
+                            + [f"⏳ {p.id or p.name}" for p, _w in m["waiting"]])  # CC122: waits on the owner
         blocked = ", ".join(p.id or p.name for p in m["blocked"])
         cells = [name, f"{m['finished']}/{m['total']}", f"{cells_bar} {pct}%", " · ".join(x for x in (running, stalled) if x),
                  str(m["counts"].get("pending", 0)) + (f" (next {m['next'].id})" if m["next"] and m["next"].id else ""), blocked]
@@ -6736,6 +6788,8 @@ def salvage_rows(view: View, module: str | None = None) -> list[dict[str, Any]]:
 
     stalled = [(p, "running") for m in view.modules for p in m["stalled"]]
     stalled += [(p, "on-branch") for _mod, p, _tip, _age in stale_branches(view)]
+    stalled += [(p, "running") for m in view.modules for p, _w in m["waiting"]]  # CC122
+    waits = owner_waits(view)
     rows, seen = [], set()
     for p, kind in stalled:
         if not wanted(p):
@@ -6765,6 +6819,10 @@ def salvage_rows(view: View, module: str | None = None) -> list[dict[str, Any]]:
                "age_days": None if since is None else int((view.now - since) // 86400),
                "size": sum(known) if known else None}
         row["next"] = ps.next_step(row)
+        wait = waits.get(p.rel) if kind == "running" else None
+        if wait:  # CC122: its session resumes on the owner's answer; releasing the claim would start a second one
+            row.update(outcome="needs owner", waits=wait,
+                       next=f"{wait['text']}: its session resumes on the answer; do not release the claim")
         rows.append(row)
     by_rel = {p.rel: p for p in view.prompts}
     groups, _total = parked_disk(rep)
