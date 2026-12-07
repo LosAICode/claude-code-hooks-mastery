@@ -2244,14 +2244,19 @@ instead of the server's. Every 2 minutes (CC114's timer) it runs five steps in t
    tick's own callbacks: an answer is written to the local ask (decide resumes its session in step 3), a stop runs
    `desk_stop` (one `claude stop`, the entry parked, the prompt's asks closed), a message lands in the local inbox, a
    Start resumes a prompt parked here, an Adopt queues it. An inbox line from the server lands in the local inbox.
-   Each press's result `{id, ok, text, applied_at}` waits in `<tracker>/laptop-conduct.json` until a snapshot
-   carrying it is accepted, then it shows on the desk under that press.
+   Each press's result `{id, ok, text, applied_at}` is kept in `<tracker>/laptop-conduct.json` and sent with every
+   snapshot for an hour (the desk shows the newest snapshot's results only). The status is saved after each item; a
+   take whose items did not all run (reply lost, tick killed) is fetched again with `outbox-take --resend` before the
+   next plain take, and an item already applied (by press id, else a hash) is skipped. A press that raises is a
+   failed result, never a stopped tick.
 3. **starts:** `decide`/`apply` as on the server, with no local candidates: new starts come only from
    `conduct-pick --slots <free local slots>`, each launched with the laptop's own copy of the prompt. With
-   `builder_host` = server the pick is refused: `builder_host is server: no picks`. A pick whose launch fails gives
-   its hold back (`cc claim <ref> --release` on the server). The conductor's re-claim of a resumed copy (`do: claim`)
-   is sent as `cc --session <sid> claim <ref>` after a heartbeat (CC111). A claim through the gateway may take a
-   laptop-held prompt (the hold is for it); a server session is still refused. The week's pace is the server's: it is
+   `builder_host` = server the pick is refused: `builder_host is server: no picks`. A pick whose launch fails, that
+   a killed tick never launched, or that the laptop's conductor already has (parked, say: not started again) gives
+   its hold back (`cc claim <ref> --release` on the server, retried each tick while the server cannot be reached).
+   Every SSH call counts as unreachable after 120 s. The conductor's re-claim of a resumed copy (`do: claim`)
+   is sent as `cc --session <sid> claim <ref>` after a heartbeat (CC111). A claim through the gateway by a session of the
+   newest laptop heartbeat may take a laptop-held prompt (the hold is for it); a server session is still refused. The week's pace is the server's: it is
    checked in `conduct-pick`, not here.
 4. **freed:** CC97's free in auto mode, on the laptop's own limits: tracker config `host.conduct.cap` (default 2) and
    `host.conduct.mem_floor_gb` (default 2.5; CC114 sets both).
@@ -2263,7 +2268,7 @@ instead of the server's. Every 2 minutes (CC114's timer) it runs five steps in t
   offline).
 - **`conduct --dry-run`:** each step's plan. No sync, no `outbox-take` (it renames on the server), no snapshot; the
   pick is `conduct-pick --dry-run`, which prints the picks and holds nothing.
-- The queue and the builder host are the server's: `conduct add|remove|close|adopt|builder-host` and `--queue` exit 4
-  on a laptop. `conduct on|off`, `auto-approve` and `auto-start` change the laptop's own config.
+- The queue and the builder host are the server's: `conduct add|remove|close|builder-host` and `--queue` exit 4 on a
+  laptop. `conduct on|off`, `auto-approve`, `auto-start` and `adopt` act on the laptop's own config and conductor.
 
 Tests: `tests/test_laptop_conduct_cc116.py`.

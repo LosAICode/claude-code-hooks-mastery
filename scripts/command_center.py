@@ -2428,7 +2428,9 @@ def cmd_claim(view: View, args: argparse.Namespace) -> int:
     # head read as pending, so `claim --session` could take it from its live session)
     # CC116: a laptop session's claim (through the gateway) takes a laptop-held prompt, the one the hold is for (a
     # conduct-pick, or the owner's hand hold); the hold goes, its branch stays. A server session stays refused.
-    pick = getattr(args, "host", None) == "laptop" and bool(pc.laptop_hold(p.meta))
+    pick = (getattr(args, "host", None) == "laptop" and bool(pc.laptop_hold(p.meta))
+            and sid in {str(s.get("sid")) for s in (pc.laptop_heartbeat() or {}).get("sessions") or []
+                        if isinstance(s, dict)})  # a session the laptop reported as its own, never a server one
     why_not = None if pick else holder_refusal(view, p, args, me=sid)
     if why_not:
         print(why_not, file=sys.stderr)
@@ -4453,10 +4455,10 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         return 0
     try:
         laptop = host_role.host_role() == "laptop"
-    except ValueError as e:
-        print(f"host: {e}", file=sys.stderr)
-        return 2
-    if laptop:  # CC116: the laptop's tick (sync, the desk's presses, the server's picks, free, snapshot)
+    except ValueError:
+        laptop = False  # a bad marker leaves the server's tick as it was (cc doctor FAILs the marker)
+    if laptop and args.switch != "adopt":  # CC116: the laptop's tick (sync, presses, the server's picks, free,
+        # snapshot); an adopt is the laptop's own conductor's, as on the server
         import laptop_conduct
 
         return laptop_conduct.main(sys.modules[__name__], view, args)

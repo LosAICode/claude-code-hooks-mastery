@@ -35,16 +35,19 @@ def server_ssh(cfg: dict[str, Any]) -> str:
 
 
 def ssh(cfg: dict[str, Any], words: list[str], data: bytes | None = None,
-        capture: bool = False) -> subprocess.CompletedProcess:
+        capture: bool = False, timeout: float | None = None) -> subprocess.CompletedProcess:
+    """``timeout`` (CC116): a call that runs longer counts as unreachable (the conductor tick holds its lock)."""
     cmd = [*shlex.split(os.environ.get("CC_SSH_BIN") or "ssh"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
            server_ssh(cfg), shlex.join(words)]
     sys.stdout.flush()
     sys.stderr.flush()
     try:
         r = subprocess.run(cmd, input=data, stdin=None if data is not None else subprocess.DEVNULL,
-                           capture_output=capture)
+                           capture_output=capture, timeout=timeout)
     except OSError as e:
         raise Unreachable(str(e)) from None
+    except subprocess.TimeoutExpired:
+        raise Unreachable(f"no answer in {timeout:.0f} s") from None
     if r.returncode == SSH_DOWN:
         if capture and r.stderr:
             sys.stderr.write(r.stderr.decode("utf-8", "replace"))

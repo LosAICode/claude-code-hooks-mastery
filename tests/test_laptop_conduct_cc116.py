@@ -156,6 +156,38 @@ def test_a_pick_that_fails_to_launch_gives_its_hold_back(lap, fakebin, tmp_path,
     assert run("conduct") == 1
     assert f"cc claim {REF} --release" in calls(lap)
     assert conductor_state(tmp_path)["sessions"] == {}
+    assert lc.load_status()["release"] == []
+
+
+def test_a_pick_a_dead_tick_never_launched_is_released_when_the_server_answers(lap, tmp_path, capsys):
+    lc.save_status({"launching": [REF]})  # picked, then the tick died before the launch was saved
+    (lap / "down").write_text("")
+    (lap / "laptop_sync.rc").write_text("3")
+    assert run("conduct") == 0
+    assert lc.load_status()["release"] == [REF]  # kept while the server cannot be asked
+    (lap / "down").unlink()
+    (lap / "laptop_sync.rc").unlink()
+    assert run("conduct") == 0
+    assert f"cc claim {REF} --release" in calls(lap) and lc.load_status()["release"] == []
+
+
+def test_a_pick_the_laptop_already_has_is_not_started_again(lap, cbox, tmp_path, capsys):
+    pcd.save_state({"sessions": {REF: entry(REF, SID, state="parked", at=T - 600)}})
+    reply(lap, "conduct-pick", picks(REF))
+    assert run("conduct") == 0
+    assert argv_lines(tmp_path) == []
+    assert conductor_state(tmp_path)["sessions"][REF]["state"] == "parked"
+    assert f"cc claim {REF} --release" in calls(lap)
+    assert "already here" in capsys.readouterr().out
+
+
+def test_an_ssh_call_that_hangs_counts_as_unreachable(tmp_path, monkeypatch):
+    import cc_proxy
+
+    (tmp_path / "hang.py").write_text("import time\ntime.sleep(30)\n")
+    monkeypatch.setenv("CC_SSH_BIN", f"{sys.executable} {tmp_path / 'hang.py'}")
+    with pytest.raises(cc_proxy.Unreachable, match="no answer"):
+        cc_proxy.ssh({}, ["outbox-take"], capture=True, timeout=1)
 
 
 # --- routed presses -------------------------------------------------------------------------------------------------
@@ -172,7 +204,35 @@ def test_a_routed_answer_resumes_the_right_session_and_its_result_ships(lap, cbo
     (res,) = shipped(lap)["results"]
     assert (res["id"], res["ok"]) == ("p1", True)
     reply(lap, "outbox-take", json.dumps({"items": []}))
-    assert run("conduct") == 0 and shipped(lap)["results"] == []  # shipped once, then cleared
+    assert run("conduct") == 0  # the server shows the newest snapshot's results only: sent again, once
+    assert [r["id"] for r in shipped(lap)["results"]] == ["p1"]
+    assert lc.keep_results(lc.load_status()["results"], T + lc.RESULTS_KEEP_S) == []  # an hour later it is gone
+
+
+def test_an_unfinished_take_is_resent_and_nothing_runs_twice(lap, cbox, tmp_path, capsys):
+    import prompt_inbox as pin
+
+    waiting_session(cbox, tmp_path)
+    lc.save_status({"taking": True, "applied": ["id:p1"]})  # the last tick died after p1
+    reply(lap, "outbox-take", json.dumps({"items": [
+        {"v": 1, "id": "p1", "kind": "stop", "sid": SID, "at": NOW},
+        {"v": 1, "id": "p2", "kind": "message", "sid": SID, "text": "hello", "at": NOW}]}))
+    assert run("conduct") == 0
+    assert calls(lap)[2:4] == ["outbox-take --resend", "outbox-take"]
+    assert [x for x in argv_lines(tmp_path) if x.startswith("stop")] == []  # p1 is not run again
+    assert len(pin.load(SID)) == 1  # p2 once, though both takes returned it
+    assert [r["id"] for r in shipped(lap)["results"]] == ["p2"]
+    assert lc.load_status()["taking"] is False
+
+
+def test_a_press_that_raises_does_not_stop_the_tick(lap, cbox, tmp_path, monkeypatch, capsys):
+    waiting_session(cbox, tmp_path)
+    monkeypatch.setattr(cc, "desk_message", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    reply(lap, "outbox-take", json.dumps({"items": [{"v": 1, "id": "m1", "kind": "message", "sid": SID,
+                                                     "text": "x", "at": NOW}]}))
+    assert run("conduct") == 0
+    (res,) = shipped(lap)["results"]
+    assert res["ok"] is False and "OSError" in res["text"]
 
 
 def test_a_routed_stop_stops_the_session_and_closes_its_asks(lap, cbox, tmp_path, capsys):
@@ -288,6 +348,10 @@ def test_a_gateway_claim_takes_a_laptop_held_prompt(cbox, tmp_path, monkeypatch)
     path = cbox / "docs/Prompts/ops/Ops-CC99-X.md"
     assert run("claim", REF, "--session", SID) == 2  # a server session: still refused
     monkeypatch.setenv("CC_REMOTE_GATEWAY", "1")
+    assert run("--host", "laptop", "claim", REF, "--session", SID) == 2  # not in the laptop's heartbeat
+    hb = tmp_path / "tracker" / "hosts" / "laptop.json"
+    hb.parent.mkdir(parents=True, exist_ok=True)
+    hb.write_text(json.dumps({"received_at": NOW, "sessions": [{"sid": SID}]}))
     assert run("--host", "laptop", "claim", REF, "--session", SID) == 0
     text = path.read_text()
     assert "status: running" in text and f"session_id: {SID}" in text and "holder: laptop" not in text

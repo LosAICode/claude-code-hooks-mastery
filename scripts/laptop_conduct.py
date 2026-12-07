@@ -16,6 +16,7 @@ instead of the server's tick, every 2 minutes, in five steps:
 which holds nothing. The queue and the builder host are the server's: those switches refuse here."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -34,7 +35,10 @@ UNREACHABLE_RC = 3
 DEFAULT_CAP, DEFAULT_FLOOR = 2, 2.5
 SNAP_BUDGET = 240 * 1024  # under cc_remote.SNAPSHOT_MAX (256 KiB)
 RESULTS_MAX = 100
-SERVER_SWITCHES = ("add", "remove", "close", "adopt", "builder-host")
+RESULTS_KEEP_S = 3600  # the server shows the newest snapshot's results only: each is sent for an hour
+APPLIED_MAX = 200  # keys of the outbox items applied, so a resent take applies none twice
+SSH_TIMEOUT = 120
+SERVER_SWITCHES = ("add", "remove", "close", "builder-host")
 
 
 def _iso(t: float) -> str:
@@ -130,32 +134,83 @@ def press(cc: Any, view: Any, c: dict[str, Any], inp: dict[str, Any], got: dict[
                            lambda i, t, k: pa.answer(i, t, k, now=view.now), lambda: None, queue_op,
                            stop=lambda sid: cc.desk_stop(view, c, inp["agents"], sid, run),
                            message=lambda sid, t: cc.desk_message(view, inp["agents"], sid, t), adopt=adopt)
-    except (KeyError, TypeError, ValueError, LookupError) as e:
+    except Exception as e:  # noqa: BLE001 - as the server's take_in: one press never stops the tick
         return False, f"{kind}: not applied ({type(e).__name__})"
 
 
+def item_key(got: Any) -> str:
+    """An outbox item's key: its press id, else a hash of it (an inbox line has no id)."""
+    if isinstance(got, dict) and got.get("id"):
+        return "id:" + str(got["id"])[:80]
+    return "sha:" + hashlib.sha1(json.dumps(got, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def keep_results(rows: list[Any], now: float) -> list[dict[str, Any]]:
+    """The results of the last ``RESULTS_KEEP_S``, one per press id (the newest)."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("id")):
+            continue
+        try:
+            at = datetime.fromisoformat(str(r.get("applied_at"))).timestamp()
+        except ValueError:
+            continue
+        if now - at < RESULTS_KEEP_S:
+            out.pop(str(r["id"]), None)
+            out[str(r["id"])] = r
+    return list(out.values())[-RESULTS_MAX:]
+
+
 def take_items(cc: Any, view: Any, c: dict[str, Any], inp: dict[str, Any], items: list[Any],
-               run: Callable[[list[str], dict[str, str]], tuple[int, str]]) -> tuple[list[dict[str, Any]], int]:
-    """Apply the outbox's items in order: (results for the presses that carry an id, inbox lines delivered)."""
+               run: Callable[[list[str], dict[str, str]], tuple[int, str]],
+               status: dict[str, Any]) -> tuple[int, int, int]:
+    """Apply the outbox's items in order, each once (``status["applied"]``: a resent take skips what ran). A press's
+    result goes into ``status["results"]``; the status is saved after each item, so a tick that dies mid-way loses
+    none. (presses applied, inbox lines delivered, items skipped)."""
     import desk_bridge
     import prompt_inbox as pin
 
-    results, inbox = [], 0
+    applied = [str(k) for k in status.get("applied") or []]
+    n = inbox = skipped = 0
     for got in items:
-        if not isinstance(got, dict):
+        key = item_key(got)
+        if key in applied or not isinstance(got, dict):
+            skipped += 1
             continue
         if got.get("kind") == "inbox":
             sid = str(got.get("sid") or "")
-            if desk_bridge.SID.fullmatch(sid):
-                pin.send(sid, str(got.get("inbox_kind") or "note")[:40], str(got.get("text") or ""),
-                         ref=str(got["ref"]) if got.get("ref") else None, frm="server", now=view.now)
-                inbox += 1
-            continue
-        ok, text = press(cc, view, c, inp, got, run)
-        if got.get("id"):
-            results.append({"id": str(got["id"])[:80], "ok": bool(ok), "text": str(text)[:300],
-                            "applied_at": _iso(view.now)})
-    return results, inbox
+            try:
+                if desk_bridge.SID.fullmatch(sid):
+                    pin.send(sid, str(got.get("inbox_kind") or "note")[:40], str(got.get("text") or ""),
+                             ref=str(got["ref"]) if got.get("ref") else None, frm="server", now=view.now)
+                    inbox += 1
+            except Exception:  # noqa: BLE001 - one line never stops the tick
+                skipped += 1
+        else:
+            ok, text = press(cc, view, c, inp, got, run)
+            n += 1
+            if got.get("id"):
+                status["results"] = keep_results([*(status.get("results") or []), {
+                    "id": str(got["id"])[:80], "ok": bool(ok), "text": str(text)[:300],
+                    "applied_at": _iso(view.now)}], view.now)
+        applied = [*applied, key][-APPLIED_MAX:]
+        status["applied"] = applied
+        save_status(status)
+    return n, inbox, skipped
+
+
+def release_holds(status: dict[str, Any], ssh: Callable[[list[str]], Any], errors: list[str]) -> None:
+    """Give back the laptop holds of picks that never launched (``status["release"]``); one the server cannot be
+    asked about now is kept for the next tick."""
+    left = []
+    for ref in dict.fromkeys(str(r) for r in status.get("release") or []):
+        r = ssh(["cc", "claim", ref, "--release"])
+        if r is None:
+            left.append(ref)
+        elif r.returncode != 0:
+            errors.append(f"{ref}: laptop hold not released (exit {r.returncode}): `cc claim {ref} --release` on "
+                          "the server")
+    status["release"] = left
 
 
 def add_launch(cc: Any, view: Any, c: dict[str, Any], out: dict[str, Any], pick: dict[str, Any]) -> str:
@@ -248,6 +303,14 @@ def build_snapshot(cc: Any, view: Any, inp: dict[str, Any], out: dict[str, Any],
             "usage": usage, "results": results}
 
 
+def _drop_oldest(rows: list[dict[str, Any]], when: str) -> list[dict[str, Any]]:
+    """``rows`` without its older half (by ``when``), in their own order."""
+    if len(rows) <= 1:
+        return []
+    gone = set(sorted(range(len(rows)), key=lambda i: str(rows[i].get(when) or ""))[:len(rows) // 2])
+    return [r for i, r in enumerate(rows) if i not in gone]
+
+
 def encode(snap: dict[str, Any]) -> bytes:
     """The snapshot as JSON within ``SNAP_BUDGET``: plan texts go first (oldest first), then the oldest rows."""
     data = json.dumps(snap, default=str).encode()
@@ -257,8 +320,8 @@ def encode(snap: dict[str, Any]) -> bytes:
         a["plan_text"] = ""
         data = json.dumps(snap, default=str).encode()
     while len(data) > SNAP_BUDGET and (snap["sessions"] or snap["working"]):
-        for k in ("sessions", "working"):
-            snap[k] = snap[k][len(snap[k]) // 2:] if len(snap[k]) > 1 else []
+        snap["sessions"] = _drop_oldest(snap["sessions"], "last_seen")
+        snap["working"] = _drop_oldest(snap["working"], "since")
         data = json.dumps(snap, default=str).encode()
     return data
 
@@ -301,7 +364,7 @@ def tick(cc: Any, view: Any, args: Any) -> int:
         if not reachable:
             return None
         try:
-            return cc_proxy.ssh(cfg, words, data, capture=True)
+            return cc_proxy.ssh(cfg, words, data, capture=True, timeout=SSH_TIMEOUT)
         except cc_proxy.Unreachable:
             reachable = False
             return None
@@ -345,30 +408,53 @@ def tick(cc: Any, view: Any, args: Any) -> int:
         inp["candidates"] = []  # never picked here: conduct-pick only
         inp["pace"] = 0.0  # the week's pace is the account's: conduct-pick checks it on the server
         # 2. the desk's presses
-        results = [r for r in status.get("results") or [] if isinstance(r, dict)][-RESULTS_MAX:]
+        status["results"] = keep_results(status.get("results") or [], view.now)
         if dry:
             lines["outbox"] = "would take the desk's presses (outbox-take) and apply each here"
         else:
-            r = ssh(["outbox-take"])
-            if r is None:
-                lines["outbox"] = "server unreachable: the presses wait on the server"
-            elif r.returncode != 0:
-                lines["outbox"] = f"not taken (exit {r.returncode}): {said(r)}"
-                errors.append(f"outbox-take exit {r.returncode}")
-            else:
+            # a take is done once every item ran; one that was not (reply lost, tick killed) is resent first, before
+            # the plain take deletes it on the server, and only its items not yet applied run
+            takes = ([["outbox-take", "--resend"]] if status.get("taking") else []) + [["outbox-take"]]
+            n = inbox = skipped = 0
+            line = None
+            for words in takes:
+                status["taking"] = True
+                save_status(status)
+                r = ssh(words)
+                if r is None:
+                    line = "server unreachable: the presses wait on the server"
+                    break
+                if r.returncode != 0:
+                    line = f"not taken (exit {r.returncode}): {said(r)}"
+                    errors.append(f"{' '.join(words)} exit {r.returncode}")
+                    break
                 try:
                     items = json.loads(r.stdout or b"{}").get("items") or []
                 except (ValueError, AttributeError):
-                    items = []
-                    errors.append("outbox-take: not JSON")
-                got, inbox = take_items(cc, view, c, inp, items, run)
-                results = (results + got)[-RESULTS_MAX:]
-                lines["outbox"] = (f"{len(got)} press(es) applied here ({sum(x['ok'] for x in got)} ok)"
-                                   + (f", {inbox} inbox line(s)" if inbox else "")) if items else "nothing waiting"
-                inp["asks"] = pa.load()
+                    line = "not taken: the reply is not JSON (resent next tick)"
+                    errors.append(f"{' '.join(words)}: not JSON")
+                    break
+                a, b, s = take_items(cc, view, c, inp, items, run, status)
+                n, inbox, skipped = n + a, inbox + b, skipped + s
+            else:
+                status["taking"] = False
+                save_status(status)
+            if line is None:
+                line = ", ".join(x for x in (f"{n} press(es) applied here" if n else "",
+                                             f"{inbox} inbox line(s)" if inbox else "",
+                                             f"{skipped} already applied" if skipped else "") if x) or "nothing waiting"
+            lines["outbox"] = line
+            inp["asks"] = pa.load()
         # 3. decide/apply, new starts from conduct-pick only
         inp["cfg"] = {**c, "enabled": True} if dry else c
         state = pcd.load_state()
+        if not dry:  # a pick a dead tick never launched: its hold goes back (CC115 holds it before the launch)
+            status["release"] = [*(status.get("release") or []),
+                                 *(r for r in status.get("launching") or [] if r not in state["sessions"])]
+            status["launching"] = []
+            if status["release"]:
+                release_holds(status, ssh, errors)
+            save_status(status)
         inp["adopt"] = cc.adopt_inputs(view, list(state.get("adopt") or []), c)
         out = pcd.decide(state, inp)
         sessions = out["state"]["sessions"]
@@ -399,27 +485,41 @@ def tick(cc: Any, view: Any, args: Any) -> int:
                 except (ValueError, AttributeError):
                     got = []
                     errors.append("conduct-pick: not JSON")
-                picked = [add_launch(cc, view, c, out, p) for p in got]
+                ours = []
+                for p in got:
+                    if str(p["ref"]) in out["state"]["sessions"]:  # the laptop's conductor has it (parked, say)
+                        ours.append(str(p["ref"]))
+                    else:
+                        picked.append(add_launch(cc, view, c, out, p))
+                if ours and not dry:
+                    status["release"] = [*(status.get("release") or []), *ours]
                 starts = (("would start " if dry else "start ") + ", ".join(picked)) if picked else \
                     f"the server picked nothing ({free} slot(s) free)"
+                if ours:
+                    starts += f" · {', '.join(ours)} already here: not started again, its hold given back"
         resumes = [a["ref"] for a in out["actions"] if a["do"] == "resume"]
         if resumes:
             starts += " · resume " + ", ".join(resumes)
         lines["starts"] = starts
         if not dry and on:
+            status["launching"] = picked
+            save_status(status)
             errors += pcd.apply(out, run, view.now, lambda ref, sid: forward_claim(cfg, ref, sid),
                                 lambda sid, pid: cc.stop_refusal_for(view, sid, pid))
-            for ref in picked:
-                if ref not in out["state"]["sessions"]:  # its launch failed: the hold goes back to the server
-                    r = ssh(["cc", "claim", ref, "--release"])
-                    if r is None or r.returncode != 0:
-                        errors.append(f"{ref}: laptop hold not released (`cc claim {ref} --release` on the server)")
             pcd.save_state(out["state"])
+            status["release"] = [*(status.get("release") or []),  # a failed launch: the hold goes back
+                                 *(r for r in picked if r not in out["state"]["sessions"])]
+            status["launching"] = []
+        if status.get("release") and not dry:
+            release_holds(status, ssh, errors)
+        if not dry:
+            save_status(status)
         # 4. CC97: the laptop's floor
         mem = inp.get("mem_gb")
         lines["freed"] = "; ".join(out.get("freed") or []) or (
             f"nothing to free ({'memory unread' if mem is None else f'{mem:.1f} GB free'}, floor {c['mem_floor_gb']} GB)")
         # 5. the snapshot
+        results = status["results"]
         snap = build_snapshot(cc, view, inp, out, c, results, errors)
         data = encode(snap)
         what = f"{len(snap['sessions'])} session(s), {len(snap['asks'])} ask(s), {len(results)} result(s)"
@@ -435,8 +535,8 @@ def tick(cc: Any, view: Any, args: Any) -> int:
                 errors.append(f"snapshot exit {r.returncode}")
             else:
                 lines["snapshot"] = f"sent {what}"
-                status["last_good_snapshot"], results = _iso(view.now), []
-            status.update(last_tick=_iso(view.now), results=results)
+                status["last_good_snapshot"] = _iso(view.now)
+            status["last_tick"] = _iso(view.now)
             save_status(status)
     print(f"conduct (laptop) {_iso(view.now)}" + (" · dry run: nothing run, nothing sent" if dry else "")
           + ("" if on else " · conduct is OFF here"))
