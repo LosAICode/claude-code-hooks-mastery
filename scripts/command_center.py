@@ -3836,6 +3836,29 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
         print(f"{'Would close' if args.dry_run else 'Closed'} {len(lines)} card(s) on finished prompts"
               + (" (dry run: nothing changed)" if args.dry_run else ""))
         print("\n".join(f"  {x}" for x in lines) if lines else "  none")
+        import shutil
+
+        c = pcd.config(view.spec)  # CC124: then the sessions on those prompts
+        c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+        agents, why = read_agents(c)
+        if agents is None:
+            print(f"Sessions to stop: {why}")
+            return 0
+
+        def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+            try:
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                                   env={**os.environ, **env})
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return 1, type(e).__name__
+            return r.returncode, (r.stdout + r.stderr)
+
+        lines = pcd.stop_finished(pcd.finished_jobs(agents, job_prompts(view), pa.load(), own_sid()), run,
+                                  c["claude_bin"], args.dry_run, lambda sid, pid: stop_refusal_for(view, sid, pid),
+                                  {a["sessionId"]: a.get("pid") for a in agents if a.get("sessionId")})
+        print(f"Sessions to stop ({len(lines)}) (dry run: nothing changed)" if args.dry_run
+              else f"Stopped {sum(x.startswith('stopped ') for x in lines)} session(s) on finished prompts")
+        print("\n".join(f"  {x}" for x in lines) if lines else "  none")
         return 0
     rows = pa.open_asks() if args.open else pa.load()
     if args.json:
@@ -3993,14 +4016,8 @@ def open_needs(p: pc.Prompt) -> str:
     return "" if ANSWERED.match(ask) else ask
 
 
-def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read."""
-    import glob
-
-    import prompt_asks as pa
-    import prompt_conduct as pcd
-    import slots
-
+def read_agents(c: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """``claude agents --json --all``, or (None, why) when it cannot be read."""
     try:
         r = subprocess.run([c["claude_bin"], "agents", "--json", "--all"], capture_output=True, text=True,
                            timeout=60, cwd=c["cwd"])
@@ -4009,6 +4026,33 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
         return None, f"`claude agents --json` failed: {type(e).__name__}"
     if not isinstance(agents, list):
         return None, f"`claude agents --json` failed (exit {r.returncode}): {r.stderr.strip()[:200]}"
+    return agents, None
+
+
+def job_prompts(view: View) -> list[dict[str, Any]]:
+    """CC124: each prompt's ref, status, session ids (``previous_sessions`` + ``session_id``) and file name, for
+    ``prompt_conduct.finished_jobs``."""
+    out = []
+    for p in view.prompts:
+        prev = p.meta.get("previous_sessions")
+        out.append({"ref": ref_of(p), "status": p.status,
+                    "sids": [str(x) for x in [*(prev if isinstance(prev, list) else []), p.meta.get("session_id")]
+                             if x],
+                    "file": os.path.basename(p.rel)})
+    return out
+
+
+def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read."""
+    import glob
+
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import slots
+
+    agents, why = read_agents(c)
+    if agents is None:
+        return None, why
     try:
         umap = view.unit_map()
     except (OSError, ValueError):
@@ -4742,6 +4786,15 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 out.setdefault("closed", []).extend(pcd.close_stale(pa.load(), inp["status"], False, view.now))
             except Exception as e:  # noqa: BLE001 - one part never stops the tick
                 errors.append(f"finished cards not closed: {type(e).__name__}")
+            try:  # CC124: the listed sessions on finished prompts (not the ones this tick's actions stopped already)
+                acted = {a.get("sid") for a in out["actions"] if a.get("sid")}
+                rows = [a for a in inp["agents"] if a.get("sessionId") not in acted]
+                out["stopped"] = pcd.stop_finished(
+                    pcd.finished_jobs(rows, job_prompts(view), pa.load(), inp["own_sid"]), run, c["claude_bin"],
+                    False, lambda sid, pid: stop_refusal_for(view, sid, pid),
+                    {a["sessionId"]: a.get("pid") for a in rows if a.get("sessionId")})
+            except Exception as e:  # noqa: BLE001 - one part never stops the tick
+                errors.append(f"finished sessions not stopped: {type(e).__name__}")
         live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
         hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
         writing = dcfg["enabled"] and not args.dry_run
@@ -5715,6 +5768,8 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
         lines += ["", f"Freed ({len(out['freed'])})"] + [f"  {x}" for x in out["freed"]]
     if out.get("closed"):  # CC123: one line per card closed on a finished prompt
         lines += ["", f"Closed on finished prompts ({len(out['closed'])})"] + [f"  {x}" for x in out["closed"]]
+    if out.get("stopped"):  # CC124: one line per session on a finished prompt
+        lines += ["", f"Stopped on finished prompts ({len(out['stopped'])})"] + [f"  {x}" for x in out["stopped"]]
     if mem is not None and mem < float(c["mem_floor_gb"]) and inp.get("hand_mb"):
         n, mb = inp["hand_mb"]
         lines += ["", f"Open terminals: {n} · ~{mb / 1024:.1f} GB (never closed by the conductor)"]
@@ -7231,7 +7286,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks.add_argument("--open", action="store_true", help="only the unanswered ones")
     aks.add_argument("--json", action="store_true")
     aks.add_argument("--close-finished", action="store_true",
-                     help="CC123: close the conductor's and plan cards on done/deployed/superseded/skipped prompts")
+                     help="CC123: close the conductor's and plan cards on done/deployed/superseded/skipped prompts, "
+                          "and stop the background sessions on them (CC124)")
     aks.add_argument("--dry-run", action="store_true", help="with --close-finished: list them, change nothing")
     for name, words in (("accept", "let the conductor start a prompt a session filed"),
                         ("drop", "set a filed prompt skipped (the file stays)"),

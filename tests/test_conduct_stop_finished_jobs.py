@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+import command_center as cc
 import prompt_asks as pa
 import prompt_conduct as pcd
 from test_command_center_cc9 import box, fakebin, run, write_prompt  # noqa: F401
@@ -177,9 +178,11 @@ def test_stop_finished_refusal_and_failure(monkeypatch):
         "stop failed ops/CC9 c1240000 (exit 1): No session matching"]
 
 
-# --- the CLI ------------------------------------------------------------------------------------------------------------
+# --- the CLI ----------------------------------------------------------------------------------------------------------
 
-def test_cli_close_finished_dry_run_then_stops_the_session(box, fakebin, tmp_path, capsys):
+def test_cli_close_finished_dry_run_then_stops_the_session(box, fakebin, tmp_path, capsys, monkeypatch):
+    asked = []  # the live check reads the whole box (pid 1's tree, deploy locks): recorded here, never refusing
+    monkeypatch.setattr(cc, "stop_refusal_for", lambda view, sid, pid: asked.append((sid, pid)))
     (fakebin / "claude").write_text(FAKE_CLAUDE)
     (fakebin / "claude").chmod(0o755)
     write_prompt(box, "ops/Ops-CC98-X.md", {"id": "CC98", "status": "done", "session_id": SID})
@@ -195,6 +198,7 @@ def test_cli_close_finished_dry_run_then_stops_the_session(box, fakebin, tmp_pat
     out = capsys.readouterr().out
     assert "Stopped 1 session(s) on finished prompts" in out and "stopped ops/CC98 c1240000" in out
     assert [x for x in argv.read_text().splitlines() if x.startswith("stop")] == ["stop c1240000"]
+    assert asked == [(SID, 1)]
     assert not pa.open_asks()
 
 

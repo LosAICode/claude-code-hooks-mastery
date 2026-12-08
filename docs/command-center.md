@@ -1417,7 +1417,18 @@ launches (`CC_CONDUCTOR=1`) cannot stop at a dialog, so it records what it needs
   clears it. A prompt that ships nothing never WAITs. It is not an owner hold (`hold`/`unhold` never see it) and not
   in the deploy windows' retryable set: a window WAITs on it, as on a hold.
 
-Tests: `tests/test_prompt_asks.py`.
+`command_center.py asks --close-finished [--dry-run]` tidies up after finished prompts. Cards first (CC123): plan
+cards and the conductor's own stalled, waiting and resume-failed cards on done, deployed, superseded or skipped
+prompts close; review and cost cards and a session's own questions stay open; on-main and blocked prompts are not
+touched. Then sessions (CC124): a listed background session maps to a prompt by its exact session id in `session_id`
+or `previous_sessions`, else by its `cc-<module>-<ID>` name, else by an intent that is exactly `run <prompt path>`.
+It is stopped only when every prompt it maps to is finished. It is never the caller's own session, an interactive or
+busy one, one with work in flight, one whose prompt has an open review or cost card, or one on an on-main, blocked,
+running or pending prompt. The stop is `claude stop` only: the job record stays, so `/resume <sid>` still works. The
+tick does both on every run and logs "Closed on finished prompts" and "Stopped on finished prompts" in
+`cc-conduct.log`; it also drops parked conductor entries on those prompts.
+
+Tests: `tests/test_prompt_asks.py`, `tests/test_conduct_stop_finished_jobs.py`.
 
 ## The conductor: prompts start themselves (CC60, 2026-11-27)
 
