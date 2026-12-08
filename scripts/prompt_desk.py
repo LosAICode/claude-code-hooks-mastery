@@ -244,9 +244,20 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
         resume_on()
         return True, "resume: conduct ON"
     if kind == "answer":
+        rows: list[Any] = []
+
+        def keep(i: str, t: str, k: str) -> Any:
+            rows.append(answer(i, t, k))
+            return rows[-1]
+
         ((aid, akind, applied),) = ps.apply_answers({got["ask_id"]: {"kind": got["answer_kind"], "text": got.get("text")}},
-                                                    open_ids, answer)
-        return (True, f"answer {aid}: {akind}") if applied else (False, f"answer {aid}: no longer open")
+                                                    open_ids, keep)
+        if not applied:
+            return False, f"answer {aid}: no longer open"
+        row = rows[0] if rows and isinstance(rows[0], dict) else {}
+        if row.get("answer_kind") not in (None, akind):  # CC123: a Retry on a finished prompt closed the card instead
+            return True, f"answer {aid}: closed: {row.get('answer')}"
+        return True, f"answer {aid}: {akind}"
     if kind == "pause":
         return True, f"pause: {ps.apply_pause(pause_off)}"
     op, ref = (got["text"], ps.QUEUE_DOC) if kind == "queue" else (kind, got["ref"])

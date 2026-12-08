@@ -6,8 +6,11 @@ page answers it (CC60/CC61). The owner decided sign-off comes before shipping, s
 prompt main would ship has a review not yet approved (``review_pending``).
 
 Asks are keyed by the prompt (``module/ID``), not by the session: approving a plan resumes into a copy with a new
-session id (CC58). There is no command that answers an ask: a page answer is not an owner quote, and no session
-clears its own review gate. ``answer`` is the page's (and the tests') helper.
+session id (CC58). No command answers an ask for the owner: a page answer is not an owner quote, and no session
+clears its own review gate. ``answer`` is the page's (and the tests') helper. One exception, CC123: the conductor's
+tick and the owner's ``cc asks --close-finished`` close (``hold``, applied) the cards the conductor filed itself and
+the plan cards of a prompt already done, deployed, superseded or skipped (``prompt_conduct.closable``). That is
+housekeeping, never a session answering its own ask, and it never closes a review, a cost or a session's question.
 
 Row: ``id, at, prompt, session_id, kind, text, file, cost_credits, answer, answer_kind, answered_at, applied_at``.
 Every write takes the store's lock (fcntl) and rewrites it atomically (tmp + replace). A reader never raises: an
@@ -97,7 +100,8 @@ def open_asks() -> list[dict[str, Any]]:
 
 
 def answer(ask_id: str, text: str, answer_kind: str, now: float | None = None) -> dict[str, Any]:
-    """Record the owner's answer on ``ask_id`` (the page's helper; no command calls it); the row as written."""
+    """Record the owner's answer on ``ask_id`` (the page's helper; the only command that calls it is CC123's close of
+    a finished prompt's leftover cards); the row as written."""
     if answer_kind not in ANSWER_KINDS:
         raise ValueError(f"answer kind must be one of {', '.join(ANSWER_KINDS)}: {answer_kind!r}")
     now = time.time() if now is None else now
