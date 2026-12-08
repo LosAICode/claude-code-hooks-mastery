@@ -450,6 +450,84 @@ def close_stale(asks: list[dict[str, Any]], status: dict[str, str], dry: bool, n
     return lines
 
 
+def job_state(sid: str, jobs: Path | None = None) -> dict[str, Any]:
+    """CC124: the job's ``state.json`` (``intent``, ``inFlight``, ...), {} when it cannot be read."""
+    try:
+        d = json.loads(((jobs or JOBS_DIR) / short_id(sid) / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _name_refs(name: str, refs: list[str]) -> list[str]:
+    """CC124: the refs whose ``cc-<module>-<ID>`` name is ``name`` or its prefix up to a "-"; the longest name wins
+    (``cc-ops-CC91`` is never ops/CC9)."""
+    low = name.lower()
+    hits = [r for r in refs if low == session_name(r).lower() or low.startswith(session_name(r).lower() + "-")]
+    top = max((len(session_name(r)) for r in hits), default=0)
+    return [r for r in hits if len(session_name(r)) == top]
+
+
+def finished_jobs(agents: list[dict[str, Any]], prompts: list[dict[str, Any]], asks: list[dict[str, Any]],
+                  own_sid: str | None, job: Callable[[str], dict[str, Any]] = job_state
+                  ) -> list[tuple[str, str, str, str]]:
+    """CC124: (sid, ref, status, why) of each listed, not busy background session (not ``own_sid``) whose prompt is
+    finished. A session maps by exact sid (``prompts`` ``sids``), else by name, else by an intent that is exactly
+    ``run <path>`` of the prompt's file; every matched prompt must be in ``CLOSE_ON`` with no open review or cost
+    card, and the job must show no tasks or queued work. ``job`` is read only for rows that pass the cheap checks."""
+    status = {p["ref"]: p["status"] for p in prompts}
+    open_cards = {str(a.get("prompt")) for a in asks
+                  if a.get("kind") in ("review", "cost") and not a.get("answer_kind")}
+    out = []
+    for a in agents:
+        sid = a.get("sessionId")
+        if (a.get("kind") != "background" or not sid or not (a.get("pid") or a.get("state") in ("blocked", "working"))
+                or a.get("status") == "busy" or sid == own_sid):
+            continue
+        refs, why = [p["ref"] for p in prompts if sid in p["sids"]], "session_id"
+        if not refs:
+            refs, why = _name_refs(str(a.get("name") or ""), list(status)), "name"
+        d: dict[str, Any] | None = None
+        if not refs:
+            d = job(sid)
+            m = re.fullmatch(r"run (\S+)", str(d.get("intent") or "").strip())
+            refs, why = ([p["ref"] for p in prompts if m and os.path.basename(m[1]) == p["file"]], "intent")
+        if not refs or any(status[r] not in CLOSE_ON or r in open_cards for r in refs):
+            continue
+        f = (job(sid) if d is None else d).get("inFlight") or {}
+        if isinstance(f, dict) and (f.get("tasks") or f.get("queued")):
+            continue
+        out.append((sid, refs[0], status[refs[0]], why))
+    return out
+
+
+def stop_finished(jobs: list[tuple[str, str, str, str]], run: Callable[[list[str], dict[str, str]], tuple[int, str]],
+                  bin_: str, dry: bool, refuse: Callable[[str, Any], str | None] | None = None,
+                  pids: dict[str, Any] | None = None) -> list[str]:
+    """CC124: ``claude stop`` each ``finished_jobs`` session once (the job record stays: ``/resume`` works); one line
+    each. ``dry``: nothing runs. ``refuse`` (sid, pid) -> why not now."""
+    lines, seen = [], set()
+    for sid, ref, status, why in jobs:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        head, tail = f"{ref} {short_id(sid)}", f"the prompt is already {status} (matched by {why})"
+        if dry:
+            lines.append(f"would stop {head}: {tail}")
+            continue
+        no = refuse(sid, (pids or {}).get(sid)) if refuse else None
+        if no:
+            lines.append(f"not stopped {head}: {no}")
+            continue
+        rc, text, got = stop_session(run, bin_, sid)
+        if rc != 0:
+            lines.append(f"stop failed {head} (exit {rc}): {' '.join(text.split())[:120]}")
+            continue
+        left = leftover_line(got)
+        lines.append(f"stopped {head}: {tail}" + (f"; {left}" if left else ""))
+    return lines
+
+
 def owner_answer(ask_id: str, text: str, kind: str, status_of: Callable[[str], str | None],
                  now: float) -> dict[str, Any]:
     """CC123: the owner's answer from the page or the desk. A Retry or approve on a closable card of a finished prompt
@@ -785,6 +863,10 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             due = []
         report = {"ref": ref, "sid": sid, "stage": e["stage"], "agent": (row or {}).get("status"),
                   "since": e["stage_at"]}
+        if e["state"] == "parked" and status in CLOSE_ON:  # CC124: dropped; its session stops in ``stop_finished``
+            del sessions[ref]
+            out["rows"].append({**report, "state": f"finished ({status})"})
+            continue
         if e["state"] == "parked":
             out["rows"].append({**report, "state": "parked", **({"why": e["why"]} if e.get("why") else {})})
             continue
