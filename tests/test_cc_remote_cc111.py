@@ -89,6 +89,40 @@ def _laptop_running(srv):
     pc.write_meta(Path(srv["repo"]) / srv["rel"], {"status": "running", "session_id": LAP, "host": "laptop"})
 
 
+def _held(srv):
+    """CC121: the laptop-held prompt and its runs, as the view joins them (no server tracker record for LAP)."""
+    cfg = json.loads((srv["tmp"] / "config.json").read_text())
+    ps = pc.scan(cfg)
+    p = next(p for p in ps if p.rel == srv["rel"])
+    return p, pc.join(ps, [], cfg, NOW.timestamp()).get(p.rel, [])
+
+
+def test_laptop_held_prompt_reads_running_while_heartbeat_fresh(srv):
+    _laptop_running(srv)
+    heartbeat(srv["tmp"], [LAP], 60)  # fresh
+    p, runs = _held(srv)
+    assert [r["sid"] for r in runs] == [LAP]
+    assert runs[0]["live"] is True and runs[0]["worktree"] is None and runs[0]["sid8"] == LAP[:8]
+    assert pc.effective_status(p, runs) == "running"
+    assert pc.work_status(p, runs) == "running"
+    assert pc.status_label(p, runs) == "running"
+
+    heartbeat(srv["tmp"], [LAP], 700)  # stale
+    p, runs = _held(srv)
+    assert runs == [] and pc.effective_status(p, runs) == "stalled"
+
+    (srv["tmp"] / "tracker" / "hosts" / "laptop.json").unlink()  # absent
+    p, runs = _held(srv)
+    assert runs == [] and pc.effective_status(p, runs) == "stalled"
+
+
+def test_prompt_without_host_gets_no_laptop_run(srv):
+    pc.write_meta(Path(srv["repo"]) / srv["rel"], {"status": "running", "session_id": LAP})
+    heartbeat(srv["tmp"], [LAP], 60)
+    p, runs = _held(srv)
+    assert runs == [] and pc.effective_status(p, runs) == "stalled"
+
+
 @pytest.mark.parametrize("age,state", [(60, "(laptop live)"), (700, "(laptop offline since "), (None, "(no laptop heartbeat yet)")])
 def test_server_claim_of_a_laptop_held_prompt_is_refused(srv, capsys, age, state):
     _laptop_running(srv)
