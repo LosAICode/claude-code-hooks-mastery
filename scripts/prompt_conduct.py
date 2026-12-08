@@ -66,6 +66,10 @@ DONT_ASK_NOTE = (
     "then a `cd` there alone.\n"
     "If no allowed form does the job, do not work around the refusal: `cc ask question` with the exact command.")
 FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
+# CC123: the statuses whose leftover cards close themselves (on-main and blocked may still need the owner), and the
+# question texts the conductor writes itself (``decide``'s stalled/waiting cards, ``apply``'s failed resume)
+CLOSE_ON = ("done", "deployed", "superseded", "skipped")
+CONDUCTOR_TEXT = ("stalled: ", "the session is waiting on ", "resume failed (")
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "cap": 4,
@@ -413,6 +417,54 @@ def name_causes(asks: list[dict[str, Any]]) -> None:
             pa.set_cause(a["id"], ps.redact(stall_cause(a.get("session_id"))))
 
 
+def _conductor_card(ask: dict[str, Any]) -> bool:
+    """CC123: a plan card, or a question the conductor wrote; never a review, a cost or a session's own question."""
+    return ask.get("kind") == "plan" or (ask.get("kind") == "question"
+                                          and str(ask.get("text") or "").startswith(CONDUCTOR_TEXT))
+
+
+def closable(ask: dict[str, Any], status: str | None) -> str | None:
+    """CC123: the answer that closes an open card on a finished prompt, None when the card stays open."""
+    if ask.get("answer_kind") or status not in CLOSE_ON or not _conductor_card(ask):
+        return None
+    return f"closed: the prompt is already {status}"
+
+
+def close_stale(asks: list[dict[str, Any]], status: dict[str, str], dry: bool, now: float) -> list[str]:
+    """CC123: close every ``closable`` card (``hold`` with its reason, applied); one line per card. ``dry``: nothing is
+    written. The tick runs it after ``apply`` (so the cards ``decide`` closed are answered already: a card with no
+    entry, or from an earlier launch, is left) and ``cc asks --close-finished`` runs it: the owner's housekeeping,
+    never a session answering its own ask."""
+    import prompt_asks as pa
+
+    lines = []
+    for a in asks:
+        ref = str(a.get("prompt") or "")
+        why = closable(a, status.get(ref))
+        if not why:
+            continue
+        if not dry:
+            pa.answer(a["id"], why, "hold", now=now)
+            pa.mark_applied(a["id"], now=now)
+        lines.append(f"{'would close' if dry else 'closed'} {ref} {a['id']}: {why}")
+    return lines
+
+
+def owner_answer(ask_id: str, text: str, kind: str, status_of: Callable[[str], str | None],
+                 now: float) -> dict[str, Any]:
+    """CC123: the owner's answer from the page or the desk. A Retry or approve on a closable card of a finished prompt
+    resumes nothing: the card is closed (``hold``, applied) with the reason; any other answer is written as given."""
+    import prompt_asks as pa
+
+    row = next((a for a in pa.load() if a.get("id") == ask_id), None)
+    if row and kind != "hold" and _conductor_card(row) and status_of(str(row.get("prompt") or "")) in CLOSE_ON:
+        why = f"{row.get('prompt')} is already {status_of(str(row.get('prompt')))}; nothing to retry"
+        got = pa.answer(ask_id, why, "hold", now=now)
+        pa.mark_applied(ask_id, now=now)
+        return got
+    return pa.answer(ask_id, text, kind, now=now)
+
+
 def session_env(ref: str) -> dict[str, str]:
     """The env of every session the conductor starts or resumes. ``CC_CONDUCTOR_PROMPT`` lets ``cc ask`` work before
     the session holds a claim: a resumed copy has a new id, and the claim moves to it a tick later (CC61 live 11-28).
@@ -717,7 +769,20 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             e["sid"] = row["sessionId"]
         sid, status = e.get("sid"), inp["status"].get(ref)
         mine = [a for a in asks if a.get("prompt") == ref and _epoch(a.get("at")) >= e["launched_at"] - 1]
+        shut = set()
+        for a in mine:  # CC123: a finished prompt's leftover cards close before the waiting branch below
+            why = closable(a, status)
+            if why:
+                acts.append({"do": "close", "ref": ref, "ask_id": a["id"], "why": why})
+                shut.add(a["id"])
+        mine = [a for a in mine if a["id"] not in shut]
         due = [a for a in mine if a.get("answer_kind") and not a.get("applied_at")]
+        if due and status in CLOSE_ON:  # CC123: an answer (a Retry too) on a finished prompt resumes nothing
+            for a in due:
+                acts.append({"do": "close", "ref": ref, "ask_id": a["id"], "applied_only": True,
+                             "why": f"{ref} is already {status}"
+                                    + ("" if a.get("answer_kind") == "hold" else "; nothing to retry")})
+            due = []
         report = {"ref": ref, "sid": sid, "stage": e["stage"], "agent": (row or {}).get("status"),
                   "since": e["stage_at"]}
         if e["state"] == "parked":
@@ -909,6 +974,7 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
 
     st, errors = out["state"], []
     freed: list[str] = out.setdefault("freed", [])
+    closed: list[str] = out.setdefault("closed", [])  # CC123: one line per card, in the tick's log
 
     def stop(ref: str, sid: str, argv0: str, mb: Any = None) -> int:
         rc, text, got = stop_session(run, argv0, sid)
@@ -930,6 +996,11 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
                 errors.append(f"launch {ref} failed (exit {rc}): {text.strip()[:200]}")
         elif do == "stop":
             stop(ref, a["sid"], a["argv"][0])
+        elif do == "close":  # CC123: hold with the reason (an owner's answer stays as written), applied once
+            if not a.get("applied_only"):
+                pa.answer(a["ask_id"], a["why"], "hold", now=now)
+            if pa.mark_applied(a["ask_id"], now=now):
+                closed.append(f"closed {ref} {a['ask_id']}: {a['why']}")
         elif do == "ask":
             file = a.get("file") or (final_report(ref, a["final_of"]) if a.get("final_of") else None)
             pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=file, now=now)
@@ -1199,6 +1270,8 @@ def command_line(a: dict[str, Any]) -> str:
         return f"park {a['ref']} ({a['why']})" if a.get("why") else f"park {a['ref']} (ask {a['ask_id']} held)"
     if a["do"] == "claim":
         return f"re-claim {a['ref']} for {a['sid']}"
+    if a["do"] == "close":  # CC123
+        return f"close {a['ref']} ask {a['ask_id']}: {a['why']}"
     if a["do"] == "free":
         return f"free {a['ref']} (~{a.get('mb')} MB, waits on its card): {shlex.join(a['argv'])}"
     return f"ask {a['kind']} {a['ref']}: {a.get('file') or a.get('text')}"

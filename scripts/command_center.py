@@ -3829,6 +3829,14 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
     """CC59: the asks background sessions recorded, oldest first (``--open``: the unanswered ones)."""
     import prompt_asks as pa
 
+    if args.close_finished:  # CC123: the owner's one action; the tick does the same every run
+        import prompt_conduct as pcd
+
+        lines = pcd.close_stale(pa.load(), {ref_of(p): p.status for p in view.prompts}, args.dry_run, view.now)
+        print(f"{'Would close' if args.dry_run else 'Closed'} {len(lines)} card(s) on finished prompts"
+              + (" (dry run: nothing changed)" if args.dry_run else ""))
+        print("\n".join(f"  {x}" for x in lines) if lines else "  none")
+        return 0
     rows = pa.open_asks() if args.open else pa.load()
     if args.json:
         print(json.dumps({"now": _iso(view.now), "asks": rows}, indent=1, default=str))
@@ -4603,6 +4611,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         def answer(i: str, t: str, k: str) -> Any:
             return pa.answer(i, t, k, now=view.now)
 
+        def owner_answer(i: str, t: str, k: str) -> Any:  # CC123: a Retry on a finished prompt closes its card
+            return pcd.owner_answer(i, t, k, lambda r: inp["status"].get(r), view.now)
+
         def needs_answer(ref: str, words: str) -> str:  # CC71: a decision answered on the page
             return write_needs_answer(view, ref, words)
 
@@ -4666,7 +4677,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
             applied = sst.get("needs_applied_at")
-            sync["msgs"] = ps.ingest(scfg, sst, view.now, answer,
+            sync["msgs"] = ps.ingest(scfg, sst, view.now, owner_answer,
                                      {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
                                      queue_op, needs_answer)
             if sync["msgs"]:
@@ -4688,7 +4699,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             try:
                 desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
                                                {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
-                                               answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
+                                               owner_answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
                                                resume_on=resume_on, auto_start=auto_start,
                                                stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
                                                message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
@@ -4727,6 +4738,10 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 pcd.name_causes(pa.load())
             except Exception as e:  # noqa: BLE001 - one part never stops the tick
                 errors.append(f"stalled causes not written: {type(e).__name__}")
+            try:  # CC123: the leftover cards on finished prompts that no entry closed (after apply: those are answered)
+                out.setdefault("closed", []).extend(pcd.close_stale(pa.load(), inp["status"], False, view.now))
+            except Exception as e:  # noqa: BLE001 - one part never stops the tick
+                errors.append(f"finished cards not closed: {type(e).__name__}")
         live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
         hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
         writing = dcfg["enabled"] and not args.dry_run
@@ -5698,6 +5713,8 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
         lines += ["", "No new starts: " + "; ".join(out["stops"])]
     if out.get("freed"):  # CC97: what each stop and free gave back
         lines += ["", f"Freed ({len(out['freed'])})"] + [f"  {x}" for x in out["freed"]]
+    if out.get("closed"):  # CC123: one line per card closed on a finished prompt
+        lines += ["", f"Closed on finished prompts ({len(out['closed'])})"] + [f"  {x}" for x in out["closed"]]
     if mem is not None and mem < float(c["mem_floor_gb"]) and inp.get("hand_mb"):
         n, mb = inp["hand_mb"]
         lines += ["", f"Open terminals: {n} · ~{mb / 1024:.1f} GB (never closed by the conductor)"]
@@ -7213,6 +7230,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks = sub.add_parser("asks", help="CC59: the asks background sessions recorded, oldest first")
     aks.add_argument("--open", action="store_true", help="only the unanswered ones")
     aks.add_argument("--json", action="store_true")
+    aks.add_argument("--close-finished", action="store_true",
+                     help="CC123: close the conductor's and plan cards on done/deployed/superseded/skipped prompts")
+    aks.add_argument("--dry-run", action="store_true", help="with --close-finished: list them, change nothing")
     for name, words in (("accept", "let the conductor start a prompt a session filed"),
                         ("drop", "set a filed prompt skipped (the file stays)"),
                         ("merge", "set a filed prompt superseded by an open one")):
