@@ -1466,10 +1466,39 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
     `CLAUDE_CODE_SESSION_ID=<full sid>` (2026-12-02: a ux_walk + Chrome and a queued run_tests.py outlived their
     sessions). Waits 5 s, never SIGKILL; a merge, commit, push, deploy-run, restart, alembic/migration or vault_exec
     command and the tick's own line are kept. The report's `Freed` lines say what ended, what was kept, what still runs.
-  - **Busy past its stage limit** (`stage_minutes`, default plan 45 / build 180) → one `question` ask `stalled: …`
-    per stage. **Ended its turn with no ask** and the prompt not finished → `stalled: …` (the page offers Retry /
-    Park). **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else
-    a question naming what it waits for.
+  - **Stalled builds recover themselves (CC131, 2026-12-09).** On 12-08 the owner's list held 19 conductor "stalled"
+    cards; 11 were sessions still working past the clock, 5 ended on a "next session" note, 2 ended while their own
+    builder ran, 1 gave its prompt back (`reports/cc131-stalled-builds.md`). A stall candidate is a session **busy
+    past its stage limit** (`stage_minutes`, plan 45 / build 180), or that **ended its turn with no ask**, or that is
+    **gone from `claude agents`**, with the prompt not finished. `stall_facts(sid)` reads its transcript once
+    (`quiet_min` since the newest write of it or its subagents, `context` = the last turn's input tokens, the usage-
+    limit message, `stall_cause`) and its job state (`in_flight`); the tick adds the prompt worktree's last commit.
+    - **Still working, not stalled:** a write in the last `quiet_minutes` (20), or work in flight and a write in the
+      last `in_flight_minutes` (120). No card, no resume; the row says `still working: last write N min ago`.
+    - **Usage limit** (the last turn hit it and the week's pace is at the stop line, or unknown): waits, no card.
+    - **Gave it back** (build stage, prompt `pending` again, turn ended): parked and stopped, no card.
+    - **First stall → one automatic resume, no ask.** The entry goes `queued` and resumes through the CC96 queue
+      (memory, cap) with `RECOVER` (commit, `--progress`, carry on to tests, /verify and the land, or `cc ask
+      question`; no "next session" note), `recover_max` (2) per tick; the owner's answers go first. `recovered: 1`,
+      `recovery {cause, at, from}`. When the copy is claimed under its new id the report prints
+      `Recovered <ref>: <cause>; resumed once as <new sid8> (was <old sid8>)` (in `/var/log/cc-conduct.log`).
+    - **Context over `recover_fresh_tokens` (250000)** in a build: the one resume is `HANDOFF_TEXT` (commit, write
+      `/var/tmp/cc-handoff-<module>-<ID>.md`, `--progress`, end the turn). When that turn ends, or after
+      `handoff_minutes` (20), the tick stops it and launches a **fresh build session** (`build_model`, `build_effort`,
+      `build_mode`, no plan turn): `run <path>` plus a note naming the handoff note, the approved plan file, the branch
+      and worktree. A failed handoff resume files no card (the next tick launches fresh).
+    - **Second stall → one card** of kind `stalled` (fields `cause`, `commit`): `stalled: <cause>; last commit <sha
+      subject>; resumed once at <time>. Adopt or Stop?`. **Adopt** writes `approve` (resumed as a Retry was, and
+      `recovered` goes back to 0), **Stop** writes `hold` (park + `claude stop`). Sessions cannot file this kind.
+    - **Old cards:** an open conductor question `stalled: … Retry or park?` (pre-CC131) on an unfinished prompt is
+      closed ("re-checked by the conductor (CC131)") and the session goes through the rules above in the same tick.
+      On on-main/blocked prompts it stays (CC123).
+    - Never more than one resume without the owner; a session with an open ask is left alone; nothing is killed by
+      pattern; the conductor neither merges nor deploys. A plan approval's build text (`BUILD_GO`) now also says to
+      carry the build to the land in the same session. Tests: `tests/test_conduct_stall_recovery.py`.
+  - **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else a
+    question naming what it waits for. An adopted hand session with no prompt that stalls still gets a `stalled: …`
+    question (Retry / Park).
   - **Finished** (on-main, deployed, done, skipped, superseded, blocked) with no ask left → `claude stop`, entry
     dropped (one task per session). An ask comes first: a review asked at on-main is answered into the session.
   - **Starts** while working < `cap` (default 4), `slots.guard_reason()` is None and the week's pace
@@ -1532,7 +1561,8 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
   `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
   `build_mode` (dontAsk), `build_effort` (medium: a build/question resume passes `--effort`; empty = no flag),
   `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`: set it for cron, whose
-  PATH is short).
+  PATH is short). CC131: `quiet_minutes` (20), `in_flight_minutes` (120), `recover_max` (2), `recover_fresh_tokens`
+  (250000), `handoff_minutes` (20).
 - **`.claude/conductor-settings.json`**: `env.CC_CONDUCTOR=1` (in case `--bg` does not pass the environment), an
   allow-list seeded from the sessions' commands in the week to 11-27, and a deny list: the owner-quote commands
   (`hold`, `unhold`, `deploy-run`, `requests … --close`, `proofs --legacy … --close`, `park --archive`), every
@@ -1555,6 +1585,7 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
 - **A stalled card says why (CC91).** After `apply`, `name_causes` puts the cause from the session's last turn
   (`stall_cause`) first in each open "stalled: …" ask, once: hooks that could not run, a don't-ask refusal (the tool's
   name only), a refused claim, or "cause not known". The ask stays open. Tests: `tests/test_conduct_stalled_cause.py`.
+  Since CC131 a `stalled` card is filed with its cause already set.
 - **Every launch and resume text ends with `DONT_ASK_NOTE` (CC93).** Claude Code's own checks refuse some forms in
   don't-ask mode whatever `allow` says (`cd <other dir> && git`, `VAR=x cmd`, `$(…)`, `env`, `>` to a file, `cp -f`,
   EnterWorktree with `path`); the note gives the form that passes. No rule was widened. Evidence:
@@ -1580,7 +1611,7 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   much of the week is gone), conduct Running/Paused and cap. The cards are grouped Reviews, Plans, Questions, Costs. A
   review whose prompt is on main says "holds the HH:00 deploy window" and sorts first. Each card has a 6-line preview
   and "Show me" (the full plan or report text, screenshots), plus Approve / Change (text box) / Hold. Stalled cards
-  are labelled Retry / Reply / Park, and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
+  are labelled Retry / Reply / Park (CC131's kind `stalled`: Adopt / Stop, no reply box), and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
   A tap writes `answers/<ask id>` `{kind, text, at, prompt}` once, and the card then reads "sent". **Pause all**
   writes `control/pause` `{paused, at}`. The page can only pause: `cc conduct on` stays in the terminal. A viewer
   who is not the owner gets a read-only page. **Start next** (CC64) lists up to 8 startable prompts from the tick's
