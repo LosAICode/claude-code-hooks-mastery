@@ -57,7 +57,9 @@ writing any prompt.
    - each prompt fits one session (under about 250k tokens), with one checkable outcome and about six steps;
    - each has a test that fails first;
    - `depends_on` links them across modules (`<module>/<ID>`), so `cc next` only offers what can start;
-   - an owner decision goes in `needs_owner`.
+   - an owner decision goes in `needs_owner`;
+   - each has a `proof_class:` (free-cmd, free-hand, paid, owner, event); a free proof names a `proof_cmd` +
+     `proof_account`, or says in `## Proof` why it cannot.
 
    Write up to about 30 prompts in full. If the plan needs more, write M0 and M1 in full and list the later
    prompts in the plan's milestone table as "to write". They are written with `/new-prompt` once the earlier

@@ -43,9 +43,11 @@ Below, `cc` is `python3 /opt/claude-code-hooks-mastery/scripts/command_center.py
    depends_on: []
    issue: "<number>"
    proof: "<what proves it live, and its cost>"
+   proof_class: <free-cmd | free-hand | paid | owner | event>
    ---
    ```
-   (a free probe script also gets `proof_cmd:` / `proof_account:` as the README says). Then the title line
+   (a free proof names a `proof_cmd:` + `proof_account:` as the README says, or says in `## Proof` why it cannot;
+   `cc audit` flags a free-cmd with no `proof_cmd` and free-hand proofs left over 7 days). Then the title line
    `# <Module> <ID>: <title>` and, under it, the paste line with the prompt's **full path**:
    `` Paste: `run /full/path/to/<Module>-<ID>-<Short-Title>.md` ``. The body has these sections:
    - `## Goal`: what changes for the user, and why (quote the owner's words when they asked for it).
