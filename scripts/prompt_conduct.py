@@ -96,6 +96,8 @@ DEFAULTS: dict[str, Any] = {
     "only": [],  # CC61: when set, only these refs start (the cap-1 proof run)
     "auto_start": True,  # CC84: false = only what the owner queued (``only``, ``owner_starts``) starts; not Pause all
     "auto_approve_plans": False,  # CC77 (owner 11-29): the tick approves a waiting plan inside the rails
+    # CC142: the three rails the owner may switch off (each ON = such a plan waits); see ``HOLDS``
+    "auto_approve_holds": {"migration": True, "restart_deploy": True, "paid": True},
     "builder_host": "server",  # CC115: "laptop" = the server tick starts no prompt; the laptop picks (conduct-pick)
 }
 
@@ -106,6 +108,9 @@ def config(spec: dict[str, Any] | None) -> dict[str, Any]:
     got = got if isinstance(got, dict) else {}
     out = {**DEFAULTS, **{k: v for k, v in got.items() if not k.startswith("_")}}
     out["stage_minutes"] = {**DEFAULTS["stage_minutes"], **(got.get("stage_minutes") or {})}
+    holds = got.get("auto_approve_holds")
+    holds = holds if isinstance(holds, dict) else {}
+    out["auto_approve_holds"] = {k: bool(holds.get(k, on)) for k, on in DEFAULTS["auto_approve_holds"].items()}
     return out
 
 
@@ -152,6 +157,11 @@ RISKY: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("deleting data", ("drop table", "delete from", "truncate", "rm -rf", "delete user")),
     ("a site build", ("magnus build", "start a build")),
 )
+# CC142: the holds the owner may switch off (``prompts.conduct.auto_approve_holds``) and the RISKY groups they name;
+# "deleting data" and "a site build" have no key: never switchable.
+HOLDS = ("migration", "restart_deploy", "paid")
+HOLD_GROUPS = {"a database migration": "migration", "a restart or deploy": "restart_deploy"}
+AUTO_HOLDS_CAP = 500
 _RISKY_RX = [(group, re.compile("|".join(r"\b" + r"\s+".join(map(re.escape, w.split())) + r"(?:s|d|ed|ing|ment)?\b"
                                          for w in words), re.IGNORECASE)) for group, words in RISKY]
 
@@ -201,31 +211,50 @@ def filed_gate(cand: dict[str, Any]) -> tuple[bool, str]:
 
 
 def auto_approvable(ask: dict[str, Any], cost: Any, needs_owner: str, plan_text: str | None, whole: bool,
-                    entry: dict[str, Any] | None) -> tuple[bool, str]:
+                    entry: dict[str, Any] | None, holds: dict[str, bool] | None = None) -> tuple[bool, str]:
     """CC77: (True, "") when the tick may approve ``ask`` for the owner, else (False, why in plain words). Every rail
     must hold: a plan ask, unanswered, of a tracked session at its plan, a free prompt that needs nothing from the
-    owner, a plan file read whole that mentions nothing in ``RISKY``, and no earlier auto-approval in this session."""
+    owner, a plan file read whole that mentions nothing in ``RISKY``, and no earlier auto-approval in this session.
+    CC142: ``holds`` {name in ``HOLDS``: on}; a hold switched off skips its rail (None or a missing name = on)."""
+    return _approvable(ask, cost, needs_owner, plan_text, whole, entry, holds)[:2]
+
+
+def _approvable(ask: dict[str, Any], cost: Any, needs_owner: str, plan_text: str | None, whole: bool,
+                entry: dict[str, Any] | None, holds: dict[str, bool] | None) -> tuple[bool, str, str]:
+    """CC142: ``auto_approvable`` and the hold that stopped it: a name in ``HOLDS``, "other", or "" (approvable)."""
+    on = {k: (holds or {}).get(k, True) is not False for k in HOLDS}
     if ask.get("kind") != "plan":
-        return False, f"a {ask.get('kind')} ask always waits for you"
+        return False, f"a {ask.get('kind')} ask always waits for you", "other"
     if ask.get("answer_kind"):
-        return False, "already answered"
+        return False, "already answered", "other"
     if not entry or entry.get("state") == "parked" or entry.get("stage") != "plan":
-        return False, "the session is not at its plan"
-    paid = paid_reason(cost)
+        return False, "the session is not at its plan", "other"
+    paid = paid_reason(cost) if on["paid"] else ""
     if paid:
-        return False, f"the prompt costs credits ({paid})"
+        return False, f"the prompt costs credits ({paid})", "paid"
     if needs_owner:
-        return False, f"the prompt needs you: {needs_owner[:80]}"
+        return False, f"the prompt needs you: {needs_owner[:80]}", "other"
     if plan_text is None:
-        return False, "the plan file cannot be read"
+        return False, "the plan file cannot be read", "other"
     if not whole:
-        return False, "the plan is too long to show whole"
-    group = risky_group(str(ask.get("text") or "") + "\n" + plan_text)
+        return False, "the plan is too long to show whole", "other"
+    text = str(ask.get("text") or "") + "\n" + plan_text
+    group = next((g for g, rx in _RISKY_RX if on.get(HOLD_GROUPS.get(g, ""), True) and rx.search(text)), "")
     if group:
-        return False, f"the plan mentions {group}"
+        return False, f"the plan mentions {group}", HOLD_GROUPS.get(group, "other")
     if entry.get("auto_approved"):
-        return False, "this session already had one auto-approval (a changed plan waits for you)"
-    return True, ""
+        return False, "this session already had one auto-approval (a changed plan waits for you)", "other"
+    return True, "", ""
+
+
+def holds_24h(state: dict[str, Any], now: float) -> dict[str, int]:
+    """CC142: how many plans each named hold kept waiting in the last 24 hours, from ``state["auto_holds"]`` (the
+    tick's own record); {name in ``HOLDS``: count}."""
+    out = dict.fromkeys(HOLDS, 0)
+    for row in (state.get("auto_holds") or {}).values():
+        if isinstance(row, dict) and row.get("key") in out and now - _epoch(row.get("at")) <= 86400:
+            out[row["key"]] += 1
+    return out
 
 
 def keep_approved(state: dict[str, Any], row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -245,14 +274,20 @@ def _plan_text(file: Any) -> str | None:
 
 
 def auto_approve_pass(state: dict[str, Any], asks: list[dict[str, Any]], prompts: dict[str, dict[str, Any]],
-                      text_cap: int, dry: bool, answer: Callable[[str, str, str], Any], at: str) -> dict[str, Any]:
+                      text_cap: int, dry: bool, answer: Callable[[str, str, str], Any], at: str,
+                      holds: dict[str, bool] | None = None) -> dict[str, Any]:
     """CC77: one tick's auto-approvals, before ``decide``. For each unanswered plan ask of a tracked session (the
     window ``decide`` uses), ``auto_approvable`` → ``answer(id, AUTO_APPROVED, "approve")``, the entry's
     ``auto_approved`` and a ``plans_approved`` row; else the reason, kept for the card. ``prompts``: {ref: {cost,
-    needs_owner, title}}. ``dry``: nothing is written. Returns {lines, waits {ask id: why}, approved [ask id]}."""
+    needs_owner, title}}. ``dry``: nothing is written. Returns {lines, waits {ask id: why}, approved [ask id]}.
+    CC142: ``holds`` goes to ``auto_approvable``; ``state["auto_holds"]`` {ask id: {key, at}} keeps the hold that kept
+    each plan waiting at its latest tick (dropped once approved, pruned after 24 h, the newest ``AUTO_HOLDS_CAP``),
+    for ``holds_24h``."""
     import prompt_sync as ps
 
     res: dict[str, Any] = {"lines": [], "waits": {}, "approved": []}
+    held = {k: v for k, v in (state.get("auto_holds") or {}).items()
+            if isinstance(v, dict) and _epoch(at) - _epoch(v.get("at")) <= 86400}
     for ref, e in (state.get("sessions") or {}).items():
         mine = [a for a in asks if a.get("prompt") == ref and _epoch(a.get("at")) >= e.get("launched_at", 0) - 1]
         before = e.get("auto_approved") or next((a["id"] for a in mine if a.get("answer") == AUTO_APPROVED), None)
@@ -262,12 +297,14 @@ def auto_approve_pass(state: dict[str, Any], asks: list[dict[str, Any]], prompts
             p = prompts.get(ref)
             text = _plan_text(a.get("file"))
             if p is None:
-                ok, why = False, "the prompt cannot be found"
+                ok, why, key = False, "the prompt cannot be found", "other"
             else:
-                ok, why = auto_approvable(a, p.get("cost"), str(p.get("needs_owner") or ""), text,
-                                          text is not None and len(text) <= text_cap,
-                                          {**e, "auto_approved": before})
+                ok, why, key = _approvable(a, p.get("cost"), str(p.get("needs_owner") or ""), text,
+                                           text is not None and len(text) <= text_cap,
+                                           {**e, "auto_approved": before}, holds)
             if not ok:
+                held.pop(a["id"], None)  # re-inserted, so the newest stay under the cap
+                held[a["id"]] = {"key": key, "at": at}
                 res["waits"][a["id"]] = why
                 res["lines"].append(f"auto-approve holds {ref} plan {a['id']}: {why}")
                 continue
@@ -275,12 +312,15 @@ def auto_approve_pass(state: dict[str, Any], asks: list[dict[str, Any]], prompts
                 res["lines"].append(f"would auto-approve {ref} plan {a['id']}")
                 continue
             answer(a["id"], AUTO_APPROVED, "approve")
+            held.pop(a["id"], None)
             a.update(answer=AUTO_APPROVED, answer_kind="approve")
             e["auto_approved"] = before = a["id"]
             keep_approved(state, {"ref": ref, "title": ps.redact(str(p.get("title") or ""))[:200], "at": at,
                                   "ask_id": a["id"], "text": ps.redact(text or "")[:text_cap]})
             res["approved"].append(a["id"])
             res["lines"].append(f"auto-approved {ref} plan {a['id']}")
+    if not dry:
+        state["auto_holds"] = dict(list(held.items())[-AUTO_HOLDS_CAP:])
     return res
 
 

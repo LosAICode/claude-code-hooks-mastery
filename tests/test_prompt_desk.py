@@ -79,6 +79,8 @@ def test_board_written_atomically_when_sync_off(cbox, tmp_path, capsys):
     assert {"modules", "proofs_owed", "last_deploy", "deploy_ready", "results"} <= set(doc)
     assert any(r["ref"] == "ops/CC99" for r in doc["board"]["start"])
     k = doc["board"]["conduct"]  # CC84: the conductor block, from the same values
+    assert {x: doc["conductor"].pop(x) for x in ("settings", "readonly", "holds_24h")}["holds_24h"] == \
+        {"migration": 0, "restart_deploy": 0, "paid": 0}  # CC142: the Settings tab's part
     assert doc["conductor"] == {
         "enabled": True, "auto_start": True, "auto_approve_plans": False, "cap_mode": k["mode"], "cap": k["cap"],
         "working": k["working"], "cap_max": k["cap_max"], "mem_gb": k["mem_gb"], "stops": []}
