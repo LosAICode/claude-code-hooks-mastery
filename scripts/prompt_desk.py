@@ -376,12 +376,70 @@ def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], result
         conductor: dict[str, Any] | None = None, sessions: dict[str, Any] | None = None,
         needs_all: list[dict[str, Any]] | None = None, done_recent: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """The ``board.json`` document. CC87: ``sessions`` is beside ``board``, not in it: it moves every turn, and
-    ``board`` is hashed for the billed sync. CC99: so are ``needs_all`` and ``done_recent``."""
+    ``board`` is hashed for the billed sync. CC99: so are ``needs_all`` and ``done_recent``. CC126: so are
+    ``rank_needs``' blocks (only with ``needs_all``: without it the page draws its old list)."""
+    ranked = rank_needs(board or {}, needs_all) if needs_all is not None else {"needs_all": None}
     return fit_questions(fit_sessions({
         "v": 1, "written_at": _iso(now), "conductor": conductor, "sessions": sessions, "board": board,
-        "needs_all": needs_all, "done_recent": done_recent,
+        **ranked, "done_recent": done_recent,
         **{k: extras.get(k) for k in ("modules", "proofs_owed", "last_deploy", "deploy_ready", "deploy_asked")},
         "results": results[-RESULTS_CAP:]}))
+
+
+NOW_CAP = 7  # CC126: the most the Now tab shows before its groups
+GROUP_OF = {"decision": "decision", "escalated": "decision", "ready": "decision", "waiting": "waiting",
+            "blocked": "blocked", "held": "blocked", "filed": "filed"}  # any other needs kind: the owner's hands
+GROUPS = ("decision", "hands", "waiting", "stalled", "blocked")
+WINDOW = 1000  # holding the next deploy window outranks any count of prompts
+
+
+def _card_group(c: dict[str, Any]) -> str:
+    if c.get("kind") == "hand":
+        return "waiting"  # a session waiting in a terminal
+    if c.get("kind") == "question" and str(c.get("text") or "").startswith("stalled:"):
+        return "stalled"  # the conductor's own card (prompt_conduct.CONDUCTOR_TEXT), not a decision
+    return "decision"  # plan, cost, question, review
+
+
+def _unblocks(it: dict[str, Any]) -> tuple[int, str]:
+    """``(rank, unblocks)``: the prompts it frees (``blocks``, or ``held_refs`` when longer), +``WINDOW`` when it
+    holds the next deploy window; ``unblocks`` names the first three."""
+    held = [str(r) if str(r).rsplit("/", 1)[-1].isdigit() else str(r).rsplit("/", 1)[-1]
+            for r in it.get("held_refs") or []]  # INT4, but comms/14
+    n = max(int(it.get("blocks") or 0), len(held))
+    window = it.get("blocks_window") or ("holds the next deploy" if it.get("kind") == "deploy" else "")
+    words = ""
+    if n:
+        verb = "ships" if it.get("kind") == "restart plan" else "unblocks"
+        words = f"{verb} {n}: " + ", ".join(held[:3]) + (" …" if n > 3 else "")
+    return n + (WINDOW if window else 0), "; ".join(w for w in (window, words) if w)
+
+
+def rank_needs(board: dict[str, Any], needs_all: list[dict[str, Any]]) -> dict[str, Any]:
+    """CC126 (owner 12-08: "focus on the blockers"): every ``needs_all`` row gains ``rank``, ``group`` and
+    ``unblocks``; ``needs_cards`` gives the same for each open ask card (by id); ``needs_now`` lists the ``NOW_CAP``
+    highest ranks (``{src: need|card, id, group, rank, unblocks}``; oldest first on a tie, a ``dup`` or ``filed`` row
+    never, a stalled card only when nothing else waits); ``needs_counts`` counts each of ``GROUPS``."""
+    rows = []
+    for r in needs_all:
+        rank, words = _unblocks(r)
+        rows.append({**r, "rank": rank, "group": GROUP_OF.get(str(r.get("kind")), "hands"), "unblocks": words})
+    cards = {}
+    for c in board.get("cards") or []:
+        if not c.get("sent") and c.get("id"):
+            rank, words = _unblocks(c)
+            cards[str(c["id"])] = {"group": _card_group(c), "rank": rank, "unblocks": words, "at": c.get("at") or ""}
+    pool = [{"src": "need", "id": str(r.get("id") or ""), "group": r["group"], "rank": r["rank"],
+             "unblocks": r["unblocks"], "at": r.get("at") or ""} for r in rows if not r.get("dup") and r["group"] != "filed"]
+    pool += [{"src": "card", "id": k, **v} for k, v in cards.items()]
+    pool.sort(key=lambda p: (-p["rank"], p["at"] == "", p["at"]))
+    counts = dict.fromkeys(GROUPS, 0)
+    for p in pool:
+        counts[p["group"]] += 1
+    top = [p for p in pool if p["group"] != "stalled"] or pool
+    return {"needs_all": rows, "needs_now": [{k: v for k, v in p.items() if k != "at"} for p in top[:NOW_CAP]],
+            "needs_counts": counts, "needs_cards": {k: {x: v[x] for x in ("group", "rank", "unblocks")}
+                                                    for k, v in cards.items()}}
 
 
 def fit_questions(doc: dict[str, Any]) -> dict[str, Any]:
