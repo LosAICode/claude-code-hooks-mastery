@@ -4016,6 +4016,30 @@ def set_auto_start(on: bool) -> Path:
     return _set_conduct_key("auto_start", lambda _: on)[0]
 
 
+def set_auto_approve_hold(reason: str, on: bool) -> Path:
+    """CC142 ``conduct auto-approve hold <reason> on|off``: write ``prompts.conduct.auto_approve_holds.<reason>``, the
+    only value it changes; ValueError (nothing written) for a reason outside ``prompt_conduct.HOLDS``."""
+    import prompt_conduct as pcd
+
+    if reason not in pcd.HOLDS:
+        raise ValueError(f"no auto-approve hold {reason!r}")
+    return _set_conduct_key("auto_approve_holds",
+                            lambda cur: {**(cur if isinstance(cur, dict) else {}), reason: bool(on)})[0]
+
+
+def set_conduct_setting(key: str, value: bool) -> Path:
+    """CC142: the desk's ``setting`` press: one key of ``prompt_desk.SETTING_KEYS`` through its own setter; ValueError
+    (nothing written) for any other key."""
+    import prompt_desk as pdesk
+
+    if key not in pdesk.SETTING_KEYS:
+        raise ValueError(f"setting {key!r} is not allowed")
+    if key.startswith("auto_approve_holds."):
+        return set_auto_approve_hold(key.split(".", 1)[1], value)
+    return {"auto_start": set_auto_start, "auto_approve_plans": set_auto_approve_plans,
+            "enabled": set_conduct_enabled}[key](bool(value))
+
+
 def set_conduct_only(edit: Callable[[list[str]], list[str]]) -> list[str]:
     """CC64: the conductor's queue ``prompts.conduct.only`` = ``edit(current)`` under the config lock; the new list."""
     return _set_conduct_key("only", lambda cur: edit(list(cur) if isinstance(cur, list) else []))[1]
@@ -4673,6 +4697,18 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
         return 0
+    if args.switch == "auto-approve" and args.ref == "hold":  # CC142: one named hold
+        import prompt_conduct as pcd
+
+        more = list(getattr(args, "more", None) or [])
+        reason = more[0].replace("-", "_") if more else ""
+        if len(more) != 2 or reason not in pcd.HOLDS or more[1] not in ("on", "off"):
+            print("conduct auto-approve hold needs migration, restart-deploy or paid, then on or off", file=sys.stderr)
+            return 1
+        path = set_auto_approve_hold(reason, more[1] == "on")
+        print(f"auto-approve hold {reason} {more[1].upper()}: prompts.conduct.auto_approve_holds.{reason} = "
+              f"{more[1] == 'on'} in {path}")
+        return 0
     if args.switch == "auto-approve":  # CC77
         if args.ref not in ("on", "off"):
             print("conduct auto-approve needs on or off", file=sys.stderr)
@@ -4802,6 +4838,23 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             set_auto_approve_plans(on_)
             c["auto_approve_plans"] = on_
 
+        def setting(key: str, on_: bool) -> tuple[bool, str]:  # CC142: the Settings tab's press, for this tick too
+            if key == "enabled":  # Pause all's path and its way back
+                (resume_on if on_ else pause_off)()
+                return True, f"conduct: {'ON' if on_ else 'OFF'}"
+            try:
+                set_conduct_setting(key, on_)
+            except ValueError as e:
+                return False, f"setting: {e}"
+            if key.startswith("auto_approve_holds."):
+                hold = key.split(".", 1)[1]
+                c["auto_approve_holds"] = {**c["auto_approve_holds"], hold: on_}
+                words = f"auto-approve hold {hold.replace('_', ' ')}"
+            else:
+                c[key] = on_
+                words = {"auto_start": "auto start", "auto_approve_plans": "auto-approve plans"}[key]
+            return True, f"{words}: {'ON' if on_ else 'OFF'}"
+
         def resume_on() -> None:  # CC84: the way back from pause, for this tick too
             set_conduct_enabled(True)
             c["enabled"] = True
@@ -4885,7 +4938,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                                                stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
                                                message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
                                                filed=filed, decision=decision, adopt=adopt,
-                                               deploy_request=deploy_request,
+                                               deploy_request=deploy_request, setting=setting,
                                                route=(lambda g: None if str(g.get("ask_id")) in server_asks
                                                       else bridge.owner(g, snap)) if snap else None)
             except OSError as e:
@@ -4902,7 +4955,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             auto.update(pcd.auto_approve_pass(
                 state, inp["asks"], {ref_of(p): {"cost": meta_str(p, "cost"), "needs_owner": open_needs(p),
                                                  "title": p.title or p.name} for p in view.prompts},
-                int(scfg["text_cap"]), bool(args.dry_run), answer, _iso(view.now)))
+                int(scfg["text_cap"]), bool(args.dry_run), answer, _iso(view.now), holds=c["auto_approve_holds"]))
             if auto["approved"]:
                 inp["asks"] = pa.load()
         inp["adopt"] = adopt_inputs(view, list(state.get("adopt") or []), c)  # CC70: after this tick's presses
@@ -4961,7 +5014,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             try:
                 pdesk.write_board(dcfg["dir"], pdesk.doc(
                     view.now, built[0], extras, bridge.results(pdesk.load_results(dcfg["dir"]), snap),
-                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions, **blocks))
+                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"],
+                                    pdesk.settings_block(c, pcd.holds_24h(out["state"], view.now))),
+                    sessions, **blocks))
                 desk["written_at"] = view.now
             except OSError as e:
                 errors.append(f"desk: board.json not written: {type(e).__name__}")
@@ -7448,11 +7503,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                                                    "adopt", "builder-host"],
                      help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
                           "close: start nothing (CC66); auto-start on|off: off = only what you queued starts (CC84); "
-                          "auto-approve on|off: plans inside the rails (CC77); "
+                          "auto-approve on|off: plans inside the rails (CC77); auto-approve hold "
+                          "migration|restart-deploy|paid on|off: one switchable rail (CC142); "
                           "adopt <ref>: the next tick takes over an on-branch prompt with no live holder (CC70); "
                           "builder-host server|laptop --owner: who starts prompts (CC115)")
     cnd.add_argument("ref", nargs="?", help="add|remove|adopt: the prompt (module/ID, file name or path); "
-                                            "auto-start|auto-approve: on or off; builder-host: server or laptop")
+                                            "auto-start|auto-approve: on or off (auto-approve: or hold); "
+                                            "builder-host: server or laptop")
+    cnd.add_argument("more", nargs="*", metavar="REASON ON|OFF",
+                     help="auto-approve hold: migration, restart-deploy or paid, then on or off (CC142)")
     cnd.add_argument("--owner", metavar="WORDS", help="builder-host: the owner's words, quoted (checked like hold's)")
     cnd.add_argument("--open", action="store_true",
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")

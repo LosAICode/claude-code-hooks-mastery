@@ -120,7 +120,7 @@ python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # at
 python3 scripts/command_center.py claim <ref> --laptop laptop/<name> | claim <ref> --release   # hold a pending prompt for laptop hand work / give it back (CC108)
 python3 scripts/command_center.py adopt-branch <ref> [--repo PATH] [--no-commit]   # a laptop hold's pushed branch → <worktree_root>/<module>-<id>-laptop, running under this session (CC108)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off | conduct auto-approve hold migration|restart-deploy|paid on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py accept <ref> | drop <ref> | merge <ref> --into <ref2>  # the owner's answer to a prompt a session filed (CC78)
 python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
@@ -1860,6 +1860,13 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
     sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
     because the board is hashed for the billed sync.
+    CC142 adds three fields for the page's Settings tab (`prompt_desk.settings_block`, from the tick's config and its
+    own record):
+    - `settings`: `{enabled, auto_start, auto_approve_plans, auto_approve_holds: {migration, restart_deploy, paid}}`,
+      all true or false. These are the switches a `setting` press writes.
+    - `readonly`: `{plan_model, build_model, build_effort, cap_mode, cap}`. The page shows them; no press changes them.
+    - `holds_24h`: `{migration, restart_deploy, paid}`, how many plans each hold kept waiting in the last 24 hours
+      (`prompt_conduct.holds_24h`, see "Auto-approve plans").
   - `sessions` (CC87) is every session: `{counts, rows}`. One row per session `claude agents --json` lists or the
     conductor holds, with or without a process: `{sid, sid_full, origin (conductor | hand | sync), ref, title, group,
     why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit, watch}`.
@@ -1939,7 +1946,14 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     (`prompt_requests.desk_ask`), never a request row: it names no prompt, changes no deploy-ready verdict and runs
     nothing. `/cc requests` lists the asks since the last deploy record under "From the desk"; `board.json` carries the
     newest as `deploy_asked: {at, line, n}` until that record. A restart still needs the owner's words in a session.
-  - These three refuse any field outside `v, id, kind, at, by` and their own: such a file is `.bad`. The older kinds
+  - `setting` (CC142): `key` and `value`. `key` is one of `prompt_desk.SETTING_KEYS`: `auto_start`,
+    `auto_approve_plans`, `enabled`, `auto_approve_holds.migration`, `auto_approve_holds.restart_deploy`,
+    `auto_approve_holds.paid`. Any other key is `.bad` ("setting key is not allowed"). `value` must be JSON `true` or
+    `false`; a string or a number is `.bad`. The tick's `setting` callback writes that one key through
+    `command_center.set_conduct_setting` and changes this tick's config too. `enabled` takes Pause all's path (`pause`)
+    or its way back (`resume`). The result reads `<plain words>: ON|OFF`. Models, effort and cap are not settings: no
+    press changes them.
+  - These four refuse any field outside `v, id, kind, at, by` and their own: such a file is `.bad`. The older kinds
     keep their CC72 shape.
 
   `start` (or the Artifact's adopt) of a **parked** prompt resumes its own conversation (CC89, `unpark`): it records one
@@ -2048,9 +2062,29 @@ Everything else still waits for the owner.
 - **The tick's lines.** The `Conduct ·` header ends with `auto-approve plans ON|OFF`. Each approval prints
   `auto-approved <ref> plan <id>`. `--dry-run` answers nothing and prints `would auto-approve …` or `auto-approve
   holds …`. `--json` has an `auto_approve` key: `{on, lines, waits, approved}`.
+- **Holds the owner can switch off (CC142).** Three rails have a name: `migration` (a database migration),
+  `restart_deploy` (a restart or deploy) and `paid` (the prompt costs credits). They live in
+  `prompts.conduct.auto_approve_holds` (`prompt_conduct.HOLDS`). Each is ON by default, and a missing name means ON.
+  With one switched off, that rail is skipped: a plan that mentions a migration, say, is approved when every other
+  rail holds. If the plan also mentions a later group, that group's reason is given. With every hold on, the reasons
+  and the tick's lines are the same as before.
+  - **Never switchable:** a non-plan ask, an answered ask, a session not at its plan, `needs_owner`, an unreadable
+    plan, a plan too long to show whole, deleting data, a site build, one auto-approval per session, and the conductor
+    being on.
+  - **Switches:** `cc conduct auto-approve hold migration|restart-deploy|paid on|off` (`restart_deploy` is accepted
+    too), or a desk `setting` press with key `auto_approve_holds.<name>`. Both write through
+    `command_center.set_auto_approve_hold`, which changes that one name only. `cc conduct auto-approve on|off` is
+    unchanged.
+  - **Approving a plan runs no deploy and applies no migration.** The session only goes on to build. Its restarts and
+    migrations still go through `/deploy`, the deploy windows and the guards in CLAUDE.md §3 and §4.
+  - **Counts.** Each tick (not `--dry-run`) records which hold kept each plan waiting:
+    `conductor.json › auto_holds` = `{ask id: {key, at}}`. `key` is `migration`, `restart_deploy`, `paid` or `other`.
+    A plan's row is overwritten each tick, dropped when it is auto-approved, and pruned after 24 hours (the newest 500
+    are kept). `prompt_conduct.holds_24h(state, now)` counts the plans per named hold over the last 24 hours. The desk
+    board carries the counts as `conductor.holds_24h`. The log (`/var/log/cc-conduct.log`) is never read for them.
 
 Tests: `tests/test_conduct_auto_approve.py`, plus
-`tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter`.
+`tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter` and the CC142 `setting` tests there.
 
 ## Fix prompts a session files (CC78, 2026-12-02)
 

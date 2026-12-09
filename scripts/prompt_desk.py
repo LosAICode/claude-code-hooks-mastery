@@ -19,8 +19,8 @@ Kinds: ``answer`` (``ask_id``, ``answer_kind`` approve|change|hold, ``text``), `
 ``auto_approve`` (``text`` on|off), ``stop`` (``sid``) and ``message`` (``sid``, ``text``; CC89), ``sid`` a full session
 id; CC78: ``accept`` / ``drop`` (``ref``) and ``merge`` (``ref``, ``into``); CC75: ``decision`` (``ref`` and one of
 ``text`` or ``answers`` ``{"<part n>": words}``: CC71's ``write_needs_answer``), ``adopt`` (``ref``: CC70's
-``adopt_queue``) and ``deploy_request`` (``text`` optional: one owner note, ``prompt_requests.desk_ask``). These three
-refuse any field outside their own. No kind restarts a unit or spends credits. The only command a kind runs itself is ``stop``'s: one ``claude stop <short
+``adopt_queue``) and ``deploy_request`` (``text`` optional: one owner note, ``prompt_requests.desk_ask``); CC142:
+``setting`` (``key`` one of ``SETTING_KEYS``, ``value`` true|false). These four refuse any field outside their own. No kind restarts a unit or spends credits. The only command a kind runs itself is ``stop``'s: one ``claude stop <short
 id>``, for a background session this tick listed.
 Inbox presses never read or move the Artifact's ``start_applied_at`` mark: they are ordered by their own ``at``.
 """
@@ -48,10 +48,15 @@ FILE_MAX = 700_000  # CC87: board.json's size, in bytes
 ROWS_KEPT = 200
 KINDS = ("answer", "start", "cancel", "remove", "queue", "pause", "resume", "auto_start", "auto_approve", "stop",
          "message", "accept", "drop", "merge",  # CC78: these three answer a prompt a session filed
-         "decision", "adopt", "deploy_request")  # CC75
+         "decision", "adopt", "deploy_request",  # CC75
+         "setting")  # CC142
 BASE_FIELDS = frozenset(("v", "id", "kind", "at", "by"))
 NEW_FIELDS = {"decision": frozenset(("ref", "text", "answers")), "adopt": frozenset(("ref",)),
-              "deploy_request": frozenset(("text",))}  # CC75: any other field makes the file .bad
+              "deploy_request": frozenset(("text",)),  # CC75: any other field makes the file .bad
+              "setting": frozenset(("key", "value"))}  # CC142: likewise
+# CC142: the conductor switches a ``setting`` press may write (``prompts.conduct.<key>``), each true or false
+SETTING_KEYS = ("auto_start", "auto_approve_plans", "enabled", "auto_approve_holds.migration",
+                "auto_approve_holds.restart_deploy", "auto_approve_holds.paid")
 PART = re.compile(r"^[1-9][0-9]{0,2}$")
 SID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -162,9 +167,13 @@ def check(got: Any, stem: str, known_ref: Callable[[str], bool]) -> str | None:
 
 def _check_new(kind: str, got: dict[str, Any], known_ref: Callable[[str], bool]) -> str | None:
     """CC75: ``decision`` (``ref``, one of ``text`` or ``answers`` {part number: words}), ``adopt`` (``ref``),
-    ``deploy_request`` (``text`` optional)."""
+    ``deploy_request`` (``text`` optional); CC142: ``setting`` (``key`` in ``SETTING_KEYS``, ``value`` true|false)."""
     if kind == "deploy_request":
         return None
+    if kind == "setting":
+        if got.get("key") not in SETTING_KEYS:
+            return "setting key is not allowed"
+        return None if isinstance(got.get("value"), bool) else "setting value must be true or false"
     if not (isinstance(got.get("ref"), str) and got["ref"]):
         return "missing ref"
     if not known_ref(got["ref"]):
@@ -206,15 +215,21 @@ def apply(got: dict[str, Any], open_ids: set[str], answer: Callable[[str, str, s
           filed: Callable[[str, str, str | None], tuple[bool, str]] | None = None,
           decision: Callable[[str, str | dict[str, str]], tuple[bool, str]] | None = None,
           adopt: Callable[[str], tuple[bool, str]] | None = None,
-          deploy_request: Callable[[str], tuple[bool, str]] | None = None) -> tuple[bool, str]:
+          deploy_request: Callable[[str], tuple[bool, str]] | None = None,
+          setting: Callable[[str, bool], tuple[bool, str]] | None = None) -> tuple[bool, str]:
     """One valid press through ``prompt_sync``'s shared functions; ``(ok, text)``. Anything else raised propagates.
     CC77: ``auto_approve`` is the same setter ``cc conduct auto-approve on|off`` calls;
     CC84: ``resume_on`` is ``cc conduct on``'s and ``auto_start`` ``cc conduct auto-start on|off``'s;
     CC89: ``stop`` and ``message`` are ``command_center.desk_stop`` and ``desk_message``;
     CC78: ``filed(kind, ref, into)`` calls what ``cc accept|drop|merge`` call;
     CC75: ``decision(ref, text | {part: words})`` is CC71's ``write_needs_answer``, ``adopt(ref)`` CC70's
-    ``adopt_queue`` and ``deploy_request(text)`` writes the owner's note (``prompt_requests.desk_ask``)."""
+    ``adopt_queue`` and ``deploy_request(text)`` writes the owner's note (``prompt_requests.desk_ask``);
+    CC142: ``setting(key, value)`` is ``command_center.set_conduct_setting``, for a key in ``SETTING_KEYS`` only."""
     kind = got["kind"]
+    if kind == "setting":
+        if got.get("key") not in SETTING_KEYS or not isinstance(got.get("value"), bool):  # the check's, again
+            return False, "setting: key is not allowed"
+        return setting(got["key"], got["value"]) if setting else (False, "setting: not available here")
     if kind == "decision":
         words = got["answers"] if got.get("answers") is not None else got["text"]
         return decision(got["ref"], words) if decision else (False, "decision: not available here")
@@ -275,7 +290,8 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
             decision: Callable[[str, str | dict[str, str]], tuple[bool, str]] | None = None,
             adopt: Callable[[str], tuple[bool, str]] | None = None,
             deploy_request: Callable[[str], tuple[bool, str]] | None = None,
-            route: Callable[[dict[str, Any]], str | None] | None = None) -> dict[str, int]:
+            route: Callable[[dict[str, Any]], str | None] | None = None,
+            setting: Callable[[str, bool], tuple[bool, str]] | None = None) -> dict[str, int]:
     """Apply every press in ``inbox/``, oldest ``at`` first; results go to ``results.json``. The counts:
     ``{"taken", "bad", "failed", "left"}`` (``left`` = still in the inbox after this tick). CC115: ``route(press)``
     names the host an ``answer``, ``stop``, ``message``, ``start`` or ``adopt`` press is for (None: this server's);
@@ -325,7 +341,7 @@ def take_in(directory: str | Path, now: float, open_ids: set[str], answer: Calla
             continue
         try:
             ok, text = apply(got, open_ids, answer, pause_off, queue_op, auto_approve, resume_on, auto_start,
-                             stop, message, filed, decision, adopt, deploy_request)
+                             stop, message, filed, decision, adopt, deploy_request, setting)
         except Exception as e:  # noqa: BLE001 - the file stays; the next tick tries again
             rows = [r for r in rows if r.get("id") != fid]  # one row per waiting press, not one per tick
             rows.append(_row(fid, got["kind"], got["at"], now, False, f"not applied, kept: {type(e).__name__}: {e}"))
@@ -363,13 +379,30 @@ def prune(inbox: Path, now: float) -> int:
     return gone
 
 
-def conductor(board: dict[str, Any], auto_start: bool, stops: list[str]) -> dict[str, Any]:
+def conductor(board: dict[str, Any], auto_start: bool, stops: list[str],
+              settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """CC84: the page's top line, from ``board["conduct"]``, the ``auto_start`` key and the tick's stops. The stops keep
-    their numbers here: this file is never hashed, while ``board["stops"]`` is (a billed sync)."""
+    their numbers here: this file is never hashed, while ``board["stops"]`` is (a billed sync). CC142: ``settings``
+    (``settings_block``) adds its ``settings``, ``readonly`` and ``holds_24h``."""
     k = board["conduct"]
     return {"enabled": k["on"], "auto_start": auto_start, "cap_mode": k["mode"], "stops": list(stops),
             **{x: k[x] for x in ("auto_approve_plans", "cap", "working", "cap_max", "mem_gb")},
-            **({"builder_host": k["builder_host"]} if "builder_host" in k else {})}  # CC115: shown when not server
+            **({"builder_host": k["builder_host"]} if "builder_host" in k else {}),  # CC115: shown when not server
+            **({x: settings[x] for x in ("settings", "readonly", "holds_24h")} if settings else {})}
+
+
+def settings_block(cfg: dict[str, Any], holds_24h: dict[str, int]) -> dict[str, Any]:
+    """CC142: the Settings tab's part of the conductor block, from ``prompt_conduct.config`` and ``holds_24h``: the
+    switches a ``setting`` press writes, what the page shows read-only, and each hold's count over 24 hours."""
+    import prompt_conduct as pcd
+
+    holds = cfg.get("auto_approve_holds") or {}
+    return {"settings": {"enabled": bool(cfg.get("enabled")), "auto_start": bool(cfg.get("auto_start")),
+                         "auto_approve_plans": bool(cfg.get("auto_approve_plans")),
+                         "auto_approve_holds": {h: bool(holds.get(h, True)) for h in pcd.HOLDS}},
+            "readonly": {**{x: str(cfg.get(x) or "") for x in ("plan_model", "build_model", "build_effort",
+                                                                 "cap_mode")}, "cap": int(cfg.get("cap") or 0)},
+            "holds_24h": {h: int(holds_24h.get(h, 0)) for h in pcd.HOLDS}}
 
 
 def doc(now: float, board: dict[str, Any] | None, extras: dict[str, Any], results: list[dict[str, Any]],
