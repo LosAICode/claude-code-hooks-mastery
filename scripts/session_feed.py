@@ -307,15 +307,16 @@ def read(sid8: str) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
-def prune(now: float | None = None, keep_s: int = 86_400) -> list[str]:
-    """Remove feed files not written for ``keep_s``; their names. Never raises."""
+def prune(now: float | None = None, keep_s: int = 86_400, dry: bool = False) -> list[str]:
+    """Remove feed files not written for ``keep_s`` (``dry``: only name them); their names. Never raises."""
     now = time.time() if now is None else now
     gone = []
     try:
         for p in sorted(feed_dir().glob("*.json")):
             try:
                 if p.stat().st_mtime < now - keep_s:
-                    p.unlink()
+                    if not dry:
+                        p.unlink()
                     gone.append(p.name)
             except OSError:
                 continue

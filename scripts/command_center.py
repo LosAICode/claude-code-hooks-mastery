@@ -74,6 +74,7 @@ import cc_proxy  # noqa: E402  (CC111)
 import host_role  # noqa: E402  (CC110)
 import prompt_center as pc  # noqa: E402
 import prompt_issues as pi  # noqa: E402
+import session_feed  # noqa: E402  (CC138)
 from session_tracker import _second_claim_warning, attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
 import cc_render  # noqa: E402  (CC39: every word the view prints)
 from cc_render import (  # noqa: E402,F401  (CC39: moved there; still importable from here)
@@ -2614,6 +2615,92 @@ def cmd_where(view: View, args: argparse.Namespace) -> int:
                        ("readme", root / "README.md"), ("project_guide", repo / "CLAUDE.md")):
         print(f"{key}: {value}")
     return 0
+
+
+_watch_sleep = time.sleep  # CC138: ``watch --follow``'s poll wait (tests swap it)
+
+
+def watch_feed(view: View, target: str) -> tuple[Path, dict[str, Any]]:
+    """CC138: the feed file ``target`` names and its doc: a session id prefix (4+ chars) of exactly one feed, else a
+    prompt (``find_prompt``) whose holder has a feed. Raises LookupError with one plain line."""
+    d = session_feed.feed_dir()
+    if re.fullmatch(r"[\w-]{4,}", target):
+        hits = sorted(p for p in d.glob("*.json") if p.stem.startswith(target[:8]))
+        if len(hits) > 1:
+            raise LookupError(f"{target!r} is ambiguous: " + ", ".join(p.stem for p in hits))
+        if hits:
+            doc = session_feed.read(hits[0].stem)
+            if doc is None:
+                raise LookupError(f"the feed of session {hits[0].stem} is unreadable")
+            return hits[0], doc
+    try:
+        p = find_prompt(view, target)
+    except LookupError as e:
+        raise LookupError(f"no session feed or prompt matches {target!r}") from e
+    holder = str(p.meta.get("session_id") or "")
+    if not holder:
+        raise LookupError(f"no session holds {ref_of(p)}")
+    doc = session_feed.read(holder[:8])
+    if doc is None:
+        raise LookupError(f"session {holder[:8]} (holds {ref_of(p)}) has no feed yet")
+    return d / f"{holder[:8]}.json", doc
+
+
+def watch_lines(doc: dict[str, Any], sid8: str) -> list[str]:
+    """CC138: the feed as plain lines: header, ``now``, ``waits`` (recomputed from the tracker), one block per step."""
+    import session_tracker
+
+    ref, sid = str(doc.get("ref") or ""), str(doc.get("sid") or "")
+    waits = str(doc.get("waits") or "")
+    try:
+        s = session_tracker.load_session(sid) if sid else None
+        if s:
+            waits = session_feed.waits_of(s, ref)
+    except Exception:  # noqa: BLE001 - the stored value stands
+        pass
+    model = f"{doc.get('model') or '?'}/{doc.get('effort') or '?'}"
+    lines = [f"{sid8}  {ref or '-'}  {model}  {doc.get('tty') or 'no tty'}  {doc.get('worktree') or '-'}  "
+             f"written {doc.get('written_at') or '?'}", f"now: {doc.get('now') or '-'}", f"waits: {waits or '-'}"]
+    for step in doc.get("steps") or []:
+        try:
+            at = datetime.fromisoformat(str(step.get("at")).replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+        except (TypeError, ValueError):
+            at = "--:--:--"
+        head = f"{at}  {str(step.get('kind') or '?'):<5} "
+        text = str(step.get("text") or "").splitlines() or [""]
+        if step.get("result"):
+            text[-1] += f"  → {step['result']}"
+        lines += [head + text[0], *(" " * len(head) + t for t in text[1:])]
+    return [session_feed.scrub(ln) for ln in lines]
+
+
+def cmd_watch(view: View, args: argparse.Namespace) -> int:
+    """CC138: print a session's feed (its own PostToolUse/Stop hooks write it); ``--follow`` reprints on change.
+    Read-only: nothing is written, nothing is sent to the session."""
+    try:
+        path, doc = watch_feed(view, args.target.strip())
+    except LookupError as e:
+        print(str(e).splitlines()[0], file=sys.stderr)
+        return 2
+    print("\n".join(watch_lines(doc, path.stem)), flush=True)
+    if not args.follow:
+        return 0
+    seen = None
+    with contextlib.suppress(OSError):
+        seen = path.stat().st_mtime
+    try:
+        while True:
+            _watch_sleep(1)
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime != seen:
+                seen = mtime
+                doc = session_feed.read(path.stem) or doc
+                print("\n" + "\n".join(watch_lines(doc, path.stem)), flush=True)
+    except KeyboardInterrupt:
+        return 0
 
 
 def session_prompts(view: View, sid: str | None) -> list[pc.Prompt]:
@@ -5375,6 +5462,7 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
         sid = str(a["sessionId"])
         found.setdefault(sid, (retired.get(sid, ""), None, a))
     open_asks = [a for a in asks if not a.get("answer_kind")]
+    watch = session_feed.feed_dir()  # CC138: ``watch`` = this session has a feed (``cc watch``)
     rows = []
     for sid, (ref, e, agent) in [*found.items(), *unborn]:
         t, act = trackers.get(sid, {}), activity.get(sid, {})
@@ -5398,7 +5486,8 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
             "last_text": ps.redact(act.get("last_text") or "")[-SESSION_TEXT_CAP:],  # redacted first: no half secret
             "cwd": str(t.get("worktree") or act.get("cwd") or (agent or {}).get("cwd") or ""),
             "branch": str(t.get("branch") or act.get("branch") or ""),
-            "last_commit": ps.redact(t.get("last_commit") or "")[:160]})
+            "last_commit": ps.redact(t.get("last_commit") or "")[:160],
+            "watch": (watch / f"{sid[:8]}.json").is_file() if sid else False})
     rows.sort(key=lambda r: (SESSION_GROUPS.index(r["group"]), r["ref"], r["sid_full"]))
     counts = {g: sum(r["group"] == g for r in rows) for g in SESSION_GROUPS}
     return {"counts": {**counts, "total": len(rows)}, "rows": rows}
@@ -7271,6 +7360,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     sub.add_parser("next-cache", help="CC56: rewrite <tracker>/next.json (the status line's next: segment) and push "
                                       "each new owner change once (cron every 10 min, deploy windows, the night)")
     sub.add_parser("where", help="CC57: the config file in use, the project repo and its prompts folder")
+    wa = sub.add_parser("watch", help="CC138: what a session is doing now (its feed: last 20 steps, scrubbed); read-only")
+    wa.add_argument("target", help="the session id (4+ chars of it) or the prompt it holds (module/ID or ID)")
+    wa.add_argument("--follow", action="store_true", help="reprint when the feed changes (Ctrl-C ends)")
     dr_ = sub.add_parser("doctor", help="CC57: check the install (tools, config, settings, hooks, Command Center); "
                                         "PASS/WARN/FAIL, each problem with its fix")
     dr_.add_argument("--json", action="store_true")
@@ -7672,6 +7764,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_audit(view, args)
     if args.cmd == "where":
         return cmd_where(view, args)
+    if args.cmd == "watch":
+        return cmd_watch(view, args)
     if args.cmd == "map-check":
         return cmd_map_check(view, args)
     if args.cmd == "board-check":
