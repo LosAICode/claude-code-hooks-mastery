@@ -241,3 +241,191 @@ def test_board_shows_the_toggle_the_plans_and_why_a_plan_waits(cbox, tmp_path, c
     (card,) = [x for x in board["cards"] if x.get("id") == ask["id"]]
     assert card["auto_wait"] == "the plan mentions a database migration"
     assert pa.load()[0]["answer_kind"] is None
+
+
+# --- CC142: named holds, the tick's 24-hour record, the config writers and the CLI twin --------------------------------
+
+ALL_OFF = {"migration": False, "restart_deploy": False, "paid": False}
+LATE = "2026-10-31T16:00:01"  # NOW + 1 day + 1 s: past the 24-hour window
+SOON = "2026-10-30T17:00:00"  # NOW + 1 h
+
+
+def approvable(plan, cost="0 credits", needs="", holds=None, e=None):
+    return pcd.auto_approvable(plan_ask(), cost, needs, plan, True, e or entry("ops/CC9", "s9"), holds=holds)
+
+
+@pytest.mark.parametrize("plan,cost,key,why", [
+    ("# plan\n2. apply the migration\n", "0 credits", "migration", "the plan mentions a database migration"),
+    ("# plan\n2. then restart the web\n", "0 credits", "restart_deploy", "the plan mentions a restart or deploy"),
+    ("# plan\n2. write it\n", "40 credits per run", "paid", "the prompt costs credits (credits)"),
+])
+def test_each_hold_off_lets_its_plan_through(plan, cost, key, why):
+    assert approvable(plan, cost) == (False, why)  # today's sentence, every hold on
+    assert approvable(plan, cost, holds={}) == (False, why)  # a hold not named stays on
+    others = {k: False for k in ALL_OFF if k != key}
+    assert approvable(plan, cost, holds={**others, key: True}) == (False, why)  # only its own switch lets it through
+    assert approvable(plan, cost, holds={key: False}) == (True, "")
+
+
+def test_a_risky_hold_off_reports_the_next_group():
+    plan = "# plan\n1. write the migration\n2. deploy it\n3. drop table x\n"
+    assert approvable(plan) == (False, "the plan mentions a database migration")
+    assert approvable(plan, holds={"migration": False}) == (False, "the plan mentions a restart or deploy")
+    assert approvable(plan, holds=ALL_OFF) == (False, "the plan mentions deleting data")
+    assert pcd.risky_group(plan) == "a database migration"  # filed_gate's one-argument form is unchanged
+
+
+@pytest.mark.parametrize("plan,needs,why", [
+    ("# plan\n1. go\n", "yes: pick the probe user", "the prompt needs you: yes: pick the probe user"),
+    ("# plan\n1. drop table users\n", "", "the plan mentions deleting data"),
+    ("# plan\n1. truncate the cache\n", "", "the plan mentions deleting data"),
+    ("# plan\n1. start a build\n", "", "the plan mentions a site build"),
+])
+def test_never_switchable_rails_hold_with_every_hold_off(plan, needs, why):
+    assert approvable(plan, needs=needs, holds=ALL_OFF) == (False, why)
+
+
+def test_every_other_rail_holds_with_every_hold_off(tmp_path):
+    ok, why = pcd.auto_approvable(plan_ask(kind="question"), "0 credits", "", "", True, entry("ops/CC9", "s9"),
+                                  holds=ALL_OFF)
+    assert not ok and "always waits" in why
+    assert pcd.auto_approvable(plan_ask(answer_kind="hold"), "0 credits", "", "", True, entry("ops/CC9", "s9"),
+                               holds=ALL_OFF) == (False, "already answered")
+    assert approvable("p", e=entry("ops/CC9", "s9", stage="build"), holds=ALL_OFF) == \
+        (False, "the session is not at its plan")
+    assert pcd.auto_approvable(plan_ask(), "0 credits", "", None, True, entry("ops/CC9", "s9"),
+                               holds=ALL_OFF) == (False, "the plan file cannot be read")
+    assert pcd.auto_approvable(plan_ask(), "0 credits", "", "p", False, entry("ops/CC9", "s9"),
+                               holds=ALL_OFF) == (False, "the plan is too long to show whole")
+    f = plan_file(tmp_path, "# plan\n1. apply the migration\n")
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    rec = Rec()
+    res = pcd.auto_approve_pass(st, [plan_ask("a1", file=f), plan_ask("a2", file=f)], free(), 20000, False, rec,
+                                NOW, holds=ALL_OFF)
+    assert [c[0] for c in rec.calls] == ["a1"] and "already had one" in res["waits"]["a2"]
+
+
+@pytest.mark.parametrize("plan,cost,needs", [
+    ("# plan\n1. go\n", "0 credits", ""), ("# plan\n1. apply the migration\n", "0 credits", ""),
+    ("# plan\n1. deploy\n", "0 credits", ""), ("# plan\n1. go\n", "$2 of AI", ""),
+    ("# plan\n1. go\n", "0 credits", "yes: a user"), ("# plan\n1. delete from users\n", "40 credits", ""),
+])
+def test_all_holds_on_is_today(plan, cost, needs):
+    today = pcd.auto_approvable(plan_ask(), cost, needs, plan, True, entry("ops/CC9", "s9"))  # the old call
+    assert approvable(plan, cost, needs, holds=None) == today
+    assert approvable(plan, cost, needs, holds={"migration": True, "restart_deploy": True, "paid": True}) == today
+
+
+def test_config_merges_a_partial_holds_dict():
+    assert pcd.HOLDS == ("migration", "restart_deploy", "paid")
+    assert pcd.config({})["auto_approve_holds"] == {"migration": True, "restart_deploy": True, "paid": True}
+    got = pcd.config({"conduct": {"auto_approve_holds": {"paid": False, "migration": 0, "bogus": False}}})
+    assert got["auto_approve_holds"] == {"migration": False, "restart_deploy": True, "paid": False}
+    assert pcd.config({"conduct": {"auto_approve_holds": "off"}})["auto_approve_holds"] == \
+        {"migration": True, "restart_deploy": True, "paid": True}
+    assert pcd.DEFAULTS["auto_approve_holds"] == {"migration": True, "restart_deploy": True, "paid": True}
+
+
+def test_auto_holds_record_counts_once_then_drops_on_approval(tmp_path):
+    f = plan_file(tmp_path, "# plan\n1. apply the migration\n")
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    asks = [plan_ask("a1", file=f)]
+    rec = Rec()
+    for at in (NOW, SOON):  # held on two ticks: counted once, at its latest tick
+        pcd.auto_approve_pass(st, asks, free(), 20000, False, rec, at)
+    assert st["auto_holds"] == {"a1": {"key": "migration", "at": SOON}}
+    assert pcd.holds_24h(st, pcd._epoch(SOON)) == {"migration": 1, "restart_deploy": 0, "paid": 0}
+    pcd.auto_approve_pass(st, asks, {"ops/CC9": {**free()["ops/CC9"], "needs_owner": "yes: x"}}, 20000, False, rec,
+                          SOON)
+    assert st["auto_holds"]["a1"]["key"] == "other"  # needs_owner is no named hold
+    assert pcd.holds_24h(st, pcd._epoch(SOON)) == {"migration": 0, "restart_deploy": 0, "paid": 0}
+    pcd.auto_approve_pass(st, asks, free(), 20000, False, rec, SOON, holds={"migration": False})
+    assert [c[0] for c in rec.calls] == ["a1"] and st["auto_holds"] == {}
+
+
+def test_auto_holds_older_than_24h_are_pruned_and_dry_writes_nothing(tmp_path):
+    f = plan_file(tmp_path, "# plan\n1. restart the web\n")
+    paid = {"ops/CC9": {"cost": "40 credits", "needs_owner": "", "title": "Nine"}}
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")},
+          "auto_holds": {"old": {"key": "paid", "at": NOW}, "junk": "x"}}
+    assert pcd.holds_24h(st, pcd._epoch(NOW) + 60) == {"migration": 0, "restart_deploy": 0, "paid": 1}
+    assert pcd.holds_24h(st, pcd._epoch(LATE) + 1) == {"migration": 0, "restart_deploy": 0, "paid": 0}
+    pcd.auto_approve_pass(st, [plan_ask("a1", file=f)], paid, 20000, False, Rec(), LATE)
+    assert st["auto_holds"] == {"a1": {"key": "paid", "at": LATE}}
+    pcd.auto_approve_pass(st, [plan_ask("a1", file=f)], free(), 20000, False, Rec(), LATE)
+    assert st["auto_holds"] == {"a1": {"key": "restart_deploy", "at": LATE}}
+    dry = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+    res = pcd.auto_approve_pass(dry, [plan_ask("a1", file=f)], free(), 20000, True, Rec(), NOW)
+    assert "auto_holds" not in dry and res["waits"] == {"a1": "the plan mentions a restart or deploy"}
+    assert pcd.holds_24h({}, pcd._epoch(NOW)) == {"migration": 0, "restart_deploy": 0, "paid": 0}
+
+
+def test_auto_holds_are_capped(tmp_path):
+    st = {"sessions": {}, "auto_holds": {f"x{i}": {"key": "paid", "at": NOW} for i in range(pcd.AUTO_HOLDS_CAP + 30)}}
+    pcd.auto_approve_pass(st, [], free(), 20000, False, Rec(), NOW)
+    assert len(st["auto_holds"]) == pcd.AUTO_HOLDS_CAP
+
+
+def test_hold_and_setting_writers_change_only_their_own_key(cbox, tmp_path):
+    import command_center as cc
+
+    path = tmp_path / "config.json"
+    before = json.loads(path.read_text())
+    cc.set_auto_approve_hold("migration", False)
+    cc.set_auto_approve_hold("paid", False)
+    after = json.loads(path.read_text())
+    assert after["prompts"]["conduct"].pop("auto_approve_holds") == {"migration": False, "paid": False}
+    assert after == before
+    cc.set_conduct_setting("auto_approve_holds.restart_deploy", False)
+    cc.set_conduct_setting("auto_approve_holds.paid", True)
+    cc.set_conduct_setting("auto_start", False)
+    cc.set_conduct_setting("auto_approve_plans", True)
+    cc.set_conduct_setting("enabled", False)
+    after = json.loads(path.read_text())
+    k = after["prompts"]["conduct"]
+    assert k.pop("auto_approve_holds") == {"migration": False, "paid": True, "restart_deploy": False}
+    assert (k.pop("auto_start"), k.pop("auto_approve_plans"), k.pop("enabled")) == (False, True, False)
+    before["prompts"]["conduct"].pop("enabled")
+    assert after == before
+    raw = path.read_bytes()
+    for key in ("cap", "plan_model", "auto_approve_holds", "auto_approve_holds.bogus", "only"):
+        with pytest.raises(ValueError):
+            cc.set_conduct_setting(key, True)
+    with pytest.raises(ValueError):
+        cc.set_auto_approve_hold("deleting data", False)
+    assert path.read_bytes() == raw
+
+
+def test_cli_hold_twin(cbox, tmp_path, capsys):
+    path = tmp_path / "config.json"
+    before = json.loads(path.read_text())
+    assert run("conduct", "auto-approve", "hold", "migration", "off") == 0
+    out = capsys.readouterr().out
+    assert "prompts.conduct.auto_approve_holds.migration = False" in out and str(path) in out
+    assert run("conduct", "auto-approve", "hold", "restart-deploy", "off") == 0
+    assert run("conduct", "auto-approve", "hold", "paid", "off") == 0
+    assert run("conduct", "auto-approve", "hold", "paid", "on") == 0
+    after = json.loads(path.read_text())
+    assert after["prompts"]["conduct"].pop("auto_approve_holds") == \
+        {"migration": False, "restart_deploy": False, "paid": True}
+    assert after == before
+    raw = path.read_bytes()
+    for bad in (("hold", "deleting", "off"), ("hold", "paid", "maybe"), ("hold", "paid"), ("hold",)):
+        capsys.readouterr()
+        assert run("conduct", "auto-approve", *bad) == 1
+        assert capsys.readouterr().err.strip()
+    assert path.read_bytes() == raw
+    assert run("conduct", "auto-approve", "on") == 0  # the old form keeps working
+    assert json.loads(path.read_text())["prompts"]["conduct"]["auto_approve_plans"] is True
+
+
+def test_tick_passes_the_config_holds(cbox, tmp_path, capsys):
+    ask = to_plan_ask(cbox, tmp_path, plan="# plan\n3. apply the migration\n")
+    assert run("conduct", "auto-approve", "on") == 0
+    assert run("conduct") == 0
+    assert "the plan mentions a database migration" in capsys.readouterr().out
+    assert conductor_state(tmp_path)["auto_holds"][ask["id"]]["key"] == "migration"
+    assert run("conduct", "auto-approve", "hold", "migration", "off") == 0
+    assert run("conduct") == 0
+    assert f"auto-approved ops/CC99 plan {ask['id']}" in capsys.readouterr().out
+    assert conductor_state(tmp_path)["auto_holds"] == {}

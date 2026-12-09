@@ -491,3 +491,97 @@ def test_results_keep_the_last_50(tmp_path):
     r.take(tmp_path)
     got = results(tmp_path)
     assert len(got) == 50 and got[0]["id"] == "x05" and got[-1]["id"] == "x54"
+
+
+# --- CC142: the setting press and the conductor block's settings -------------------------------------------------------
+
+def test_setting_press_goes_through_the_callback(tmp_path):
+    r, seen = Rec(), []
+    assert pdesk.SETTING_KEYS == ("auto_start", "auto_approve_plans", "enabled", "auto_approve_holds.migration",
+                                  "auto_approve_holds.restart_deploy", "auto_approve_holds.paid")
+    for i, key in enumerate(pdesk.SETTING_KEYS):
+        press(tmp_path, f"s{i}", "setting", key=key, value=bool(i % 2))
+    counts = pdesk.take_in(tmp_path, T, set(), r.answer, r.pause_off, r.queue_op, r.known,
+                           setting=lambda k, v: seen.append((k, v)) or (True, f"{k}: {'ON' if v else 'OFF'}"))
+    assert counts["taken"] == 6 and counts["bad"] == 0
+    assert seen == [(k, bool(i % 2)) for i, k in enumerate(pdesk.SETTING_KEYS)]
+    assert results(tmp_path)[-1]["text"] == "auto_approve_holds.paid: ON" and results(tmp_path)[-1]["ok"] is True
+    press(tmp_path, "n1", "setting", key="auto_start", value=True)
+    assert r.take(tmp_path)["taken"] == 1  # no callback: recorded, not applied
+    assert results(tmp_path)[-1] | {"applied_at": ""} == {"id": "n1", "kind": "setting", "at": LATER, "applied_at": "",
+                                                          "ok": False, "text": "setting: not available here"}
+
+
+@pytest.mark.parametrize("kw,why", [
+    ({"key": "cap", "value": True}, "setting key is not allowed"),
+    ({"key": "plan_model", "value": False}, "setting key is not allowed"),
+    ({"key": "auto_approve_holds", "value": False}, "setting key is not allowed"),
+    ({"value": False}, "setting key is not allowed"),
+    ({"key": "auto_start", "value": "off"}, "setting value must be true or false"),
+    ({"key": "auto_start", "value": 0}, "setting value must be true or false"),
+    ({"key": "auto_start"}, "setting value must be true or false"),
+    ({"key": "auto_start", "value": True, "text": "on"}, "unknown field text"),
+    ({"key": "auto_start", "value": True, "ref": "ops/CC1"}, "unknown field ref"),
+])
+def test_bad_setting_press_is_bad_and_calls_nothing(tmp_path, kw, why):
+    r, seen = Rec(), []
+    press(tmp_path, "s", "setting", **kw)
+    counts = pdesk.take_in(tmp_path, T, set(), r.answer, r.pause_off, r.queue_op, r.known,
+                           setting=lambda *a: seen.append(a) or (True, "x"))
+    assert counts["bad"] == 1 and seen == [] and (tmp_path / "inbox" / "s.bad").exists()
+    assert results(tmp_path)[-1]["text"].startswith(f"malformed: {why}")
+
+
+def test_apply_rechecks_the_setting_whitelist():
+    seen = []
+    ok, text = pdesk.apply({"kind": "setting", "key": "cap", "value": True}, set(), None, None, None,
+                           setting=lambda *a: seen.append(a) or (True, "x"))
+    assert not ok and seen == [] and "not allowed" in text
+
+
+SETTINGS = {"settings": {"enabled": True, "auto_start": False, "auto_approve_plans": True,
+                         "auto_approve_holds": {"migration": False, "restart_deploy": True, "paid": True}},
+            "readonly": {"plan_model": "claude-fable-5-2", "build_model": "claude-opus-5-5", "build_effort": "medium",
+                         "cap_mode": "fixed", "cap": 4},
+            "holds_24h": {"migration": 2, "restart_deploy": 0, "paid": 1}}
+
+
+def test_conductor_block_carries_settings_only_when_given():
+    board = {"conduct": {"on": True, "mode": "fixed", "cap": 4, "working": 1, "waiting": 0, "cap_max": 4,
+                         "mem_gb": 6.0, "auto_approve_plans": True}}
+    old = pdesk.conductor(board, False, ["s"])
+    assert set(old) == {"enabled", "auto_start", "cap_mode", "stops", "auto_approve_plans", "cap", "working",
+                        "cap_max", "mem_gb"}
+    got = pdesk.conductor(board, False, ["s"], settings=SETTINGS)
+    assert {k: got.pop(k) for k in ("settings", "readonly", "holds_24h")} == SETTINGS and got == old
+    c = pcd.config({"conduct": {"enabled": True, "auto_start": False, "auto_approve_plans": True,
+                                "auto_approve_holds": {"migration": False}}})
+    assert pdesk.settings_block(c, {"migration": 2, "restart_deploy": 0, "paid": 1}) == SETTINGS
+
+
+def test_setting_press_in_a_tick_writes_one_key_and_the_board_shows_it(cbox, tmp_path, capsys, monkeypatch):
+    import command_center as cc
+
+    path, desk = desk_config(tmp_path, cap=0)
+    before = json.loads(path.read_text())
+    calls, real = [], cc.set_conduct_setting
+    monkeypatch.setattr(cc, "set_conduct_setting", lambda k, v: calls.append((k, v)) or real(k, v))
+    press(desk, "h1", "setting", key="auto_approve_holds.paid", value=False)
+    assert run("conduct") == 0
+    after = json.loads(path.read_text())
+    assert after["prompts"]["conduct"].pop("auto_approve_holds") == {"paid": False} and after == before
+    assert calls == [("auto_approve_holds.paid", False)] and results(desk)[-1]["ok"] is True
+    assert results(desk)[-1]["text"].endswith(": OFF")
+    k = json.loads((desk / "board.json").read_text())["conductor"]
+    assert k["settings"]["auto_approve_holds"] == {"migration": True, "restart_deploy": True, "paid": False}
+    assert k["holds_24h"] == {"migration": 0, "restart_deploy": 0, "paid": 0}
+    assert set(k["readonly"]) == {"plan_model", "build_model", "build_effort", "cap_mode", "cap"}
+    assert k["readonly"]["cap"] == 0
+    press(desk, "e1", "setting", key="enabled", value=False)  # Pause all's path, for this tick too
+    assert run("conduct") == 0
+    assert json.loads(path.read_text())["prompts"]["conduct"]["enabled"] is False
+    k = json.loads((desk / "board.json").read_text())["conductor"]
+    assert k["enabled"] is False and k["settings"]["enabled"] is False
+    press(desk, "e2", "setting", key="enabled", value=True)
+    assert run("conduct") == 0
+    assert json.loads((desk / "board.json").read_text())["conductor"]["settings"]["enabled"] is True
