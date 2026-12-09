@@ -1834,6 +1834,8 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     - `settings`: `{enabled, auto_start, auto_approve_plans, auto_approve_holds: {migration, restart_deploy, paid}}`,
       all true or false. These are the switches a `setting` press writes.
     - `readonly`: `{plan_model, build_model, build_effort, cap_mode, cap}`. The page shows them; no press changes them.
+      `cap` and `cap_mode` are the cap in use, the same as the block's own `cap` and `cap_mode` (in auto mode the cap
+      moves with memory); the configured values show only when the board lacks them.
     - `holds_24h`: `{migration, restart_deploy, paid}`, how many plans each hold kept waiting in the last 24 hours
       (`prompt_conduct.holds_24h`, see "Auto-approve plans").
   - `sessions` (CC87) is every session: `{counts, rows}`. One row per session `claude agents --json` lists or the
