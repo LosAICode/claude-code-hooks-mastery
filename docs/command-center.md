@@ -1848,6 +1848,15 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     - `dup: true` marks a ready row whose prompt has its own row too: draw one of them.
     - `write_needs_answer(view, ref, {n: words})` answers parts. The others stay open with their numbers. Each answer
       goes into the notes, up to 1000 characters. `answered: …` is written when no part is left.
+  - CC126 (owner 12-08: "focus on the blockers"), from `prompt_desk.rank_needs`, written only with `needs_all`:
+    - Every `needs_all` row adds `rank` (the prompts it frees, `blocks` or `held_refs` when longer, +1000 when it holds
+      the next deploy window), `group` (`decision`: decision, escalated, ready · `waiting` · `blocked`: blocked, held ·
+      `filed` · `hands`: any other kind) and `unblocks` ("unblocks 6: INT4, INT5, INT6 …"; "ships …" for the restart plan).
+    - `needs_cards` is `{card id: {group, rank, unblocks}}` for each open (unsent) ask card: `stalled` for the conductor's
+      "stalled: …" question, `waiting` for a hand card, `decision` for any other.
+    - `needs_now` is the 7 highest ranks over both, `[{src: need | card, id, group, rank, unblocks}]`, oldest first on a
+      tie. Never a `dup` or `filed` row, and a stalled card only when nothing else waits.
+    - `needs_counts` is `{decision, hands, waiting, stalled, blocked}` over the same. The page's badge is decision + hands.
   - `done_recent` (CC99) is the prompts set `done` in the last 7 days by `updated`, newest first: `{ref, title, at, commit}`.
   - Both are beside `board`, like `sessions`, and a failed one is `null`. If the file is still over 700 KB after `sessions` is
     shortened, the oldest `done_recent` rows go first (`done_recent_cut`), then `needs_all` texts are shortened (`cut`

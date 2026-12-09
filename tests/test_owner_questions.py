@@ -134,7 +134,8 @@ def test_an_oversized_file_says_what_it_cut():
     assert pdesk._size(d) < pdesk.FILE_MAX and d["done_recent_cut"] == 100 - len(d["done_recent"]) > 0
     assert len(d["needs_all"]) == 60 and all(r["cut"] == 9000 - len(r["text"]) > 0 for r in d["needs_all"])
     small = pdesk.doc(T, {"cards": []}, {}, [], None, None, rows[:2], done[:2])
-    assert small["needs_all"] == rows[:2] and small["done_recent"] == done[:2] and "done_recent_cut" not in small
+    plain = [{k: v for k, v in r.items() if k not in ("rank", "group", "unblocks")} for r in small["needs_all"]]  # CC126
+    assert plain == rows[:2] and small["done_recent"] == done[:2] and "done_recent_cut" not in small
 
 
 def test_board_hash_ignores_the_new_blocks(qbox, tmp_path):
