@@ -2885,7 +2885,8 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
     import prompt_plan as pp
 
     prompts = [p for p in view.prompts if not module or p.module == module]
-    out = []
+    out: list[str] = []
+    hand_old: list[str] = []
     for p in prompts:
         raw = str(p.meta.get("status") or "pending")
         if raw in ("on-main", "deployed", "done") and not (pc.commits_of(p.meta) or p.meta.get("commit")):
@@ -2909,9 +2910,23 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
         if ask and p.status not in pc.CLOSED and ask_kind(ask) in ("dependency", "proof"):
             out.append(f"{pi.label(p)}: needs_owner \"{fit(ask, 70)}\" is a {ask_kind(ask)}, not an owner ask; "
                        "move it to notes")
-        if raw == "deployed" and not pp.proof_row(p)["proof"]:
-            out.append(f"{pi.label(p)}: deployed with no proof (no `proof:` line, no live bullet under Done when), "
+        row = pp.proof_row(p) if raw in ("on-main", "deployed") else None
+        if row is not None and not row["proof"]:  # CC128: on-main too
+            out.append(f"{pi.label(p)}: {raw} with no proof (no `proof:` line, no live bullet under Done when), "
                        "so `proofs` can't say how to close it")
+        key = meta_str(p, "proof_class").strip()
+        if key and p.status not in pc.CLOSED and key not in pp.PROOF_CLASSES:
+            out.append(f"{pi.label(p)}: proof_class \"{key}\" is not one of {', '.join(pp.PROOF_CLASSES)} ({p.rel})")
+        elif key == "free-cmd" and p.status not in pc.CLOSED and not meta_str(p, "proof_cmd").strip():
+            out.append(f"{pi.label(p)}: proof_class free-cmd with no proof_cmd: name the probe "
+                       f"(`set {p.module}/{p.id or p.name} {raw} --proof-cmd '<probe>'`) or make it free-hand")
+        deployed_at = pc._parse_iso(p.meta.get("deployed")) if raw == "deployed" else None
+        if (row and row["class"] == "free-hand" and row["rank"] != "proved" and deployed_at
+                and view.now - deployed_at > 7 * 86400):
+            hand_old.append(f"{p.module}/{p.id or p.name}")
+    if hand_old:  # CC128 (d): one line, every ref
+        out.append(f"{len(hand_old)} free-hand proofs deployed more than 7 days ago (a person must do each; give it a "
+                   f"proof_cmd or do it): {', '.join(hand_old)}")
     out += filed_findings(view, prompts)
     history = pd.history_for(view.spec)
     for p in prompts:
@@ -5935,7 +5950,7 @@ def _plan_inputs(view: View, args: argparse.Namespace) -> tuple[list[pc.Prompt],
 
 def _proof_line(r: dict[str, Any]) -> str:
     what = r["proof"] or "(no proof: line and no live bullet under Done when)"
-    return f"  {fit(r['module'] + ' ' + (r['id'] or r['name']), 22):<23}{r['rank']:<8}{fit(what, 110)}" + (
+    return f"  {fit(r['module'] + ' ' + (r['id'] or r['name']), 22):<23}{r['rank']:<8}{r.get('class', ''):<10}{fit(what, 110)}" + (
         f"  · cost: {r['cost']}" if r["cost"] else "") + ("  · auto: proof_cmd runs at deploy" if r.get("auto") else "")
 
 
@@ -6305,7 +6320,9 @@ def cmd_proofs(view: View, args: argparse.Namespace) -> int:
             print("  none")
         return 0
     counts = " · ".join(f"{n} {k}" for k in pp.RANKS if (n := sum(r["rank"] == k for r in rows)))
-    print(f"Proofs owed · {stamp} · {len(rows)} deployed prompts ({counts or 'none'}): proved first, owner last")
+    classes = " · ".join(f"{n} {k}" for k in pp.PROOF_CLASSES if (n := sum(r["class"] == k for r in rows)))
+    print(f"Proofs owed · {stamp} · {len(rows)} deployed prompts ({counts or 'none'}): proved first, owner last"
+          + (f" · class: {classes}" if classes else ""))
     print("\n".join(_proof_line(r) for r in rows) if rows else "  none")
     return 0
 
