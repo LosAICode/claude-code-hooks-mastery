@@ -31,6 +31,15 @@ except Exception:  # the session tracker must never break this hook
     def track(event, payload):
         return None
 
+try:  # CC138: the session feed (scripts/session_feed.py) must never break this hook either
+    _scripts = str(Path(__file__).resolve().parent.parent.parent / "scripts")
+    if _scripts not in sys.path:
+        sys.path.append(_scripts)
+    from session_feed import write_for as feed_write
+except Exception:
+    def feed_write(payload):
+        return None
+
 def get_completion_messages():
     """Return list of friendly completion messages."""
     return [
@@ -174,6 +183,7 @@ def main():
         # Read JSON input from stdin
         input_data = json.load(sys.stdin)
         track("Stop", input_data)
+        feed_write(input_data)
         board_gate = stop_gate(input_data)
         if board_gate:
             print(json.dumps(board_gate))

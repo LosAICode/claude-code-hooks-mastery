@@ -15,11 +15,21 @@ except Exception:  # the session tracker must never break this hook
     def track(event, payload):
         return None
 
+try:  # CC138: the session feed (scripts/session_feed.py) must never break this hook either
+    _scripts = str(Path(__file__).resolve().parent.parent.parent / "scripts")
+    if _scripts not in sys.path:
+        sys.path.append(_scripts)
+    from session_feed import write_for as feed_write
+except Exception:
+    def feed_write(payload):
+        return None
+
 def main():
     try:
         # Read JSON input from stdin
         input_data = json.load(sys.stdin)
         track("PostToolUse", input_data)
+        feed_write(input_data)
         
         # Ensure log directory exists
         log_dir = Path.cwd() / 'logs'

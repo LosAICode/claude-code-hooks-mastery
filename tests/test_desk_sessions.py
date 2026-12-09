@@ -19,7 +19,7 @@ from test_prompt_desk import desk_config
 INPUT = "Claude is waiting for your input"
 PERMISSION = "Claude needs your permission to use Bash"
 FIELDS = {"sid", "sid_full", "origin", "ref", "title", "group", "why", "stage", "tty", "process", "mem_mb", "started",
-          "last_seen", "last_tool", "last_text", "cwd", "branch", "last_commit"}
+          "last_seen", "last_tool", "last_text", "cwd", "branch", "last_commit", "watch"}
 GROUPS = ("working", "waits_for_you", "stalled", "idle", "parked")
 
 
@@ -78,6 +78,14 @@ def test_every_agent_is_in_exactly_one_row():
     assert by[sid(8)]["ref"] == "ops/CC8"
     assert set(got["counts"]) == {*GROUPS, "total"}
     assert got["counts"]["total"] == len(got["rows"]) == sum(got["counts"][g] for g in GROUPS)
+
+
+def test_watch_says_whether_the_session_has_a_feed_file(monkeypatch, tmp_path):
+    """CC138: ``watch`` is true when ``<watch dir>/<sid8>.json`` exists (``cc watch`` and the desk can show it)."""
+    monkeypatch.setenv("CC_WATCH_DIR", str(tmp_path))
+    (tmp_path / f"{sid(1)[:8]}.json").write_text("{}")
+    by = {r["sid_full"]: r for r in build([row(1, pid=1), row(2, pid=2)])["rows"]}
+    assert (by[sid(1)]["watch"], by[sid(2)]["watch"]) == (True, False)
 
 
 def test_a_resumed_copy_found_by_name_is_the_conductors_one_row():
