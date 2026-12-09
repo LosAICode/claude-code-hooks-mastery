@@ -1529,8 +1529,9 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
 - **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (90), `cap_mode`
   (fixed), `mem_floor_gb` (2.5), `cap_max` (4), `owner_starts` ([]), `auto_start` (true, CC84), `stage_minutes`,
   `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
-  `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
-  set it for cron, whose PATH is short).
+  `build_mode` (dontAsk), `build_effort` (medium: a build/question resume passes `--effort`; empty = no flag),
+  `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`: set it for cron, whose
+  PATH is short).
 - **`.claude/conductor-settings.json`**: `env.CC_CONDUCTOR=1` (in case `--bg` does not pass the environment), an
   allow-list seeded from the sessions' commands in the week to 11-27, and a deny list: the owner-quote commands
   (`hold`, `unhold`, `deploy-run`, `requests … --close`, `proofs --legacy … --close`, `park --archive`), every

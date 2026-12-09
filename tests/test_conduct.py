@@ -190,7 +190,8 @@ def test_an_approved_plan_resumes_as_build_on_opus_in_dontask():
     (a,) = [a for a in out["actions"] if a["do"] == "resume"]
     assert a["ask_id"] == "a1" and a["stop"] == "s9"
     assert a["argv"][1:4] == ["--bg", "--resume", "s9"]
-    assert ["--model", "claude-opus-5-5"] == a["argv"][6:8] and ["--permission-mode", "dontAsk"] == a["argv"][8:10]
+    assert ["--model", "claude-opus-5-5"] == a["argv"][6:8] and ["--effort", "medium"] == a["argv"][8:10]
+    assert ["--permission-mode", "dontAsk"] == a["argv"][10:12]
     assert a["argv"][-1] == "Approved. Go ahead." + NOTE
     e = out["state"]["sessions"]["ops/CC9"]
     assert (e["stage"], e["state"], e["retired"], e["stage_at"]) == ("build", "working", ["s9"], T)
@@ -344,8 +345,8 @@ def test_a_tick_launches_then_asks_the_plan_then_resumes_once_then_reclaims(cbox
     assert run("conduct") == 0
     new = argv_lines(tmp_path)[n:]
     assert new[0] == f"stop {sid.split('-')[0]}"  # `claude stop` takes the short id only
-    assert re.match(rf"--bg --resume {sid} -n cc-ops-CC99 --model claude-opus-5-5 --permission-mode dontAsk "
-                    r"--settings \S+ Approved\. Go ahead\.$", new[1])
+    assert re.match(rf"--bg --resume {sid} -n cc-ops-CC99 --model claude-opus-5-5 --effort medium "
+                    r"--permission-mode dontAsk --settings \S+ Approved\. Go ahead\.$", new[1])
     assert pa.load()[0]["applied_at"]
     assert run("conduct") == 0 and argv_lines(tmp_path)[n + 2:] == []
     # the copy shows up under the same name with a new id: the prompt is re-claimed for it
@@ -781,7 +782,8 @@ def test_the_adopted_entry_retires_the_old_id_and_takes_its_stage_from_the_promp
     assert adopt(hs(status="pending", has_plan=True))["entry"]["stage"] == "plan"
     out = adopt(hs(has_plan=True))
     assert out["entry"]["stage"] == "build"
-    assert out["actions"][0]["argv"][6:10] == ["--model", "claude-opus-5-5", "--permission-mode", "dontAsk"]
+    assert out["actions"][0]["argv"][6:12] == ["--model", "claude-opus-5-5", "--effort", "medium", "--permission-mode",
+                                          "dontAsk"]
 
 
 def test_a_session_with_no_open_prompt_becomes_a_question_entry_that_only_resumes():

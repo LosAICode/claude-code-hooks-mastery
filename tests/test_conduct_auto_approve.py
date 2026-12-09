@@ -90,7 +90,8 @@ def test_on_approves_a_free_plan_and_resumes_into_build(cbox, tmp_path, capsys):
     row = pa.load()[0]
     assert (row["answer"], row["answer_kind"]) == (AUTO, "approve") and row["applied_at"]
     (line,) = resumes(tmp_path, n)
-    assert "--model claude-opus-5-5 --permission-mode dontAsk" in line and line.endswith("Approved. Go ahead.")
+    assert "--model claude-opus-5-5 --effort medium --permission-mode dontAsk" in line
+    assert line.endswith("Approved. Go ahead.")
     st = conductor_state(tmp_path)
     e = st["sessions"]["ops/CC99"]
     assert (e["stage"], e["state"], e["auto_approved"]) == ("build", "working", ask["id"])
