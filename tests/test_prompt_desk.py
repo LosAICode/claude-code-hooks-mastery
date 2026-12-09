@@ -561,6 +561,16 @@ def test_conductor_block_carries_settings_only_when_given():
     assert pdesk.settings_block(c, {"migration": 2, "restart_deploy": 0, "paid": 1}) == SETTINGS
 
 
+def test_readonly_cap_is_the_cap_in_use():
+    """CC142 fix: in auto mode the config's fixed cap (1) is not the cap in use (the board's 10)."""
+    board = {"conduct": {"on": True, "mode": "auto", "cap": 10, "working": 1, "waiting": 0, "cap_max": 10,
+                         "mem_gb": 6.0, "auto_approve_plans": True}}
+    c = pcd.config({"conduct": {"cap": 1, "cap_mode": "auto"}})
+    got = pdesk.conductor(board, True, [], settings=pdesk.settings_block(c, {}))
+    assert (got["readonly"]["cap"], got["readonly"]["cap_mode"]) == (10, "auto") == (got["cap"], got["cap_mode"])
+    assert set(got["readonly"]) == {"plan_model", "build_model", "build_effort", "cap_mode", "cap"}
+
+
 def test_setting_press_in_a_tick_writes_one_key_and_the_board_shows_it(cbox, tmp_path, capsys, monkeypatch):
     import command_center as cc
 

@@ -383,8 +383,13 @@ def conductor(board: dict[str, Any], auto_start: bool, stops: list[str],
               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """CC84: the page's top line, from ``board["conduct"]``, the ``auto_start`` key and the tick's stops. The stops keep
     their numbers here: this file is never hashed, while ``board["stops"]`` is (a billed sync). CC142: ``settings``
-    (``settings_block``) adds its ``settings``, ``readonly`` and ``holds_24h``."""
+    (``settings_block``) adds its ``settings``, ``readonly`` and ``holds_24h``; ``readonly``'s ``cap`` and ``cap_mode``
+    are this block's (the cap in use: auto mode moves it), the config's only when the board lacks them."""
     k = board["conduct"]
+    if settings:
+        settings = {**settings, "readonly": {**settings["readonly"],
+                                             **({"cap": k["cap"]} if k.get("cap") is not None else {}),
+                                             **({"cap_mode": k["mode"]} if k.get("mode") else {})}}
     return {"enabled": k["on"], "auto_start": auto_start, "cap_mode": k["mode"], "stops": list(stops),
             **{x: k[x] for x in ("auto_approve_plans", "cap", "working", "cap_max", "mem_gb")},
             **({"builder_host": k["builder_host"]} if "builder_host" in k else {}),  # CC115: shown when not server
