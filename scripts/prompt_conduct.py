@@ -26,7 +26,8 @@ Desk ranks those first. A closed queue (``only == ["none"]``) and the kill switc
 (the default) is the CC60-CC67 behaviour with ``cap``.
 Launch = ``claude --bg -n cc-<module>-<ID> --model <plan model> --permission-mode plan --settings
 <conductor-settings.json> "run <full path>"`` with ``CC_CONDUCTOR=1``: the session claims itself, plans, and stops at
-its plan dialog.
+its plan dialog. A build or question resume runs on ``build_model`` with ``--effort <build_effort>`` (medium; empty =
+no flag), so it never falls back to the saved per-model level.
 
 ``decide`` is pure (state + inputs → actions + new state); ``apply`` runs the actions with an injected ``run``.
 ``enabled: false`` (the kill switch, ``conduct on|off``) makes a tick decide nothing.
@@ -84,6 +85,9 @@ DEFAULTS: dict[str, Any] = {
     "launch_grace_s": 300,  # a launch (or a resume's copy) not yet in `claude agents` is still starting
     "plan_model": "claude-fable-5-2",
     "build_model": "claude-opus-5-5",
+    # owner 12-08: without the flag a resume ran at the saved per-model level (high); probed:
+    # `--bg --resume --model claude-opus-5-5 --effort medium` -> medium. Empty = no flag.
+    "build_effort": "medium",
     "build_mode": "dontAsk",
     "cwd": str(REPO),  # --bg needs a trusted directory (CC58)
     "settings": str(REPO / ".claude" / "conductor-settings.json"),
@@ -765,7 +769,8 @@ def _argv_launch(c: dict[str, Any], name: str, path: str, note: str = "") -> lis
 
 def _argv_resume(c: dict[str, Any], sid: str, name: str, stage: str, text: str) -> list[str]:
     model, mode = (c["plan_model"], "plan") if stage == "plan" else (c["build_model"], c["build_mode"])
-    return [_bin(c), "--bg", "--resume", sid, "-n", name, "--model", model, "--permission-mode",
+    effort = ["--effort", c["build_effort"]] if stage != "plan" and c.get("build_effort") else []
+    return [_bin(c), "--bg", "--resume", sid, "-n", name, "--model", model, *effort, "--permission-mode",
             mode, "--settings", c["settings"], f"{text}\n\n{DONT_ASK_NOTE}"]
 
 
