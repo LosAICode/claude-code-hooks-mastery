@@ -1426,7 +1426,7 @@ or `previous_sessions`, else by its `cc-<module>-<ID>` name, else by an intent t
 It is stopped only when every prompt it maps to is finished. It is never the caller's own session, an interactive or
 busy one, one with work in flight, one whose prompt has an open review or cost card, or one on an on-main, blocked,
 running or pending prompt. The stop is `claude stop` only: the job record stays, so `/resume <sid>` still works. The
-tick does both on every run and logs "Closed on finished prompts" and "Stopped on finished prompts" in
+tick does both on every run and logs "Closed cards" (finished prompts, and since CC131 the re-checked stalled cards) and "Stopped on finished prompts" in
 `cc-conduct.log`; it also drops parked conductor entries on those prompts.
 
 Tests: `tests/test_prompt_asks.py`, `tests/test_conduct_stop_finished_jobs.py`.
