@@ -103,10 +103,11 @@ def test_audit_old_free_hand_proofs_one_line(tree, capsys):
     deployed(tree, 2, proof="\"GET /y as 321\"", deployed="2026-10-21T10:00:00")
     deployed(tree, 3, proof="\"GET /z as 321\"", deployed="2026-10-28T10:00:00")  # 2 days: not yet
     deployed(tree, 4, proof="\"GET /w\"", proof_cmd="tests/browser/ok_probe.py", deployed="2026-10-01T10:00:00")
+    deployed(tree, 5, proof="\"LIVE 10-21 GET /v as 321: 3/3 PASS\"", deployed="2026-10-15T10:00:00")  # proved
     lines = [x for x in audit_lines(capsys) if "free-hand" in x and "7 days" in x]
     assert len(lines) == 1
     assert "2 " in lines[0] and "ops/P1" in lines[0] and "ops/P2" in lines[0]
-    assert "ops/P3" not in lines[0] and "ops/P4" not in lines[0]
+    assert "ops/P3" not in lines[0] and "ops/P4" not in lines[0] and "ops/P5" not in lines[0]
 
 
 def test_proofs_header_counts_each_class_and_json_carries_it(tree, capsys):

@@ -2834,7 +2834,8 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
             out.append(f"{pi.label(p)}: proof_class free-cmd with no proof_cmd: name the probe "
                        f"(`set {p.module}/{p.id or p.name} {raw} --proof-cmd '<probe>'`) or make it free-hand")
         deployed_at = pc._parse_iso(p.meta.get("deployed")) if raw == "deployed" else None
-        if row and row["class"] == "free-hand" and deployed_at and view.now - deployed_at > 7 * 86400:
+        if (row and row["class"] == "free-hand" and row["rank"] != "proved" and deployed_at
+                and view.now - deployed_at > 7 * 86400):
             hand_old.append(f"{p.module}/{p.id or p.name}")
     if hand_old:  # CC128 (d): one line, every ref
         out.append(f"{len(hand_old)} free-hand proofs deployed more than 7 days ago (a person must do each; give it a "
