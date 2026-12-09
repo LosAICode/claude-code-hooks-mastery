@@ -4197,14 +4197,49 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
                     plan_files[sid] = hits[-1]
     tree = pcd.proc_tree()
     hand = [a for a in agents if a.get("pid") and a.get("kind") == "interactive"]
+    facts: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def stall_facts(ref: str, sid: str | None) -> dict[str, Any]:
+        """CC131: read only for a session that may be stalled (decide asks), once per tick; the prompt's worktree
+        names the last commit."""
+        key = (ref, str(sid or ""))
+        if key not in facts:
+            f = pcd.stall_facts(sid, view.now)
+            try:
+                f.update(stall_commit(view, ref, facts))
+            except Exception:  # noqa: BLE001 - a commit line is a nicety; the facts stand without it
+                pass
+            facts[key] = f
+        return facts[key]
+
     return {"now": view.now, "cfg": c, "agents": agents, "asks": pa.load(),
             "status": {ref_of(p): p.status for p in view.prompts},
             "holder": {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")},
             "live": set(view.live), "candidates": cands, "guard": slots.guard_reason(), "pace": pace,
             "plan_files": plan_files, "mem_gb": mem_gb,
             "idle_procs": pcd.idle_procs(state, agents, tree),  # CC97
+            "stall_facts": stall_facts,  # CC131
             "hand_mb": (len(hand), sum(pcd.tree_mb(int(a["pid"]), tree) for a in hand)),  # reported, never closed
             "own_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")}, None
+
+
+def stall_commit(view: View, ref: str, memo: dict[Any, Any]) -> dict[str, str]:
+    """CC131: ``{commit, branch, worktree}`` of the prompt's worktree (``prompt_conduct._worktree_for`` over the app's
+    and the hooks repo's worktrees, listed once per tick in ``memo``), {} when none is found."""
+    import prompt_conduct as pcd
+
+    if ("worktrees",) not in memo:
+        repo = Path(os.path.expanduser(str(view.spec["repo"])))
+        memo[("worktrees",)] = [*git_worktrees(repo), *git_worktrees(pcd.REPO)]
+    p = find_prompt(view, ref)
+    wt = pcd._worktree_for({"ref": ref_of(p), "text": " ".join([meta_str(p, "notes"), meta_str(p, "progress")])},
+                           memo[("worktrees",)])
+    if not wt:
+        return {}
+    r = subprocess.run(["git", "-C", str(wt["path"]), "log", "-1", "--format=%h %s"], capture_output=True, text=True,
+                       timeout=20)
+    line = r.stdout.strip()[:100] if r.returncode == 0 else ""
+    return {"branch": str(wt.get("branch") or ""), "worktree": str(wt["path"]), **({"commit": line} if line else {})}
 
 
 def tick_gauges(view: View) -> tuple[float | None, float | None]:
@@ -5923,6 +5958,8 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
         lines += [f"  {r['verdict']:<6} {r['ref']:<14} {r['why']}" for r in out["adopt"]]
     if out["stops"]:
         lines += ["", "No new starts: " + "; ".join(out["stops"])]
+    if out.get("recovered"):  # CC131: one line per stalled build resumed once, when its copy is claimed
+        lines += ["", f"Recovered ({len(out['recovered'])})"] + [f"  {x}" for x in out["recovered"]]
     if out.get("freed"):  # CC97: what each stop and free gave back
         lines += ["", f"Freed ({len(out['freed'])})"] + [f"  {x}" for x in out["freed"]]
     if out.get("closed"):  # CC123: one line per card closed on a finished prompt

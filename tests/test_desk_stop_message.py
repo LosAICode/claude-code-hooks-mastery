@@ -39,6 +39,7 @@ def desk(cbox, fakebin, tmp_path, monkeypatch):
             agent("cc-sync-9", SYNC, "busy"), agent("loose", BARE, "idle", state="blocked")]
     set_agents(tmp_path, [{**a, "pid": NO_PID} for a in rows])  # pid 1 would own every process on the box
     pcd.save_state({"sessions": {REF: entry(REF, SID, state="waiting_owner", at=T - 600)}})
+    pa.add(REF, SID, "question", text="which probe user should I use?", now=T - 300)  # CC131: what it waits on
     return d
 
 

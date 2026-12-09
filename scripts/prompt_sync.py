@@ -160,7 +160,8 @@ def cards(asks: list[dict[str, Any]], titles: dict[str, str], blocks: dict[str, 
         out.append({"id": a["id"], "ref": ref, "title": titles.get(ref, ""), "kind": a.get("kind"), "at": a.get("at"),
                     "cost": a.get("cost_credits"), "text": redact(body), "truncated": cut,
                     "file": a.get("file"), "blocks_window": blocks.get(ref) if a.get("kind") == "review" else None,
-                    "images": images, "sent": how or None})
+                    "images": images, "sent": how or None,
+                    **{k: redact(str(a[k])) for k in ("cause", "commit") if a.get(k)}})  # CC131: a stalled card
     return out, list(dict.fromkeys(uploads))
 
 
