@@ -7,13 +7,27 @@ description: Use when a session runs on Fable (or is named for it) and the task 
 
 ## Overview
 Fable output costs ~1.5x Opus ($130/M vs $89/M). Fable spends its tokens on judgment: scanning, planning,
-briefing, verifying. Every line of code or test is written by an Opus subagent. Owner rule 2026-10-31.
+briefing, verifying. Every line of code or test is written by Opus at effort medium. Owner rule 2026-10-31.
 
 **Violating the letter of the rule is violating its spirit.**
 
+## What switches the model, and what does not (measured 2026-12-08)
+Approving a plan does NOT change a session's model or effort. Claude Code has no plan-model/build-model setting for
+Fable, and no hook or skill can change the main session's model. Only these three things put the code on Opus medium:
+
+| Session | How the code reaches Opus medium |
+|---|---|
+| Conductor (`cc conduct`, background) | The plan turn runs on Fable. On approval the conductor resumes a copy with `--model <build_model> --effort <build_effort>` (`prompts.conduct`, defaults `claude-opus-5-5` / `medium`). After that resume the session IS Opus: it writes the code itself and the split below no longer applies. |
+| Interactive, started on Fable | The session stays on Fable after the plan is approved. Fable never writes the code: every item goes to a builder with BOTH `model: "opus"` and `effort: "medium"` on the Agent call. |
+| Interactive, owner wants the whole build on Opus | Only the owner can switch: `/model opus`, then `/effort medium`, typed after approving the plan. If the owner asks for "switch to Opus", say this line; do not claim it happened. |
+
+Never leave `effort` off an Agent call: without it a builder takes the saved per-model level, which was `high` for
+Opus on 12-08 (45% of conductor build turns and 51 of 187 Opus subagents ran at high). Check what a session really
+ran on: each assistant line of its transcript has `message.model` and `effort`.
+
 ## The split
 
-| Fable session (main) | Opus subagent (`model: "opus"`) |
+| Fable session (main) | Opus subagent (`model: "opus"`, `effort: "medium"`) |
 |---|---|
 | Scan: `grep -n`, ranged `Read` (offset/limit), `git log/diff --stat`, `/rlm` for docs >50 KB or logs | Write code, tests, scripts, migrations |
 | Plan: design, test to write first, file:line targets, order, worktrees | Red-on-main check, green on branch, one commit per item |
@@ -24,7 +38,7 @@ briefing, verifying. Every line of code or test is written by an Opus subagent. 
 Broad fan-out searches and log/file reading go to `Explore` on `model: "haiku"` (Haiku 5.5; owner 11-28: "ensure the reads are done by Haiku, we don't need Sonnet for that"; was Sonnet since 10-24); Fable reads only its conclusion.
 
 ## Builder brief (every Agent call)
-`Agent(subagent_type: "builder", model: "opus", ...)`; one bounded task per agent; independent tasks in one message.
+`Agent(subagent_type: "builder", model: "opus", effort: "medium", ...)`; one bounded task per agent; independent tasks in one message.
 The prompt contains, in this order:
 1. **Goal** in one sentence, and the issue/prompt id.
 2. **Where:** worktree path (its own, `git worktree add --detach` + `venv` link), files with line numbers from the scan.
@@ -39,6 +53,8 @@ in the Fable session. Keep the builder's worktree until its final report.
 
 ## Red flags: stop, brief a builder instead
 - About to call `Edit`/`Write`/`NotebookEdit` (or `sed -i`, heredoc, script) on a `.py/.js/.html/.sh/.sql` or test file
+- An Agent call for a builder, reviewer or fixer without `effort: "medium"`, or without `model: "opus"`
+- "The plan is approved, so I am Opus now" → check: unless the conductor resumed you, you are still Fable
 - "It's a one-line fix" → add it to the next builder brief (batch small edits into one agent)
 - "Faster if I just do it" / "the builder would need too much context" → the brief is the context; write it
 - Reading a whole file to "understand" it → grep + ranged read, or `/rlm`
