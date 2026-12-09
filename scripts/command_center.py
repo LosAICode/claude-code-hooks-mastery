@@ -5963,7 +5963,7 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
     if out.get("freed"):  # CC97: what each stop and free gave back
         lines += ["", f"Freed ({len(out['freed'])})"] + [f"  {x}" for x in out["freed"]]
     if out.get("closed"):  # CC123: one line per card closed on a finished prompt
-        lines += ["", f"Closed on finished prompts ({len(out['closed'])})"] + [f"  {x}" for x in out["closed"]]
+        lines += ["", f"Closed cards ({len(out['closed'])})"] + [f"  {x}" for x in out["closed"]]
     if out.get("stopped"):  # CC124: one line per session on a finished prompt
         lines += ["", f"Stopped on finished prompts ({len(out['stopped'])})"] + [f"  {x}" for x in out["stopped"]]
     if mem is not None and mem < float(c["mem_floor_gb"]) and inp.get("hand_mb"):
