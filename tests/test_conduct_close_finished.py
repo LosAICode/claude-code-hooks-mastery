@@ -59,11 +59,20 @@ def test_a_question_a_session_wrote_stays_open():
     assert out["state"]["sessions"]["ops/CC9"]["state"] == "waiting_owner"
 
 
-@pytest.mark.parametrize("status", ["on-main", "blocked"])
-def test_an_on_main_or_blocked_prompts_stalled_card_stays_open(status):
-    out = tick(status, [card("question", STALLED)])
+def test_a_blocked_prompts_stalled_card_stays_open():
+    out = tick("blocked", [card("question", STALLED)])
     assert [x for x in did(out) if x[0] == "close"] == []
     assert out["state"]["sessions"]["ops/CC9"]["state"] == "waiting_owner"
+
+
+def test_an_on_main_prompts_old_stalled_card_is_replaced_by_a_review_ask():  # CC131
+    out = tick("on-main", [card("question", STALLED)])
+    assert [a["do"] for a in out["actions"]] == ["close", "stop", "ask"]
+    assert "CC131" in out["actions"][0]["why"] and out["actions"][2]["kind"] == "review"
+    assert out["state"]["sessions"] == {}
+    reviewed = tick("on-main", [card("question", STALLED), card("review", "landed", aid="r1")])
+    assert [a["do"] for a in reviewed["actions"]] == ["close"]  # its own review ask stands, and the entry waits on it
+    assert reviewed["state"]["sessions"]["ops/CC9"]["state"] == "waiting_owner"
 
 
 def test_retry_on_a_done_prompt_does_not_resume_the_session():

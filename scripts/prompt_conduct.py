@@ -98,7 +98,7 @@ FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
 # CC123: the statuses whose leftover cards close themselves (on-main and blocked may still need the owner), and the
 # question texts the conductor writes itself (``decide``'s stalled/waiting cards, ``apply``'s failed resume)
 CLOSE_ON = ("done", "deployed", "superseded", "skipped")
-CONDUCTOR_TEXT = ("stalled: ", "the session is waiting on ", "resume failed (")
+CONDUCTOR_TEXT = ("stalled: ", "the session is waiting on ", "resume failed (", "fresh session failed (")
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "cap": 4,
@@ -459,12 +459,15 @@ def name_causes(asks: list[dict[str, Any]]) -> None:
 _LIMIT = re.compile(r"hit your (?:\w+ )?(?:usage )?limit", re.I)
 
 
-def stall_facts(sid: str | None, now: float | None = None, jobs: Path | None = None) -> dict[str, Any]:
+def stall_facts(sid: str | None, now: float | None = None, jobs: Path | None = None,
+                skim_below_min: float = 10.0, tail: int = 4 << 20) -> dict[str, Any]:
     """CC131: what tells a stall from a working session. ``cause`` (``stall_cause``), ``context`` (the last assistant
     turn's input + cache read + cache creation tokens, 0 unknown), ``quiet_min`` (minutes since the transcript or one of
     its subagents' transcripts was written; huge when there is none), ``in_flight`` (the job's state file shows tasks,
     queued work, monitors or an active tempo; unreadable = False: a gone session has nothing in flight) and
-    ``usage_limit`` (its last assistant turn is the "hit your … limit" notice)."""
+    ``usage_limit`` (its last assistant turn is the "hit your … limit" notice). A session written in the last
+    ``skim_below_min`` minutes is working: its transcript is not read (a long build past its limit is asked about every
+    tick); otherwise only its last ``tail`` bytes are."""
     now = time.time() if now is None else now
     out: dict[str, Any] = {"cause": NOT_KNOWN, "context": 0, "quiet_min": 1e9, "in_flight": False,
                            "usage_limit": False}
@@ -473,10 +476,15 @@ def stall_facts(sid: str | None, now: float | None = None, jobs: Path | None = N
         return out
     try:
         mtimes = [path.stat().st_mtime, *(p.stat().st_mtime for p in path.with_suffix("").glob("**/*.jsonl"))]
-        lines = path.read_text(errors="replace").splitlines()
+        out["quiet_min"] = max(0.0, (now - max(mtimes)) / 60)
+        if out["quiet_min"] < skim_below_min:
+            return out
+        with path.open("rb") as fh:
+            size = fh.seek(0, 2)
+            fh.seek(max(0, size - tail))
+            lines = fh.read().decode(errors="replace").splitlines()[1 if size > tail else 0:]
     except OSError:
         return out
-    out["quiet_min"] = max(0.0, (now - max(mtimes)) / 60)
     last = ""
     for line in lines:
         if '"assistant"' not in line:
@@ -974,9 +982,10 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                 acts.append({"do": "close", "ref": ref, "ask_id": a["id"], "why": why})
                 shut.add(a["id"])
         mine = [a for a in mine if a["id"] not in shut]
-        # CC131: a pre-CC131 "stalled: …" card on an open prompt closes and the rules below check the session again;
-        # on a finished one it stays (CC123: on-main/blocked may still need the owner; deployed/done close it above)
-        if not e.get("recovered") and status is not None and status not in FINISHED:
+        # CC131: a pre-CC131 "stalled: …" card on an open or on-main prompt closes and the rules below check the session
+        # again (on-main: stopped, and a review asked if it never asked one); blocked keeps it (CC123), deployed/done
+        # closed it above
+        if not e.get("recovered") and status is not None and (status not in FINISHED or status == "on-main"):
             for a in mine:
                 if _old_stalled_card(a):
                     acts.append({"do": "close", "ref": ref, "ask_id": a["id"], "why": RECHECKED})
@@ -1076,7 +1085,7 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                                "the prompt's notes and progress"])
             if live_sid:
                 acts.append({"do": "stop", "ref": ref, "sid": live_sid, "argv": [_bin(c), "stop", short_id(live_sid)]})
-            acts.append({"do": "launch", "ref": ref, "path": e.get("path") or "", "name": e["name"],
+            acts.append({"do": "launch", "ref": ref, "path": e.get("path") or "", "name": e["name"], "fresh": True,
                          "argv": _argv_fresh(c, e["name"], e.get("path") or "", FRESH_NOTE.format(where=where)),
                          "env": session_env(ref)})
             e.update(sid=None, stage="build", state="working", stage_at=now, stalled=False,
@@ -1274,7 +1283,11 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
         do, ref = a["do"], a["ref"]
         if do == "launch":
             rc, text = run(a["argv"], a["env"])
-            if rc != 0:
+            if rc != 0 and a.get("fresh"):  # CC131: the old session is stopped already: keep the entry, ask the owner
+                errors.append(f"fresh session for {ref} failed (exit {rc}): {text.strip()[:200]}")
+                pa.add(ref, None, "question", text=f"fresh session failed (exit {rc}): {text.strip()[:300]}", now=now)
+                st["sessions"].get(ref, {})["state"] = "waiting_owner"
+            elif rc != 0:
                 st["sessions"].pop(ref, None)
                 errors.append(f"launch {ref} failed (exit {rc}): {text.strip()[:200]}")
         elif do == "stop":

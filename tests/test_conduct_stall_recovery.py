@@ -268,6 +268,27 @@ def test_stall_facts_reads_context_quiet_minutes_and_a_usage_limit(tmp_path, mon
     assert g["usage_limit"] is True and g["context"] == 50_000
 
 
+def test_stall_facts_skips_a_fresh_transcript_and_reads_only_the_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(pcd, "PROJECTS", tmp_path)
+    monkeypatch.setattr(pcd, "JOBS_DIR", tmp_path / "jobs")
+    write_transcript(tmp_path, "sid-c", [usage(200_000)], age_min=2)
+    f = pcd.stall_facts("sid-c", now=T)
+    assert f["quiet_min"] < 3 and f["context"] == 0  # working: not read
+    rows = [{"type": "assistant", "message": {"content": "x" * 500}}] * 50 + [usage(70_000)]
+    write_transcript(tmp_path, "sid-d", rows, age_min=30)
+    assert pcd.stall_facts("sid-d", now=T, tail=4000)["context"] == 70_000  # the cut first line is dropped
+
+
+def test_a_failed_fresh_launch_keeps_the_entry_and_asks(tracker_env):
+    out = {"state": {"sessions": {REF: {"state": "working"}}},
+           "actions": [{"do": "launch", "ref": REF, "fresh": True, "argv": ["claude", "--bg"], "env": {}}]}
+    errors = pcd.apply(out, lambda argv, env: (1, "boom"), T, lambda r, s: 0)
+    assert errors and out["state"]["sessions"][REF]["state"] == "waiting_owner"
+    (row,) = pa.load()
+    assert row["kind"] == "question" and row["text"].startswith("fresh session failed (exit 1)")
+    assert pcd._conductor_card(row)  # CC123 closes it once the prompt is finished
+
+
 def test_stall_facts_with_no_transcript_reads_as_quiet():
     f = pcd.stall_facts(None, now=T)
     assert f["context"] == 0 and f["quiet_min"] >= 10_000 and f["in_flight"] is False
