@@ -13,6 +13,8 @@ the plan cards of a prompt already done, deployed, superseded or skipped (``prom
 housekeeping, never a session answering its own ask, and it never closes a review, a cost or a session's question.
 
 Row: ``id, at, prompt, session_id, kind, text, file, cost_credits, answer, answer_kind, answered_at, applied_at``.
+CC131: kind ``stalled`` is the conductor's card for a session that stalled a second time (the first one it resumes
+itself); it carries ``cause`` and ``commit`` and is answered Adopt (``approve``) or Stop (``hold``).
 Every write takes the store's lock (fcntl) and rewrites it atomically (tmp + replace). A reader never raises: an
 unreadable store is empty, a torn line is skipped. Nothing is pruned.
 """
@@ -29,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-KINDS = ("plan", "question", "cost", "review")
+KINDS = ("plan", "question", "cost", "review", "stalled")
 ANSWER_KINDS = ("approve", "change", "hold")
 
 
@@ -76,14 +78,16 @@ def _iso(now: float) -> str:
 
 
 def add(prompt: str, session_id: str | None, kind: str, text: str | None = None, file: str | None = None,
-        cost: float | None = None, now: float | None = None) -> dict[str, Any]:
-    """Append one open ask; the row written."""
+        cost: float | None = None, now: float | None = None, cause: str | None = None,
+        commit: str | None = None) -> dict[str, Any]:
+    """Append one open ask; the row written. ``cause``/``commit``: a ``stalled`` card's (CC131)."""
     if kind not in KINDS:
         raise ValueError(f"ask kind must be one of {', '.join(KINDS)}: {kind!r}")
     now = time.time() if now is None else now
     row = {"id": datetime.fromtimestamp(now).strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(3), "at": _iso(now),
            "prompt": prompt, "session_id": session_id, "kind": kind, "text": text, "file": file,
            "cost_credits": cost, "answer": None, "answer_kind": None, "answered_at": None, "applied_at": None}
+    row.update({k: v for k, v in (("cause", cause), ("commit", commit)) if v is not None})
     with _locked() as path:
         _write(path, _read(path) + [row])
     return row

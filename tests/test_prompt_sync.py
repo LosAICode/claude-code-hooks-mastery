@@ -72,6 +72,14 @@ def test_cards_show_open_asks_and_sent_ones_until_applied(tmp_path):
     assert got[0]["title"] == "The thing" and got[0]["text"] == "do the thing" and uploads == []
 
 
+def test_a_stalled_card_carries_its_cause_and_last_commit(tmp_path):  # CC131
+    rows = [ask("s1", kind="stalled", text="stalled: c; Adopt or Stop?", cause="the turn ended", commit="abc1234 x"),
+            ask("a1")]
+    got, _ = ps.cards(rows, {}, {}, {}, T, cfg(tmp_path))
+    assert (got[0]["cause"], got[0]["commit"]) == ("the turn ended", "abc1234 x")
+    assert "cause" not in got[1] and "commit" not in got[1]
+
+
 def test_a_plan_card_carries_its_file_capped_and_redacted(tmp_path):
     plan = tmp_path / "plan.md"
     plan.write_text("# Plan\nuse sk-ant-api03-abcdefghijklmnopqrstuvwx\n" + "x" * 50)

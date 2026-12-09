@@ -9,8 +9,11 @@ launched (``<tracker>/conductor.json``), what the session's state says, then sta
   ``dontAsk``, which the owner chose for build turns; ``hold`` parks the prompt (no resume). A resume waits for
   memory and the cap like a start (state ``queued``, oldest answer first, its ask unapplied until it resumes).
 - an open ask → waiting on the owner (does not count toward the cap).
-- busy past its stage's time limit, or ended with no ask and the prompt not finished → a ``question`` ask
-  "stalled: …" (the page offers Retry / Park); waiting at a dialog → a ``plan`` ask with its plan file, or a question.
+- CC131: busy past its stage's time limit, or ended with no ask and the prompt not finished, is a stall only when the
+  session is quiet (no transcript write for ``quiet_minutes``) and nothing is in flight. A first stall is resumed once
+  with ``RECOVER`` (no card; over ``recover_fresh_tokens`` of context: ``HANDOFF_TEXT``, then a fresh build session);
+  a second files one ``stalled`` card (Adopt / Stop). A build that set its prompt back to pending is parked. Waiting
+  at a dialog → a ``plan`` ask with its plan file, or a question.
 - a finished prompt (on-main, deployed, done, …) with no ask left → its session is stopped and forgotten (one task
   per session); an open or answered ask comes first (a review asked at on-main is answered into the session).
 
@@ -51,6 +54,10 @@ from typing import Any, Callable, Iterator
 
 REPO = Path(__file__).resolve().parents[1]
 APPROVED = "Approved. Go ahead."
+# CC131: 5 of the 19 stalled cards of 12-08 were build turns that ended on a "next session: run <path>" note
+BUILD_GO = (f"{APPROVED}\n\nCarry the build through its tests, /verify and the land in this session: do not end the "
+            "turn on a \"next session\" note, and wait for your own builder or test run inside the turn. If something "
+            "blocks you, `cc ask question` naming it.")
 # CC93: the forms Claude Code's own checks refuse in don't-ask mode whatever ``allow`` says, each with the form that
 # passes (probed 2026-12-02: reports/dont-ask-refusals-2026-12-02.md). Text only: it widens nothing.
 DONT_ASK_NOTE = (
@@ -66,6 +73,27 @@ DONT_ASK_NOTE = (
     "- EnterWorktree with `path`: use `git -C <repo> worktree add -b <branch> /var/lib/neurogen-worktrees/<name> main`, "
     "then a `cd` there alone.\n"
     "If no allowed form does the job, do not work around the refusal: `cc ask question` with the exact command.")
+# CC131: the one automatic resume of a stalled session (12-08: 4 of 19 stalled cards were build turns that ended on a
+# "next session: run …" note, 2 ended while their own builder still ran), and the plan stage's.
+RECOVER = (
+    "(From the conductor, CC131.) Your last turn ended, or went quiet, with no ask while the prompt is not finished. "
+    "This is the one automatic resume. Commit what is done, record it with `python3 "
+    "/opt/claude-code-hooks-mastery/scripts/command_center.py set <your prompt> <its status> --progress \"<n/m> <what "
+    "is done>\"`, then carry on to the end of the prompt (its tests, /verify, the land) or `ask question` naming what "
+    "blocks you. Do not end the turn on a \"next session\" note: no next session starts unless you ask for one. A "
+    "builder or a test run you started: wait for its result in this turn.")
+RECOVER_PLAN = (
+    "(From the conductor, CC131.) Your plan turn went quiet with no plan dialog and no ask. This is the one automatic "
+    "resume: finish the plan and end at the plan dialog, or `ask question` naming what blocks you.")
+# CC131: a session at the context ceiling (12-08: three ended at 262k) writes a note; a fresh session takes it over
+HANDOFF_TEXT = (
+    "(From the conductor, CC131.) Your context is near its limit, so a fresh session takes this prompt over. Now: "
+    "commit what is done; write a handoff note to {path} (what is done, what is left, the branch, the worktree, the "
+    "test verdict files); record `set <your prompt> <its status> --progress \"<n/m> <what is done>\"`; then end the turn "
+    "with no ask.")
+FRESH_NOTE = (
+    "(From the conductor, CC131.) This is a fresh build session: the last one reached its context limit. Its plan was "
+    "approved: build it, do not plan again. Read first: {where}. Carry on from there; redo nothing already committed.")
 FINISHED = ("on-main", "deployed", "done", "skipped", "superseded", "blocked")
 # CC123: the statuses whose leftover cards close themselves (on-main and blocked may still need the owner), and the
 # question texts the conductor writes itself (``decide``'s stalled/waiting cards, ``apply``'s failed resume)
@@ -82,6 +110,13 @@ DEFAULTS: dict[str, Any] = {
     "cap_max": 4,
     "owner_starts": [],
     "stage_minutes": {"plan": 45, "build": 180},
+    # CC131: a stall is a QUIET session: no transcript (or subagent transcript) write for quiet_minutes and nothing in
+    # flight; in-flight work counts for in_flight_minutes at most (12-08 APP2: a teammate that never came back)
+    "quiet_minutes": 20,
+    "in_flight_minutes": 120,
+    "recover_max": 2,  # automatic resumes started in one tick
+    "recover_fresh_tokens": 250000,  # over this, a handoff note and a fresh session instead of a resume in place
+    "handoff_minutes": 20,  # the handoff turn's time; then the fresh session starts anyway
     "launch_grace_s": 300,  # a launch (or a resume's copy) not yet in `claude agents` is still starting
     "plan_model": "claude-fable-5-2",
     "build_model": "claude-opus-5-5",
@@ -421,10 +456,78 @@ def name_causes(asks: list[dict[str, Any]]) -> None:
             pa.set_cause(a["id"], ps.redact(stall_cause(a.get("session_id"))))
 
 
+_LIMIT = re.compile(r"hit your (?:\w+ )?(?:usage )?limit", re.I)
+
+
+def stall_facts(sid: str | None, now: float | None = None, jobs: Path | None = None) -> dict[str, Any]:
+    """CC131: what tells a stall from a working session. ``cause`` (``stall_cause``), ``context`` (the last assistant
+    turn's input + cache read + cache creation tokens, 0 unknown), ``quiet_min`` (minutes since the transcript or one of
+    its subagents' transcripts was written; huge when there is none), ``in_flight`` (the job's state file shows tasks,
+    queued work, monitors or an active tempo; unreadable = False: a gone session has nothing in flight) and
+    ``usage_limit`` (its last assistant turn is the "hit your … limit" notice)."""
+    now = time.time() if now is None else now
+    out: dict[str, Any] = {"cause": NOT_KNOWN, "context": 0, "quiet_min": 1e9, "in_flight": False,
+                           "usage_limit": False}
+    path = next(PROJECTS.glob(f"*/{sid}.jsonl"), None) if sid else None
+    if path is None:
+        return out
+    try:
+        mtimes = [path.stat().st_mtime, *(p.stat().st_mtime for p in path.with_suffix("").glob("**/*.jsonl"))]
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return out
+    out["quiet_min"] = max(0.0, (now - max(mtimes)) / 60)
+    last = ""
+    for line in lines:
+        if '"assistant"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("type") != "assistant":
+            continue
+        msg = row.get("message") or {}
+        u = msg.get("usage") or {}
+        n = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        out["context"] = n or out["context"]
+        content = msg.get("content")
+        last = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text") \
+            if isinstance(content, list) else ""
+    out["usage_limit"] = bool(_LIMIT.search(last))
+    out["cause"] = stall_cause(sid)
+    d = job_state(str(sid), jobs)
+    f = d.get("inFlight") or {}
+    out["in_flight"] = bool(f.get("tasks") or f.get("queued") or f.get("drainableMonitors")) \
+        or d.get("tempo") == "active"
+    return out
+
+
 def _conductor_card(ask: dict[str, Any]) -> bool:
-    """CC123: a plan card, or a question the conductor wrote; never a review, a cost or a session's own question."""
-    return ask.get("kind") == "plan" or (ask.get("kind") == "question"
-                                          and str(ask.get("text") or "").startswith(CONDUCTOR_TEXT))
+    """CC123: a plan card, or a question the conductor wrote; never a review, a cost or a session's own question.
+    CC131: a ``stalled`` card is the conductor's too."""
+    return ask.get("kind") in ("plan", "stalled") or (ask.get("kind") == "question"
+                                                      and str(ask.get("text") or "").startswith(CONDUCTOR_TEXT))
+
+
+RECHECKED = ("closed: re-checked by the conductor (CC131): a session still working gets no card, a stalled one is "
+             "resumed once")
+
+
+def _facts(inp: dict[str, Any], ref: str, sid: str | None) -> dict[str, Any]:
+    """CC131: ``inp["stall_facts"]``, a {sid: facts} dict (tests) or a (ref, sid) -> facts callable (the tick reads a
+    transcript only for a session that may be stalled); nothing known = quiet, nothing in flight."""
+    got = inp.get("stall_facts")
+    f = got(ref, sid) if callable(got) else (got or {}).get(sid or "")
+    return f or {"cause": NOT_KNOWN, "context": 0, "quiet_min": 1e9, "in_flight": False, "usage_limit": False}
+
+
+def _old_stalled_card(ask: dict[str, Any]) -> bool:
+    """CC131: an open "stalled: …" question the conductor filed before CC131 (busy past the limit, ended with no ask);
+    the tick closes it and checks the session again by the CC131 rules."""
+    return (ask.get("kind") == "question" and not ask.get("answer_kind")
+            and str(ask.get("text") or "").startswith("stalled: ")
+            and str(ask.get("text") or "").rstrip().endswith("Retry or park?"))  # CC91 may have put a cause first
 
 
 def closable(ask: dict[str, Any], status: str | None) -> str | None:
@@ -774,13 +877,25 @@ def _argv_resume(c: dict[str, Any], sid: str, name: str, stage: str, text: str) 
             mode, "--settings", c["settings"], f"{text}\n\n{DONT_ASK_NOTE}"]
 
 
+def _argv_fresh(c: dict[str, Any], name: str, path: str, note: str) -> list[str]:
+    """CC131: a fresh BUILD session for a prompt whose last session reached its context limit (no plan turn)."""
+    effort = ["--effort", c["build_effort"]] if c.get("build_effort") else []
+    return [_bin(c), "--bg", "-n", name, "--model", c["build_model"], *effort, "--permission-mode", c["build_mode"],
+            "--settings", c["settings"], f"run {path}\n\n{note}\n\n{DONT_ASK_NOTE}"]
+
+
+def handoff_path(ref: str) -> str:
+    """CC131: where a session at its context limit writes its handoff note."""
+    return f"/var/tmp/cc-handoff-{ref.replace('/', '-')}.md"
+
+
 def _resume_for(e: dict[str, Any], ask: dict[str, Any]) -> tuple[str, str] | None:
     """(next stage, text) for an answered ask, None for hold (park)."""
     kind, how, words = ask.get("kind"), ask.get("answer_kind"), str(ask.get("answer") or "").strip()
     if how == "hold":
         return None
     if kind == "plan":
-        return ("build", APPROVED) if how == "approve" else ("plan", words or "Change the plan.")
+        return ("build", BUILD_GO) if how == "approve" else ("plan", words or "Change the plan.")
     return e["stage"], (words or APPROVED) if how == "approve" else (words or "Change it.")
 
 
@@ -859,6 +974,15 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
                 acts.append({"do": "close", "ref": ref, "ask_id": a["id"], "why": why})
                 shut.add(a["id"])
         mine = [a for a in mine if a["id"] not in shut]
+        # CC131: a pre-CC131 "stalled: …" card on an open prompt closes and the rules below check the session again;
+        # on a finished one it stays (CC123: on-main/blocked may still need the owner; deployed/done close it above)
+        if not e.get("recovered") and status is not None and status not in FINISHED:
+            for a in mine:
+                if _old_stalled_card(a):
+                    acts.append({"do": "close", "ref": ref, "ask_id": a["id"], "why": RECHECKED})
+                    shut.add(a["id"])
+                    e["stalled"] = False
+            mine = [a for a in mine if a["id"] not in shut]
         due = [a for a in mine if a.get("answer_kind") and not a.get("applied_at")]
         if due and status in CLOSE_ON:  # CC123: an answer (a Retry too) on a finished prompt resumes nothing
             for a in due:
@@ -888,6 +1012,12 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             continue
         if sid and e.get("retired") and holder != sid and sid in inp["live"]:
             acts.append({"do": "claim", "ref": ref, "sid": sid})
+            rec = e.get("recovery")
+            if rec and not rec.get("said"):  # CC131: one log line per recovered build, when its copy is claimed
+                out.setdefault("recovered", []).append(
+                    f"Recovered {ref}: {rec.get('cause')}; resumed once as {short_id(sid)} "
+                    f"(was {short_id(rec.get('from'))})")
+                rec["said"] = True
         live_sid = sid or (e.get("retired") or [None])[-1]
         if due and live_sid is None:  # answered before the launch shows in `claude agents`: resume next tick
             out["rows"].append({**report, "state": e["state"]})
@@ -931,14 +1061,30 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
         e["state"] = "working"
         agent_status = (row or {}).get("status")
         mins = (now - e["stage_at"]) / 60
+        limit = c["stage_minutes"].get(e["stage"], 180)
+        starting = row is None and now - e["stage_at"] < c["launch_grace_s"]
         ask = None
-        if row is None and now - e["stage_at"] < c["launch_grace_s"]:
-            pass  # still starting
-        elif agent_status == "busy":
-            if mins > c["stage_minutes"].get(e["stage"], 180) and not e.get("stalled"):
-                ask = {"kind": "question", "text": f"stalled: {e['stage']} turn busy {mins:.0f} min "
-                                                   f"(limit {c['stage_minutes'].get(e['stage'])} min). Retry or park?"}
-                e["stalled"] = True
+        if e.get("handoff") and not starting and agent_status != "waiting" and (
+                agent_status != "busy" or now - float(e["handoff"].get("at") or 0) > c["handoff_minutes"] * 60):
+            # CC131: the handoff turn ended (or ran out of time): a fresh build session takes the prompt over
+            f = _facts(inp, ref, live_sid)
+            plans = [a for a in asks if a.get("prompt") == ref and a.get("kind") == "plan"
+                     and a.get("answer_kind") == "approve" and a.get("file")]
+            where = ", ".join([f"the handoff note {handoff_path(ref)}",
+                               *([f"the approved plan {plans[-1]['file']}"] if plans else []),
+                               *([f"branch {f['branch']} in {f['worktree']}"] if f.get("branch") else []),
+                               "the prompt's notes and progress"])
+            if live_sid:
+                acts.append({"do": "stop", "ref": ref, "sid": live_sid, "argv": [_bin(c), "stop", short_id(live_sid)]})
+            acts.append({"do": "launch", "ref": ref, "path": e.get("path") or "", "name": e["name"],
+                         "argv": _argv_fresh(c, e["name"], e.get("path") or "", FRESH_NOTE.format(where=where)),
+                         "env": session_env(ref)})
+            e.update(sid=None, stage="build", state="working", stage_at=now, stalled=False,
+                     retired=[*e.get("retired", []), *([live_sid] if live_sid else [])])
+            e.pop("handoff", None)
+            report["why"] = "context limit: a fresh build session starts"
+        elif starting:
+            pass
         elif agent_status == "waiting":
             plan = inp["plan_files"].get(sid or "")
             if e["stage"] == "plan" and plan:
@@ -946,14 +1092,49 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             else:
                 ask = {"kind": "question",
                        "text": f"the session is waiting on {row.get('waitingFor') or 'a dialog'}: answer it here"}
-        else:  # idle, done or gone
-            how = "ended its turn with no ask" if row else "is not in `claude agents` any more"
-            ask = {"kind": "question", "text": f"stalled: the session {how}; the prompt is "
-                                               f"{status or 'unknown'}. Retry or park?"}
+        elif agent_status == "busy" and mins <= limit:
+            pass
+        else:  # CC131: busy past the limit, idle, done or gone: a stall only when it is quiet
+            f = _facts(inp, ref, live_sid)
+            quiet = float(f.get("quiet_min") if f.get("quiet_min") is not None else 1e9)
+            busy = agent_status == "busy"
+            how = (f"{e['stage']} turn busy {mins:.0f} min (limit {limit} min), quiet {quiet:.0f} min" if busy else
+                   "the session ended its turn with no ask" if row else
+                   "the session is not in `claude agents` any more")
+            cause = how if busy or f.get("cause", NOT_KNOWN) == NOT_KNOWN else str(f["cause"])
+            if quiet < c["quiet_minutes"] or (f.get("in_flight") and quiet < c["in_flight_minutes"]):
+                report["why"] = (f"still working: last write {quiet:.0f} min ago"
+                                 + (", work in flight" if f.get("in_flight") else "")
+                                 + (f" (over the {limit} min limit)" if busy else ""))
+            elif f.get("usage_limit") and (inp["pace"] is None or inp["pace"] >= c["pace_stop_pct"]):
+                report["why"] = "stopped at the usage limit: resumed once the week's usage allows"
+            elif e["stage"] == "build" and status == "pending" and not busy:
+                why = "set back to pending by its session"
+                acts.append({"do": "park", "ref": ref, "ask_id": None, "sid": sid,
+                             "argv": [_bin(c), "stop", short_id(sid)] if sid else None, "why": why})
+                e.update(state="parked", why=why)
+            elif status is None:  # CC65: an adopted hand session with no prompt: the owner answers it, as before
+                ask = {"kind": "question", "text": f"stalled: {how}; it has no prompt. Retry or park?"}
+            elif not e.get("recovered") and live_sid:
+                fresh = e["stage"] == "build" and int(f.get("context") or 0) > c["recover_fresh_tokens"]
+                text = (HANDOFF_TEXT.format(path=handoff_path(ref)) if fresh else
+                        RECOVER_PLAN if e["stage"] == "plan" else RECOVER)
+                e["state"] = "queued"
+                resumes.append(({"id": None, "answered_at": None, "recover": {"cause": cause, "handoff": fresh}},
+                                 e, report, live_sid, (e["stage"], text)))
+            else:
+                rec = e.get("recovery") or {}
+                at = (datetime.fromtimestamp(float(rec["at"])).strftime("%m-%d %H:%M") if rec.get("at")
+                      else "earlier")
+                commit = f.get("commit") or None
+                ask = {"kind": "stalled", "cause": cause, "commit": commit,
+                       "text": f"stalled: {cause}; last commit {commit or 'none found'}; resumed once at {at}. "
+                               "Adopt or Stop?"}
         if ask:
             acts.append({"do": "ask", "ref": ref, "sid": sid, **ask})
             e["state"] = "waiting_owner"
-        out["rows"].append({**report, "state": e["state"]})
+        report["state"] = e["state"]
+        out["rows"].append(report)
 
     working = sum(1 for e in sessions.values() if e["state"] == "working")
     auto = c.get("cap_mode") == "auto"
@@ -973,17 +1154,32 @@ def decide(state: dict[str, Any], inp: dict[str, Any]) -> dict[str, Any]:
             row["why"] = f"process stopped to free ~{proc.get('mb')} MB; your answer resumes it"
     # 2026-12-02: 30 answers resumed 25 sessions at once. The oldest answer goes first and counts as this tick's start;
     # the others stay ``queued`` with their ask unapplied. The week's pace does not hold them (running work finishes).
-    for ask, e, report, live_sid, (stage, text) in sorted(resumes, key=lambda r: _epoch(r[0].get("answered_at"))):
+    # CC131: the owner's answers go before the conductor's own resumes, which start ``recover_max`` per tick at most
+    recovering = 0
+    for ask, e, report, live_sid, (stage, text) in sorted(
+            resumes, key=lambda r: (bool(r[0].get("recover")), _epoch(r[0].get("answered_at")))):
+        rec = ask.get("recover")
         why = plain_guard(inp["guard"]) if inp["guard"] else low
         if not why and working >= max(cap, 1):  # cap 0 = nothing new starts; what runs still finishes, one at a time
             why = f"cap {cap}" + (f" of max {c['cap_max']}" if auto else "") + f" reached ({working} working)"
+        if not why and rec and recovering >= c["recover_max"]:
+            why = f"recover_max {c['recover_max']} reached: its automatic resume waits for the next tick"
         if why:
             report["why"] = why
             continue
         acts.append({"do": "resume", "ref": report["ref"], "ask_id": ask["id"], "stop": live_sid, "stage": stage,
-                     "argv": _argv_resume(c, live_sid, e["name"], stage, text)})
+                     "argv": _argv_resume(c, live_sid, e["name"], stage, text),
+                     **({"recover": True, "handoff": rec["handoff"]} if rec else {})})
         e.update(stage=stage, state="working", stage_at=now, stalled=False,
                  retired=[*e.get("retired", []), live_sid], sid=None)
+        if rec:  # CC131: the one automatic resume; the next stall files a card
+            recovering += 1
+            e.update(recovered=1, recovery={"cause": rec["cause"], "at": now, "from": live_sid})
+            if rec["handoff"]:
+                e["handoff"] = {"at": now}
+        else:  # the owner answered: a later stall is resumed once again before it asks
+            e["recovered"] = 0
+            e.pop("handoff", None)
         report["state"] = "working"
         working += 1
     stop = start_stop(c, inp["guard"], inp["pace"]) or low or None
@@ -1090,7 +1286,8 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
                 closed.append(f"closed {ref} {a['ask_id']}: {a['why']}")
         elif do == "ask":
             file = a.get("file") or (final_report(ref, a["final_of"]) if a.get("final_of") else None)
-            pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=file, now=now)
+            pa.add(ref, a.get("sid"), a["kind"], text=a.get("text"), file=file, now=now, cause=a.get("cause"),
+                   commit=a.get("commit"))
         elif do == "park":
             if a.get("ask_id"):  # CC104: a held copy is parked with no answer too
                 pa.mark_applied(a["ask_id"], now=now)
@@ -1104,6 +1301,8 @@ def apply(out: dict[str, Any], run: Run, now: float, claim: Callable[[str, str],
             rc, text = run(a["argv"], session_env(ref))
             if rc != 0:
                 errors.append(f"resume {ref} failed (exit {rc}): {text.strip()[:200]}")
+                if a.get("handoff"):  # CC131: no note was written, so the next tick starts the fresh session anyway
+                    continue
                 pa.add(ref, a.get("stop"), "question", text=f"resume failed (exit {rc}): {text.strip()[:300]}",
                        now=now)
                 st["sessions"].get(ref, {})["state"] = "waiting_owner"
@@ -1349,7 +1548,8 @@ def command_line(a: dict[str, Any]) -> str:
     if a["do"] == "resume" and a.get("adopt"):
         return f"adopt {a['ref']} ({a['do']}): {shlex.join(a['argv'])}"
     if a["do"] == "resume":
-        return (f"resume {a['ref']} (ask {a['ask_id']}): {a['argv'][0]} stop {short_id(a['stop'])}; "
+        how = ("recover: handoff" if a.get("handoff") else "recover") if a.get("recover") else f"ask {a['ask_id']}"
+        return (f"resume {a['ref']} ({how}): {a['argv'][0]} stop {short_id(a['stop'])}; "
                 f"{shlex.join(a['argv'])}")
     if a["do"] == "stop":
         return f"stop {a['ref']}: {shlex.join(a['argv'])}"

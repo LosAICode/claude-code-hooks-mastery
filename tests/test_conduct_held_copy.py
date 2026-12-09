@@ -57,7 +57,7 @@ def test_its_own_or_a_retired_holder_changes_nothing():
 
 def test_a_holder_that_is_not_live_changes_nothing():
     out = tick(entry(REF, "s9", stage="build"), holder="gone-2222", live=("s9",))
-    assert dos(out) == ["ask"] and out["actions"][0]["text"].startswith("stalled:")
+    assert dos(out) == ["resume"] and out["actions"][0]["recover"]  # CC131: its idle copy is resumed once, as any
 
 
 def test_a_finished_held_prompt_still_stops_and_drops_the_copy():

@@ -168,7 +168,7 @@ def test_a_large_context_writes_a_handoff_then_a_fresh_session_starts():
     e = out["state"]["sessions"][REF]
     assert e["recovered"] == 1 and e["handoff"]["at"] == T
     # the handoff turn ends: the conductor stops it and launches a fresh build session
-    again = tick(e and out["state"], agents=[agent("cc-ops-CC9", "s10", "idle", started=T + 10)],
+    again = tick(out["state"], agents=[agent("cc-ops-CC9", "s10", "idle", started=T + 10)],
                  holder={REF: "s10"}, live={"s10"}, asks=[plan], now=T + 600,
                  stall_facts={"s10": {**QUIET, "context": 30_000}})
     kinds = [x["do"] for x in again["actions"]]
@@ -184,7 +184,7 @@ def test_a_large_context_writes_a_handoff_then_a_fresh_session_starts():
 
 
 def test_a_handoff_turn_that_runs_past_its_minutes_is_replaced_too():
-    st = build(recovered=1, handoff={"at": T - 25 * 60}, path="/r/x.md", sid="s10")
+    st = build(recovered=1, handoff={"at": T - 25 * 60}, path="/r/x.md")
     st["sessions"][REF]["sid"] = "s10"
     out = tick(st, agents=[agent("cc-ops-CC9", "s10", "busy")], stall_facts={"s10": {**QUIET, "quiet_min": 1.0}})
     assert [x["do"] for x in out["actions"]] == ["stop", "launch"]

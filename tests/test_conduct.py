@@ -144,24 +144,25 @@ def test_a_session_waiting_on_anything_else_asks_a_question():
     assert [a["kind"] for a in asks] == ["question"] and "permission prompt" in asks[0]["text"]
 
 
-def test_busy_past_its_stage_limit_is_stalled_once():
+def test_busy_past_its_stage_limit_and_quiet_is_resumed_once_with_no_ask():  # CC131: was a "stalled" question
     st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", at=T - 46 * 60)}}
     common = {"agents": [agent("cc-ops-CC9", "s9", "busy")], "status": {"ops/CC9": "running"}}
     out = pcd.decide(st, inp(**common))
-    asks = [a for a in out["actions"] if a["do"] == "ask"]
-    assert len(asks) == 1 and asks[0]["kind"] == "question" and asks[0]["text"].startswith("stalled:")
-    assert "46 min" in asks[0]["text"]
-    assert pcd.decide(out["state"], inp(**common))["actions"] == []  # marked: not asked again this stage
+    assert [a for a in out["actions"] if a["do"] == "ask"] == []
+    (a,) = [a for a in out["actions"] if a["do"] == "resume"]
+    assert a["argv"][-1] == pcd.RECOVER_PLAN + NOTE  # the plan stage's message, in plan mode
+    assert "46 min" in out["state"]["sessions"]["ops/CC9"]["recovery"]["cause"]
     # a build stage gets longer
     st2 = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build", at=T - 46 * 60)}}
     assert pcd.decide(st2, inp(**common))["actions"] == []
 
 
-def test_ended_with_no_ask_and_no_finish_is_stalled():
-    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9")}}
+def test_ended_with_no_ask_and_no_finish_is_resumed_once():  # CC131: was a "stalled" question
+    st = {"sessions": {"ops/CC9": entry("ops/CC9", "s9", stage="build")}}
     out = pcd.decide(st, inp(agents=[agent("cc-ops-CC9", "s9", "idle")], status={"ops/CC9": "running"}))
-    asks = [a for a in out["actions"] if a["do"] == "ask"]
-    assert len(asks) == 1 and asks[0]["text"].startswith("stalled:") and "running" in asks[0]["text"]
+    assert [a for a in out["actions"] if a["do"] == "ask"] == []
+    (a,) = [a for a in out["actions"] if a["do"] == "resume"]
+    assert a["argv"][-1] == pcd.RECOVER + NOTE
 
 
 def test_a_finished_prompt_stops_its_session_and_is_dropped():
@@ -192,7 +193,8 @@ def test_an_approved_plan_resumes_as_build_on_opus_in_dontask():
     assert a["argv"][1:4] == ["--bg", "--resume", "s9"]
     assert ["--model", "claude-opus-5-5"] == a["argv"][6:8] and ["--effort", "medium"] == a["argv"][8:10]
     assert ["--permission-mode", "dontAsk"] == a["argv"][10:12]
-    assert a["argv"][-1] == "Approved. Go ahead." + NOTE
+    assert a["argv"][-1] == pcd.BUILD_GO + NOTE and pcd.BUILD_GO.startswith("Approved. Go ahead.\n\n")
+    assert '"next session"' in pcd.BUILD_GO  # CC131: the build carries on to the land
     e = out["state"]["sessions"]["ops/CC9"]
     assert (e["stage"], e["state"], e["retired"], e["stage_at"]) == ("build", "working", ["s9"], T)
 
@@ -280,7 +282,8 @@ def cbox(box, fakebin, tmp_path, monkeypatch):
 
 def argv_lines(tmp_path):
     f = tmp_path / "state" / "claude-argv"
-    return [x for x in f.read_text().replace(NOTE, "").splitlines() if not x.startswith("agents")] if f.exists() else []
+    text = f.read_text().replace(NOTE, "").replace(pcd.BUILD_GO, pcd.APPROVED) if f.exists() else ""  # one line each
+    return [x for x in text.splitlines() if not x.startswith("agents")]
 
 
 def set_agents(tmp_path, rows):

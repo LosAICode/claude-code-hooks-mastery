@@ -205,7 +205,9 @@ def test_a_failing_block_never_stops_the_write(cbox, tmp_path, monkeypatch, caps
 
 def test_an_ask_made_by_this_tick_is_already_counted(cbox, tmp_path):
     _, desk = desk_config(tmp_path, cap=0)
-    pcd.save_state({"sessions": {"ops/CC99": entry("ops/CC99", sid(1), state="working", at=T - 4000)}})
+    # CC131: a second stall (the first was resumed once) is what files a card now
+    pcd.save_state({"sessions": {"ops/CC99": {**entry("ops/CC99", sid(1), state="working", at=T - 4000),
+                                              "recovered": 1}}})
     set_agents(tmp_path, [agent("cc-ops-CC99", sid(1), "idle")])
     assert run("conduct") == 0
     assert [a["prompt"] for a in pa.load()] == ["ops/CC99"]

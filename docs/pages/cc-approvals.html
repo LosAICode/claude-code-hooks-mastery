@@ -214,7 +214,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
 
 <script>
 (() => {
-  const KNOWN = new Set(["review", "plan", "question", "cost", "hand"]);  // CC67: one list, no group headings
+  const KNOWN = new Set(["review", "plan", "question", "cost", "hand", "stalled"]);  // CC67: one list, no group headings
   const ANSWER_WORDS = { approve: "Approved", change: "Change sent", hold: "Held" };
   const STALE_MS = 35 * 60000;  // CC67: an answer, Start or Pause older than this and not picked up: the sync may be down
   const $ = (id) => document.getElementById(id);
@@ -358,6 +358,7 @@ footer { color: var(--muted); font-size: 0.8rem; }
   }
 
   function actionLabels(c) {
+    if (c.kind === "stalled") return ["Adopt", null, "Stop"];  // CC131: resumed once already; Adopt = approve, Stop = hold
     if (stalled(c)) return ["Retry", "Reply", "Park"];
     if (c.kind === "plan") return ["Approve plan", "Change", "Hold"];
     if (c.kind === "cost") return ["OK the cost", "Change", "Hold"];
@@ -371,8 +372,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
     const next = rows.slice(i + 1).concat(rows.slice(0, Math.max(0, i))).map((r) => r.querySelector("[data-k]")).find(Boolean);
     return next ? next.dataset.k : null;
   };
-  const SAID = (c, kind) => kind === "hold" ? "Held" : kind === "change" ? "Change sent for"
-    : stalled(c) ? "Retry sent for" : c.kind === "review" ? "Signed off" : "Approved";
+  const SAID = (c, kind) => kind === "hold" ? (c.kind === "stalled" ? "Stopped" : "Held") : kind === "change" ? "Change sent for"
+    : c.kind === "stalled" ? "Adopted" : stalled(c) ? "Retry sent for" : c.kind === "review" ? "Signed off" : "Approved";
 
   async function send(c, kind, text) {
     if (!db || !owner || busy[c.id]) return;
@@ -575,7 +576,8 @@ footer { color: var(--muted); font-size: 0.8rem; }
     }
     if (a || c.sent) {
       const k = (a && a.kind) || c.sent;
-      const words = k === "approve" && stalled(c) ? "Retry sent" : ANSWER_WORDS[k] || "Sent";  // a Retry writes approve
+      const words = c.kind === "stalled" ? (k === "hold" ? "Stop sent" : "Adopt sent")  // CC131
+        : k === "approve" && stalled(c) ? "Retry sent" : ANSWER_WORDS[k] || "Sent";  // a Retry writes approve
       art.append(el("div", "sent" + (k === "hold" ? " hold" : ""), `${words}${a && a.at ? " at " + hhmm(a.at) : ""}. The next sync carries it to the session.`));
       if (a && a.text) art.append(el("div", "preview", a.text));
       return art;
@@ -598,11 +600,11 @@ footer { color: var(--muted); font-size: 0.8rem; }
       const row = el("div", "actions");
       const b1 = btn("approve", named(yes, c.ref), ":approve"); b1.disabled = !!busy[c.id];
       b1.addEventListener("click", () => send(c, "approve", ""));
-      const b2 = btn("change", named(chg, c.ref), ":change");
-      b2.addEventListener("click", () => { drafts[c.id] = ""; focusNext = c.id + ":text"; renderCards(); });
+      const b2 = chg ? btn("change", named(chg, c.ref), ":change") : null;
+      if (b2) b2.addEventListener("click", () => { drafts[c.id] = ""; focusNext = c.id + ":text"; renderCards(); });
       const b3 = btn("hold", named(hold, c.ref), ":hold"); b3.disabled = !!busy[c.id];
       b3.addEventListener("click", () => send(c, "hold", ""));
-      row.append(b1, b2, b3); art.append(row);
+      row.append(b1); if (chg) row.append(b2); row.append(b3); art.append(row);
     }
     if (errs[c.id]) art.append(el("div", "err", errs[c.id]));
     return art;
