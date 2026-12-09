@@ -30,6 +30,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
 | `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory, server), each problem with its `fix:`; exit 1 on any FAIL | no |
 | `/cc where` | CC57: the config file in use, the project repo, its prompts folder, README and CLAUDE.md | no |
+| `/cc watch <sid8\|ref> [--follow]` | CC138: what a session is doing now: its feed (header, now, waits, last 20 steps, scrubbed); `--follow` reprints on change | no |
 | `/new-prompt <task>` / `/new-project <idea>` | CC57 (Fable): session-sized prompt files by the README rules, one issue each, the `run /full/path` lines / a plan, its modules and prompts | yes (prompts) |
 | `/cc accept <ref>`, `drop <ref>`, `merge <ref> --into <ref2>` | CC78, the owner's answer to a prompt a session filed: it may start / skipped / superseded by an open one | yes |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
@@ -1830,7 +1831,8 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     because the board is hashed for the billed sync.
   - `sessions` (CC87) is every session: `{counts, rows}`. One row per session `claude agents --json` lists or the
     conductor holds, with or without a process: `{sid, sid_full, origin (conductor | hand | sync), ref, title, group,
-    why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit}`.
+    why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit, watch}`.
+    `watch` (CC138) is true when the session has a feed file (`cc watch`, see "Session feed" below).
     - `group` is one of `working` (a turn, its own background work, or a start in progress), `waits_for_you` (an open
       ask or a dialog), `stalled` (a "stalled: …" ask, or no process and no ask), `idle` (a live process that asked
       nothing) and `parked`. `why` is one plain sentence. `counts` has the five groups and `total`.
@@ -1934,8 +1936,48 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
   nothing and takes nothing in.
 
-Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87, CC138 `watch`), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), `tests/test_command_center_cc138.py` (CC138), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
+
+## Session feed: what each session is doing now (CC138, 2026-12-08)
+
+Each session keeps one small file that says what it is doing now. `cc watch` prints it. CC139 shows it on the desk.
+
+- **Who writes it.** The session's own PostToolUse and Stop hooks call `scripts/session_feed.py` `write_for`. There
+  is no daemon. The write reads only the transcript's last 64 KB.
+- **Where.** `<prompts.conduct.desk.dir>/watch/<first 8 chars of the session id>.json` (default
+  `/opt/neurogenserver/var/cc-desk/watch/`). `CC_WATCH_DIR` overrides the folder; the tests point it at a tmp dir.
+  The file is written whole (temp file, then rename), mode 0600.
+- **Fields.** `now` (the newest step, one line), `waits`, `steps`, `ref` (the prompt the session holds), `model`,
+  `effort`, `tty`, `worktree`, `sid`, `written_at`.
+- **Steps.** The last 20, each `{at, kind, text, result?}`. Kinds: `say` (the session's own text), `edit` (Edit, Write,
+  NotebookEdit), `read` (Read, Grep, Glob), `run` (Bash and any other tool), `agent` (Agent, Task), `ask`
+  (AskUserQuestion, `command_center.py ask`), `wait` (ScheduleWakeup, Monitor). A Bash step is its description and the
+  command's first line. `result` is `ok`, or `failed: <the first line of the error>`. A tool's output never gets in.
+- **Caps.** A text keeps 3 lines and 300 characters.
+- **`waits`.** `permission: <reason>` (the tracker says it waits on the owner), `owner ask <id>` (an open ask of the
+  session or of its prompt), `idle since <time>`, else `nothing`.
+- **Scrub.** Every text passes `scrub`. The older redactor (`prompt_sync.redact`) runs first; its hits read
+  `[secret]`. Then CC138's rules: `Authorization`/`Cookie`/`Set-Cookie` headers, curl `-b`/`--cookie`, `NAME=value`
+  env lines, `key`/`token`/`password`/`secret`/`credential` names with a value, `--token`-style flags, and long opaque
+  strings with letters and digits (paths, uuids and git shas stay readable). Their hits read `<redacted N chars>`. A
+  step that touches a sensitive file (`.env*`, `*api_keys*.json`, `secrets.json`, `credentials.json`) keeps only its
+  description or path, never the command or the error.
+- **Cost.** The hook's budget is 150 ms; a write measured about 20 ms. Any error is swallowed and goes to the
+  tracker's `tracker.log`: the feed never breaks a hook.
+- **Clean-up.** A feed not written for a day is removed by the 04:30 clean-up (`scripts/test_scratch_janitor.py`,
+  run by neurogenserver's `cleanup_dev_copies.py`, and at the end of each nightly run). Each is a `session feed` row
+  with `action: remove`; a dry run only lists them. A prune error never fails the janitor.
+- **`cc watch <target> [--follow]`.** `target` is 4 or more characters of a session id, or a prompt (`module/ID` or
+  `ID`), which means the session that holds it. It prints a header (sid8, ref, model/effort, tty, worktree,
+  `written_at`), `now:`, `waits:` and one block per step: local time, kind, text (more lines indented), `→ result`.
+  `waits` is worked out again at read time from the tracker, because a permission wait starts after the last hook
+  write. Every line passes `scrub` again. An unknown target, an ambiguous prefix or a session with no feed exits 2
+  with one line on stderr. `--follow` checks the file every second and reprints when it changes; Ctrl-C ends it.
+- **Read-only.** `cc watch` writes nothing and sends nothing to the session. It takes no input.
+
+Tests: `tests/test_session_feed.py`, `tests/test_session_feed_scrub.py`, `tests/test_command_center_cc138.py`,
+`tests/test_desk_sessions.py` (`watch`), `tests/test_test_scratch_janitor_20261129.py` (the prune).
 
 ## Auto-approve plans (CC77, 2026-11-29)
 
