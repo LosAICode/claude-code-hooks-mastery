@@ -171,6 +171,38 @@ def read_exit(log: str, sleep: Callable[[float], None] = time.sleep, clock: Call
         sleep(15)
 
 
+FAILED_PREFIX = "FAILED: "  # CC137: prompt_run.FAILED_PREFIX (this script imports nothing of the command center)
+
+
+def read_failure(log: str) -> dict[str, Any] | None:
+    """CC137: the last ``FAILED: {json}`` line deploy-run wrote to its log, or None (no line, a bad line, no log)."""
+    try:
+        lines = Path(log).read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.startswith(FAILED_PREFIX):
+            try:
+                got = json.loads(line[len(FAILED_PREFIX):])
+            except ValueError:
+                return None
+            return got if isinstance(got, dict) else None
+    return None
+
+
+def failure_text(f: dict[str, Any]) -> str:
+    """CC137: the report line's words for a failed run: where it stopped, why, what is live, how to continue."""
+    if f.get("unit"):
+        where = f"at step {f.get('step')} of {f.get('of')} ({f['unit']})"
+    else:
+        where = "before any restart"
+    text = f"deploy-run stopped {where}: {f.get('reason') or 'no reason given'} [{f.get('class') or 'other'}]"
+    if f.get("unit"):
+        text += (f"; live: {', '.join(f.get('live') or []) or 'none'}"
+                 f"; not live: {', '.join(f.get('not_live') or []) or 'none'}")
+    return text + f"; continue: {f.get('continue') or '/deploy'}"
+
+
 def deploy_done(log: str) -> bool:
     """CC120: the run's log closed its restart window with "deploy done" (the "window open" lines only quote it)."""
     try:
@@ -221,6 +253,7 @@ class Window:
         self.launch = launch
         self.read_exit = read_exit
         self.deploy_done = deploy_done
+        self.read_failure = read_failure
         self.push = push_main
         self.lock_held = lock_held
         self.sleep = time.sleep
@@ -290,6 +323,11 @@ class Window:
             return self._end(rec, "shipped", why, needs=None if rec["push"] == "pushed" else "owner")
         if code is None:
             return self._end(rec, "failed", f"no EXIT= in {got} after {RUN_WAIT_S // 60} min", needs="owner")
+        f = self.read_failure(got)
+        if f:
+            rec["failure"] = {**f, "log": got}
+            return self._end(rec, "failed", f"{failure_text(f)}; log {got}; never rerun without the owner",
+                             needs="owner")
         return self._end(rec, "failed", f"deploy-run EXIT={code} (log {got}); never rerun without the owner",
                          needs="owner")
 

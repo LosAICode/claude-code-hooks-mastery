@@ -2361,3 +2361,18 @@ wrote, then mirrors the server. How server sessions write memory does not change
 - Run it by hand or by cron until the CC116 tick calls it before the snapshot.
 
 Tests: `tests/test_memory_sync_cc118.py`.
+
+## Failed deploy windows explain themselves (CC137, 2026-12-10)
+
+- A failed `deploy-run` prints one machine line, `FAILED: {json}`: `class` (`memory`, `command`, `proof`, `other`,
+  `not-ready`, `migrations`, `locked`), `step`/`of`/`unit` when a step ran, `reason` (at most 160 characters),
+  `live`, `not_live` and `continue` (`prompt_run.continue_command`: the owner's `/deploy`, with what comes first).
+  Never the owner's quote. A failed step also writes it as `failure` in its deploy record.
+- `deploy_windows.py` reads the last `FAILED:` line of the run's log (`read_failure`): the day's report line names
+  the step, the reason and class, what is live and not, the continue command and the log; a log with no such line
+  keeps the old `deploy-run EXIT=<n> (log …)` text. "Never rerun without the owner" stays.
+- `board.json` `last_deploy` adds `class`, `step` and `continue`; the Needs-you deploy row's `do` is the continue
+  command (old records keep `/cc deploy-ready`).
+- The 10 failed windows of 11-19..12-06: `reports/cc137-failed-windows.md` (all 10 the memory floor; fix prompt CC144).
+
+Tests: `tests/test_deploy_run_failure_result.py`.

@@ -1377,8 +1377,15 @@ def last_deploy_board(rec: dict[str, Any] | None) -> dict[str, Any] | None:
     reason = f"memory {mem.group(1)} MB < {mem.group(2)}" if mem else " ".join(m.group(2).split())[:120]
     units = [str(u) for u in rec.get("units") or []]
     done = units[:units.index(m.group(1))] if m.group(1) in units else []
-    return {"id": str(rec.get("id") or ""), "ok": False, "stopped": stopped, "reason": reason,
-            "restarted": [_short_unit(u) for u in done], "line": f"last deploy stopped at {stopped}: {reason}"}
+    out = {"id": str(rec.get("id") or ""), "ok": False, "stopped": stopped, "reason": reason,
+           "restarted": [_short_unit(u) for u in done], "line": f"last deploy stopped at {stopped}: {reason}"}
+    f = rec.get("failure")
+    if isinstance(f, dict) and f.get("class"):  # CC137: records from before CC137 have none
+        import prompt_run as prun
+
+        out.update({"class": str(f["class"]), "continue": prun.continue_command(str(f["class"])),
+                    "step": f"{f.get('step')} of {f.get('of')}" if f.get("step") else ""})
+    return out
 
 
 def deploy_needs_row(ld: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1392,7 +1399,8 @@ def deploy_needs_row(ld: dict[str, Any] | None) -> dict[str, Any] | None:
     if "memory" in str(ld.get("reason") or ""):
         why += " Close idle sessions to free memory before the next window."
     return {"kind": "deploy", "ref": f"deploy {ld.get('id') or ''}".strip(), "title": "The last deploy stopped",
-            "why": why[:200], "at": "", "blocks": 0, "held_refs": [], "do": "/cc deploy-ready", "answer": "elsewhere",
+            "why": why[:200], "at": "", "blocks": 0, "held_refs": [], "do": ld.get("continue") or "/cc deploy-ready",
+            "answer": "elsewhere",
             "where": NEEDS_WHERE["deploy"], "links": [], "quick": [], "id": "deploy"}
 
 
@@ -6311,6 +6319,8 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     if not ok:
         _drop_window(held_window, prior)
         print("\nNothing restarted. Rerun when every check is OK.")
+        _say_failed({"class": "not-ready", "reason": " ".join(str(waits[0] if waits else "a check WAITs").split())[:160],
+                     "live": [], "not_live": list(plan["units"])})
         return 1
     if todo:
         _drop_window(held_window, prior)
@@ -6318,6 +6328,9 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         lines += [f"  {m['file']}  ({m['module']} {m['id']}, {m['sha']})" for m in todo]
         lines += ["", f"Then rerun: {rerun}" + (f" --only {args.only}" if args.only else "")]
         print("\n".join(lines))
+        _say_failed({"class": "migrations", "reason": (f"{len(todo)} migration{'s' if len(todo) != 1 else ''} to "
+                     f"apply by hand: " + ", ".join(m["file"] for m in todo))[:160],
+                     "live": [], "not_live": list(plan["units"])})
         return 3
     if not plan["steps"]:
         print("\nnothing to restart: every needed unit already runs these commits")
@@ -6349,6 +6362,11 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         if code:
             print(f"\nThen: fix it, `{me} deploy-plan`, and rerun `{rerun}` (it runs only the steps not yet live; the "
                   f"window stays open), or `{me} deploy-run --close-window` to give up.")
+            _say_failed((rec or {}).get("failure") or {
+                "class": "locked" if rec is None else "other",
+                "reason": "the deploy lock is held or unusable: nothing restarted" if rec is None
+                else " ".join(str(rec.get("result") or "no result").split())[:160],
+                "live": [], "not_live": list(plan["units"])})
             return code
         code = _deploy_run_tail(view, args, umap, rec)
     finally:
@@ -6356,6 +6374,15 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     # CC47 Do 2: after the window ends (a probe never holds main closed), only when every step came up
     run_proofs(View(view.cfg, view.now), getattr(args, "deployed_rels", []), args.no_commit, umap=umap)
     return code
+
+
+def _say_failed(failure: dict[str, Any]) -> None:
+    """CC137: one ``FAILED: {json}`` line (class, step, reason, live / not live, the continue command) for the window's
+    report line. Never the owner's quote: only plan unit names and a reason of at most 160 characters."""
+    import prompt_run as prun
+
+    f = {**failure, "continue": prun.continue_command(str(failure.get("class") or ""))}
+    print(prun.FAILED_PREFIX + json.dumps(f, sort_keys=True))
 
 
 def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict | None) -> int:
