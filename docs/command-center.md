@@ -2003,6 +2003,8 @@ A press is applied within seconds, not at the next tick. `deployment/systemd/cc-
 - **What it does not do.** It launches nothing, stops or frees no other session, claims nothing, runs no
   auto-approve, sync or stale-card pass. A Start or Adopt press is queued, and the tick starts it. The cap, the
   memory floor and Pause all hold an answer's resume exactly as a tick would; the tick resumes it later.
+- **Timing (live 12-10).** About 3-4 s to read the sessions and asks, then the press itself. It skips the `cc next`
+  order (~15 s): a `decision`, `accept`, `drop` or `merge` press still rescans it, as in a tick, so those take longer.
 - **The lock.** It takes the tick's own lock (`prompt_conduct.tick_lock`, `<tracker>/conductor.lock`) and waits up to
   20 s (`PRESS_WAIT_S`). If the tick still holds it, the run exits 0 and leaves the press for the tick. A cron tick
   that fires during a fast run prints "another tick is running" and the next tick runs 2 minutes later. Two appliers

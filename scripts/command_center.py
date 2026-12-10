@@ -4816,7 +4816,10 @@ def desk_fns(view: View, c: dict[str, Any], inp: dict[str, Any]) -> dict[str, Ca
             return 1, type(e).__name__
         return r.returncode, (r.stdout + r.stderr)
 
-    return {"pause_off": pause_off, "queue_op": queue_op, "answer": answer, "owner_answer": owner_answer, "needs_answer": needs_answer, "auto_approve": auto_approve, "setting": setting, "resume_on": resume_on, "auto_start": auto_start, "rescan": rescan, "filed": filed, "decision": decision, "adopt": adopt, "deploy_request": deploy_request, "run": run}
+    return {"pause_off": pause_off, "queue_op": queue_op, "answer": answer, "owner_answer": owner_answer,
+            "needs_answer": needs_answer, "auto_approve": auto_approve, "setting": setting, "resume_on": resume_on,
+            "auto_start": auto_start, "rescan": rescan, "filed": filed, "decision": decision, "adopt": adopt,
+            "deploy_request": deploy_request, "run": run}
 
 
 def desk_take_in(view: View, c: dict[str, Any], inp: dict[str, Any], directory: str, snap: dict[str, Any] | None,
