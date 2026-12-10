@@ -3,7 +3,8 @@ name: code-reviewer
 description: "Performs comprehensive code reviews. Use PROACTIVELY after implementing features or making changes. Specialized for the NeurogenServer Flask/SQLAlchemy codebase."
 tools: Read, Grep, Glob, LS, Bash
 disallowedTools: Write, Edit, NotebookEdit
-model: sonnet
+model: opus
+effort: medium
 color: red
 ---
 

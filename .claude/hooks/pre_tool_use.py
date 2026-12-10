@@ -35,6 +35,12 @@ try:
 except Exception:  # no gate rather than a broken hook
     worktree_name_gate = None
 
+try:  # CC132: Fable plans, Opus codes at effort medium (scripts/agent_effort.py)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    from agent_effort import agent_effort_warning
+except Exception:  # no warning rather than a broken hook
+    agent_effort_warning = None
+
 def is_dangerous_rm_command(command):
     """
     Comprehensive detection of dangerous rm commands.
@@ -237,6 +243,10 @@ def main():
             window = inbox_text(input_data.get('session_id'), ("window", "owner"))
             if window:
                 print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": window}}))
+        if tool_name == 'Agent' and agent_effort_warning is not None:  # CC132: a warning, never a block
+            warning = agent_effort_warning(input_data)
+            if warning:
+                print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": warning}}))
         
         sys.exit(0)
         
