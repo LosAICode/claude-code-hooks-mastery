@@ -5873,7 +5873,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     today = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
     item = lambda r, **kw: {"ref": r, "title": titles.get(r, ""), **kw}  # noqa: E731
     calm = lambda t: calm_words(ps.redact(t))  # noqa: E731
-    blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in by_ref.items() if p.status == "blocked"]
+    blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in sorted(by_ref.items()) if p.status == "blocked"]
     done = [item(r, status=p.status) for r, p in by_ref.items() if p.status in ("on-main", "deployed", "done")
             and str(p.meta.get("updated") or "").startswith(today)]
     refs, holders = prompt_holders(view)
@@ -5901,7 +5901,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         **working_board(working),
         "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
                  for r in out["next"][:5]],
-        "blocked": blocked[:10], "blocked_total": len(blocked),
+        "blocked": blocked, "blocked_total": len(blocked),  # CC145: every blocked row, in ref order
         "done_today": done[:15], "done_total": len(done),
         "stops": [calm(x) for x in out["stops"]],
         "pause_applied_at": sst.get("pause_applied_at"),
