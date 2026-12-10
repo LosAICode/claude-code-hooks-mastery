@@ -123,6 +123,30 @@ def write_record(path: Path, rec: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+FAILED_PREFIX = "FAILED: "  # CC137: deploy-run's one machine line for a failed run; deploy_windows.read_failure reads it
+
+
+def failure_class(reason: str) -> str:
+    """CC137: why a step failed, in one word: memory (the floor), command (a restart command's exit), proof, other."""
+    r = str(reason or "")
+    if r.startswith("memory below the floor"):
+        return "memory"
+    if r.startswith("proof failed"):
+        return "proof"
+    if re.search(r" exited -?\d+$", r):
+        return "command"
+    return "other"
+
+
+def continue_command(cls: str) -> str:
+    """CC137: what the owner does to continue a failed run (never a peer's rerun: the owner's /deploy)."""
+    if cls == "memory":
+        return "free memory (close idle sessions), then /deploy: it runs only the steps not yet live"
+    if cls == "migrations":
+        return "apply the migrations by hand (CLAUDE.md §4), then /deploy"
+    return "/deploy: it runs only the steps not yet live"
+
+
 def last_deploy(directory: Path | None = None) -> float | None:
     """When the newest deploy-run ended (or started, if it has not)."""
     rec = last_deploy_record(directory)
@@ -142,7 +166,7 @@ def last_deploy_record(directory: Path | None = None) -> dict[str, Any] | None:
         if t:
             return {"id": str(rec.get("id") or f.stem), "at": float(t), "result": rec.get("result"),
                     "units": [s.get("unit") for s in rec.get("steps") or [] if isinstance(s, dict)],
-                    "deployed": rec.get("deployed") or []}
+                    "deployed": rec.get("deployed") or [], "failure": rec.get("failure")}
     return None
 
 
@@ -197,8 +221,11 @@ def execute(plan: dict[str, Any], umap: dict[str, Any], repo: str, owner_ok: str
             row["end"] = int(clock())
             if failed:
                 rec["result"], rec["end"] = f"failed at {st['unit']}: {failed}", int(clock())
-                write_record(path, rec)
                 live = [s["unit"] for s in plan["steps"][:i]]
+                rec["failure"] = {"step": i + 1, "of": len(plan["steps"]), "unit": st["unit"],
+                                  "class": failure_class(failed), "reason": " ".join(failed.split())[:160],
+                                  "live": live, "not_live": [s["unit"] for s in plan["steps"][i:]]}
+                write_record(path, rec)
                 out(f"STOPPED at {st['unit']}: {failed}")
                 out("Live (restarted and proven): " + (", ".join(live) or "none"))
                 out("Not live: " + ", ".join(s["unit"] for s in plan["steps"][i:]))
