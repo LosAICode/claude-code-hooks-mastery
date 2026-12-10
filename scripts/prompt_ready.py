@@ -9,6 +9,9 @@ memory, locks, merge state, dirty modules/, deploy-plan, unit start times). The 
 - ``queue_locks``: lock files a deploy reports and never waits on (CC36, owner 11-13: the sandbox wave lock). The
   check names the holder (its sandbox prompt, session, pid) and how many runs queue; deploy-run takes the lock
   if it is free, else restarts with the memory floor checked before each step.
+- ``floor_wait_every_s`` / ``floor_wait_for_s`` (CC144): while the sandbox lock is held, a low floor before a later
+  step is read again every 30 s for up to 300 s before the run stops (0 = no wait); low before the first step,
+  nothing restarts.
 - ``merge_state``: no merge or rebase half done in the live tree.
 - ``dirty_units``: no uncommitted file a unit (or the merge) would load.
 - ``migration_chain``: each migration to apply chains from prod's ``alembic_version`` or another shipped one, and
@@ -36,7 +39,8 @@ FREEZE_FILE = "/run/lock/neurogen-deploy-freeze"
 DOCS_ONLY_PREFIXES = ("Documentation/", "reports/")  # = session_tracker.DOCS_ONLY_PREFIXES (the landing guard)
 
 DEFAULTS = {"min_available_mb": 1500, "locks": [], "merge_state": True, "dirty_units": True, "migration_chain": True,
-            "landing_window_min": 10, "main_line": True, "verify": True}
+            "landing_window_min": 10, "main_line": True, "verify": True,
+            "floor_wait_every_s": 30, "floor_wait_for_s": 300}
 STATUS_COMMIT_PREFIX = "docs(prompts):"  # command_center.py's own commits: they change no unit
 
 

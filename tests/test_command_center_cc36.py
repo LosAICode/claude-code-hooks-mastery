@@ -153,7 +153,7 @@ def test_deploy_run_restarts_while_a_sandbox_holds_the_lock(qbox, held, tmp_path
 def test_memory_below_the_floor_before_a_step_stops_it(qbox, held, tmp_path, capsys, monkeypatch):
     mem = tmp_path / "meminfo"
     mem.write_text("MemTotal:       16000000 kB\nMemAvailable:    1000000 kB\n")
-    # deploy-ready's own memory check would WAIT first: let it pass, then the per-step check reads the low floor
+    # deploy-ready's own memory check would WAIT first: let it pass, then the floor read before step 1 is low
     calls = {"n": 0}
     real = pr.memory
 
@@ -163,7 +163,9 @@ def test_memory_below_the_floor_before_a_step_stops_it(qbox, held, tmp_path, cap
     monkeypatch.setattr(pr, "memory", memory)
     assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 1
     out = capsys.readouterr().out
-    assert "memory" in out and "STOPPED at" in out and restarted(tmp_path) == []
+    # CC144: low before the first step restarts nothing (no STOPPED: no step started); the window retries it
+    assert "Nothing restarted: memory below the floor before" in out and "STOPPED at" not in out
+    assert restarted(tmp_path) == []
 
 
 def test_dry_run_takes_no_lock_and_names_it(qbox, held, tmp_path, capsys):

@@ -6407,6 +6407,33 @@ def _close_window_cmd(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+_floor_sleep = time.sleep  # CC144: the floor wait's sleep (tests fake it)
+
+
+def _floor_waiter(pr: Any, floor: int, every: float, wait_for: float, first: str) -> Callable[[dict[str, Any]], str | None]:
+    """CC144: ``before_step`` while a sandbox holds its lock. The first step was read just before the run (no second
+    read); a later step below the floor is read again every ``every`` s for up to ``wait_for`` s and goes on at the first
+    read at or above it. Still low: the reason (its start is what ``failure_class`` and ``_MEM_FLOOR`` read)."""
+    def check(st: dict[str, Any]) -> str | None:
+        if st["unit"] == first:
+            return None
+        c = pr.memory(floor)
+        if c["ok"]:
+            return None
+        reason = f"memory below the floor before {st['unit']}: {c['detail']}"
+        n = int(wait_for // every) if every > 0 and wait_for > 0 else 0
+        for i in range(1, n + 1):
+            print(f"{reason}; waiting {every:g} s ({i} of {n})")
+            _floor_sleep(every)
+            c = pr.memory(floor)
+            if c["ok"]:
+                print(f"memory back above the floor before {st['unit']}: {c['detail']}")
+                return None
+            reason = f"memory below the floor before {st['unit']}: {c['detail']}"
+        return reason + (f" (waited {wait_for / 60:g} min)" if n else "")
+    return check
+
+
 def _take_lock(path: str) -> Any:
     """CC36 Do 3: the sandbox lock, taken if free (never waited on): the open file holding it, or None."""
     try:
@@ -6470,7 +6497,8 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
                   + (", ".join(n for _, n in _live_others(view)) or "nobody (no other live session)"))
             if sbx:
                 print(f"would take the sandbox lock {sbx} if free (now {sbx_now}); if held, restart anyway with the "
-                      "memory floor checked before each step")
+                      "memory floor checked before each step (low before the first: nothing restarts; low before a "
+                      "later one: waited on)")
         if todo:
             print(f"\nwould stop first: {len(todo)} migrations to apply by hand ({', '.join(m['file'] for m in todo)})")
         if not ok:
@@ -6479,7 +6507,9 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     if not ok:
         _drop_window(held_window, prior)
         print("\nNothing restarted. Rerun when every check is OK.")
-        _say_failed({"class": "not-ready", "reason": " ".join(str(waits[0] if waits else "a check WAITs").split())[:160],
+        bad = [c for c in checks if not c["ok"]]
+        cls = "memory" if bad and all(c["name"] == "memory" for c in bad) else "not-ready"  # CC144: the window retries it
+        _say_failed({"class": cls, "reason": " ".join(str(waits[0] if waits else "a check WAITs").split())[:160],
                      "live": [], "not_live": list(plan["units"])})
         return 1
     if todo:
@@ -6503,13 +6533,21 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         print(f"\nsandbox lock taken ({sbx}): no new sandbox starts during this restart")
     elif sbx:
         who = sbx_now if sbx_now.startswith("held by") else "held by another process"
-        print(f"\nsandbox lock {who}: restarting anyway; memory floor checked before each step")
+        print(f"\nsandbox lock {who}: restarting anyway; memory floor checked before each step (before the first; "
+              "waited on before a later one)")
         floor = int(opt.get("min_available_mb") or 0)
-
-        def floor_check(st: dict[str, Any]) -> str | None:
-            c = pr.memory(floor)
-            return None if c["ok"] else f"memory below the floor before {st['unit']}: {c['detail']}"
-        before = floor_check if floor else None
+        first = plan["steps"][0]["unit"]
+        c = pr.memory(floor) if floor else {"ok": True}
+        if not c["ok"]:  # CC144: low before step 1 restarts nothing; no window opened, no record, nobody told
+            reason = f"memory below the floor before {first}: {c['detail']}"
+            print(f"\nNothing restarted: {reason}")
+            _drop_window(held_window, prior)
+            _say_failed({"class": "memory", "reason": " ".join(reason.split())[:160], "live": [],
+                         "not_live": list(plan["units"])})
+            return 1
+        if floor:
+            before = _floor_waiter(pr, floor, float(opt.get("floor_wait_every_s") or 0),
+                                   float(opt.get("floor_wait_for_s") or 0), first)
     window = open_window(view, owner_ok, plan["units"], window_minutes(plan))  # rewrites the held one and tells all
     code = 1
     try:
