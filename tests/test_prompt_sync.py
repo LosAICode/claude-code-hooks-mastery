@@ -1156,6 +1156,16 @@ def test_a_tick_writes_a_page_answer_into_the_prompt_and_the_row_leaves_needs_yo
     assert b["needs_applied_at"] == "2026-10-30T15:58:00-04:00"
 
 
+def test_the_board_sends_every_blocked_prompt_sorted_by_ref(sbox, tmp_path):
+    """CC145: the desk's Blocked list carries every blocked prompt (it was cut at 10), in ref order."""
+    for i in reversed(range(10, 46)):
+        write_prompt(sbox, f"ops/Ops-B{i}-X.md", {"id": f"B{i}", "status": "blocked", "needs_owner": '"which one?"'})
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    refs = [r["ref"] for r in b["blocked"]]
+    assert len(refs) == 36 == b["blocked_total"] and refs == sorted(refs)
+
+
 # --- CC70: Adopt on the page -------------------------------------------------------------------------------------------
 
 def test_ingest_carries_an_adopt_press_as_its_own_op(tmp_path):
