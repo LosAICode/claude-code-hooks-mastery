@@ -13,7 +13,7 @@ import prompt_ready as pr
 import prompt_run as prun
 from test_command_center_cc36 import held, qbox  # noqa: F401
 from test_command_center_cc9 import box, fakebin, restarted, run  # noqa: F401
-from test_deploy_windows_cc28 import Fake, ready
+from test_deploy_windows_cc28 import CFG, Fake, ready
 
 MEM = "memory below the floor before neurogenserver-celery: 1402 MB available, needs 1500"
 FAILURE = {"step": 2, "of": 3, "unit": "neurogenserver-celery", "class": "memory", "reason": MEM,
@@ -52,27 +52,130 @@ def failed_lines(out):
     return [json.loads(ln[len(prun.FAILED_PREFIX):]) for ln in out.splitlines() if ln.startswith(prun.FAILED_PREFIX)]
 
 
-def test_a_failed_step_writes_failure_in_the_record_and_one_failed_line(qbox, held, tmp_path, capsys,  # noqa: F811
-                                                                         monkeypatch):
-    mem = tmp_path / "meminfo"
-    mem.write_text("MemTotal:       16000000 kB\nMemAvailable:    1000000 kB\n")
-    calls = {"n": 0}
-    real = pr.memory
+LOW = {"name": "memory", "ok": False, "detail": "1000 MB available, needs 1500"}
+HIGH = {"name": "memory", "ok": True, "detail": "4000 MB available"}
+
+
+def low_after_web(monkeypatch, tmp_path, reads_low):
+    """CC144: deploy-ready's and the before-step-1 reads are fine; once web restarted, ``reads_low`` reads are low
+    (None = every one), then fine again. Keyed on what restarted, not on how many reads came before."""
+    left = {"n": reads_low}
 
     def memory(min_mb, meminfo=None):
-        calls["n"] += 1
-        return pr._check("memory", True, "ok") if calls["n"] == 1 else real(min_mb, meminfo)
+        if restarted(tmp_path) and (left["n"] is None or left["n"] > 0):
+            if left["n"] is not None:
+                left["n"] -= 1
+            return dict(LOW)
+        return dict(HIGH)
     monkeypatch.setattr(pr, "memory", memory)
+
+
+def fake_sleep(monkeypatch):
+    slept = []
+    monkeypatch.setattr(cc, "_floor_sleep", slept.append, raising=False)
+    return slept
+
+
+def test_a_failed_step_writes_failure_in_the_record_and_one_failed_line(qbox, held, tmp_path, capsys,  # noqa: F811
+                                                                         monkeypatch):
+    # CC144: the low read comes at a later step (a read before step 1 restarts nothing and writes no record)
+    low_after_web(monkeypatch, tmp_path, None)
+    fake_sleep(monkeypatch)
     assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 1
     out = capsys.readouterr().out
-    assert restarted(tmp_path) == []
     [f] = failed_lines(out)
-    assert f["step"] == 1 and f["of"] >= 1 and f["unit"] and f["class"] == "memory"
-    assert "memory below the floor" in f["reason"] and f["live"] == [] and f["not_live"][0] == f["unit"]
+    assert f["step"] == 2 and f["of"] >= 2 and f["unit"] == "app-celery" and f["class"] == "memory"
+    assert "memory below the floor" in f["reason"] and f["live"] == ["web"] and f["not_live"][0] == f["unit"]
     assert f["continue"] == prun.continue_command("memory")
     assert set(f) == {"step", "of", "unit", "class", "reason", "live", "not_live", "continue"}, "no owner quote"
     rec = prun.last_deploy_record()
     assert rec["failure"]["unit"] == f["unit"] and rec["failure"]["class"] == "memory"
+
+
+# --- CC144: the floor before step 1 restarts nothing; a later step waits for memory --------------------------
+
+
+def test_memory_low_before_step_1_restarts_nothing_opens_no_window_and_writes_no_record(qbox, held, tmp_path,  # noqa: F811
+                                                                                        capsys, monkeypatch):
+    reads = {"n": 0}
+
+    def memory(min_mb, meminfo=None):  # deploy-ready's own check passes; the read before step 1 is low
+        reads["n"] += 1
+        return dict(HIGH) if reads["n"] == 1 else dict(LOW)
+    monkeypatch.setattr(pr, "memory", memory)
+    slept = fake_sleep(monkeypatch)
+    opened, dropped = [], []
+    monkeypatch.setattr(cc, "open_window", lambda *a, **kw: opened.append(a) or "/nowhere")
+    real_drop = cc._drop_window
+    monkeypatch.setattr(cc, "_drop_window", lambda path, prior: (dropped.append((path, prior)), real_drop(path, prior)))
+    assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 1
+    out = capsys.readouterr().out
+    assert restarted(tmp_path) == []
+    assert "Nothing restarted: memory below the floor before web: 1000 MB available, needs 1500" in out
+    assert "STOPPED at" not in out
+    [f] = failed_lines(out)
+    assert f["class"] == "memory" and f["live"] == [] and "unit" not in f
+    assert f["reason"].startswith("memory below the floor before web: 1000 MB available, needs 1500")
+    assert f["not_live"] and f["continue"] == prun.continue_command("memory")
+    assert opened == [] and len(dropped) == 1, "no restart window opened; the held one dropped"
+    assert prun.last_deploy_record() is None, "no deploy record written"
+    assert slept == [], "before step 1 nothing waits: the window retries"
+
+
+def test_a_later_step_waits_for_memory_and_goes_on_when_it_is_back(qbox, held, tmp_path, capsys,  # noqa: F811
+                                                                   monkeypatch):
+    low_after_web(monkeypatch, tmp_path, 2)
+    slept = fake_sleep(monkeypatch)
+    assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 0
+    out = capsys.readouterr().out
+    assert "app-celery" in restarted(tmp_path) and "app" in restarted(tmp_path), "every unit restarted"
+    assert "memory below the floor before app-celery: 1000 MB available, needs 1500; waiting 30 s (1 of 10)" in out
+    assert "(2 of 10)" in out and "(3 of 10)" not in out
+    assert "memory back above the floor before app-celery: 4000 MB available" in out
+    assert slept == [30, 30]
+    assert "STOPPED at" not in out and failed_lines(out) == []
+
+
+def test_a_later_step_low_for_the_whole_wait_stops_with_class_memory(qbox, held, tmp_path, capsys,  # noqa: F811
+                                                                     monkeypatch):
+    low_after_web(monkeypatch, tmp_path, None)
+    slept = fake_sleep(monkeypatch)
+    assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 1
+    out = capsys.readouterr().out
+    assert "STOPPED at app-celery" in out and "app-celery" not in restarted(tmp_path)
+    assert slept == [30] * 10
+    [f] = failed_lines(out)
+    assert f["class"] == "memory" and f["unit"] == "app-celery" and f["live"] == ["web"]
+    assert f["reason"].startswith("memory below the floor before app-celery: 1000 MB available, needs 1500")
+    assert "(waited 5 min)" in f["reason"]
+    assert prun.failure_class(f["reason"]) == "memory"
+
+
+def test_floor_wait_options_come_from_the_map_and_zero_means_no_wait(qbox, held, tmp_path, capsys,  # noqa: F811
+                                                                    monkeypatch):
+    from test_command_center_cc9 import set_map
+    from test_command_center_cc36 import queue_map
+
+    def edit(umap):
+        queue_map(tmp_path)(umap)
+        umap["deploy"]["ready_checks"]["floor_wait_for_s"] = 0
+    set_map(qbox, tmp_path, edit)
+    assert pr.DEFAULTS["floor_wait_every_s"] == 30 and pr.DEFAULTS["floor_wait_for_s"] == 300
+    low_after_web(monkeypatch, tmp_path, None)
+    slept = fake_sleep(monkeypatch)
+    assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 1
+    out = capsys.readouterr().out
+    assert slept == [] and "STOPPED at app-celery" in out
+    [f] = failed_lines(out)
+    assert f["reason"] == "memory below the floor before app-celery: 1000 MB available, needs 1500"
+
+
+def test_a_deploy_ready_wait_on_memory_only_is_class_memory(box, tmp_path, capsys):  # noqa: F811
+    (tmp_path / "meminfo").write_text("MemAvailable:     900000 kB\n")
+    assert run("deploy-run", "--owner-ok", "go", "--no-commit") == 1
+    [f] = failed_lines(capsys.readouterr().out)
+    assert f["class"] == "memory" and "878 MB" in f["reason"] and f["live"] == [] and "unit" not in f
+    assert restarted(tmp_path) == []
 
 
 def test_a_failed_command_is_class_command(box, tmp_path, capsys):  # noqa: F811
@@ -134,6 +237,40 @@ def test_a_failure_before_any_step_says_nothing_restarted(tmp_path):
                                   "not_live": ["neurogenserver"], "continue": prun.continue_command("migrations")}
     why = w.run()["why"]
     assert "before any restart" in why and "[migrations]" in why and "by hand" in why
+
+
+NOTHING_LIVE = {"class": "memory", "reason": "memory below the floor before neurogenserver: 1002 MB available, "
+                "needs 1500", "live": [], "not_live": ["neurogenserver"], "continue": prun.continue_command("memory")}
+
+
+def test_a_memory_failure_with_nothing_live_is_launched_again_and_ships():
+    w = Fake([ready()])
+    codes = [1, 0]
+    w.read_exit = lambda log: codes.pop(0)
+    w.read_failure = lambda log: dict(NOTHING_LIVE)
+    rec = w.run()
+    assert rec["result"] == "shipped" and len(w.launched) == 2 and "failure" not in rec
+    assert w.now == CFG["retry_every_min"] * 60
+    assert any("WAIT" in s and "1002 MB" in s and f"reading again in {CFG['retry_every_min']} min" in s
+               for s in w.said)
+
+
+def test_a_memory_failure_with_nothing_live_past_the_retry_budget_waits_for_the_next_window():
+    w = Fake([ready()], exit_code=1)
+    w.read_failure = lambda log: dict(NOTHING_LIVE)
+    rec = w.run()
+    assert rec["result"] == "wait" and "needs" not in rec
+    assert "next window" in rec["why"] and "1002 MB" in rec["why"]
+    assert "never rerun without the owner" not in rec["why"]
+    assert len(w.launched) == CFG["retry_for_min"] // CFG["retry_every_min"] + 1
+
+
+def test_a_memory_failure_with_a_unit_live_is_failed_and_never_rerun():
+    w = Fake([ready(steps=("web", "neurogenserver-celery"))], exit_code=1)
+    w.read_failure = lambda log: dict(FAILURE)
+    rec = w.run()
+    assert rec["result"] == "failed" and rec["needs"] == "owner" and len(w.launched) == 1
+    assert "never rerun without the owner" in rec["why"]
 
 
 def test_a_log_with_no_failed_line_keeps_todays_text():
