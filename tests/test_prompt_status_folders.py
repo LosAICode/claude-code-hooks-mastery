@@ -69,6 +69,15 @@ def test_completed_folder_reads_as_done_unless_frontmatter_closes_it(tree):
     assert ps["Alpha-A3-Third.md"].module == "alpha" and ps["Comms-C1-Dial.md"].module == "comms"
 
 
+def test_only_pending_and_completed_subfolders_hold_prompts(tree):
+    """A module's docs/ (saved plans) or any other subfolder is never read as prompts (owner 2026-12-08)."""
+    commit_file(tree, f"{ROOT}/Alpha/docs/Alpha-A3-Third-plan.md", "# A3 plan: third\n", "plan")
+    commit_file(tree, f"{ROOT}/Alpha/docs/notes/deep.md", "# notes\n", "notes")
+    names = set(by_name(tree))
+    assert "Alpha-A3-Third-plan.md" not in names and "deep.md" not in names
+    assert {"Alpha-A3-Third.md", "Alpha-A4-Bare.md", "Alpha-A5-Skip.md"} <= names
+
+
 def test_module_folder_finds_the_existing_folder_by_key_or_alias(tree):
     s = spec_of(tree)
     assert pc.module_folder(s, "alpha") == tree / ROOT / "Alpha"
