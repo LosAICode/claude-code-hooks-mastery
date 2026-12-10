@@ -604,6 +604,7 @@ def check_coordinator(prompts: dict[str, Any], clone: Path, home: Path, run=_run
                Check(s, "conductor settings", "FAIL" if cron else "WARN", f"{st}: {why or 'no permissions.deny list'}",
                      f"restore it: git -C {clone} checkout -- .claude/conductor-settings.json"))
     out += check_desk(s, conduct)
+    out += check_fast_lane(s, conduct, clone, run)
     url = str(sync.get("page_url") or "").strip()
     if not sync.get("enabled") and sync.get("off_since"):  # CC76: the desk replaced the Artifact
         out.append(Check(s, "approval page", "PASS", f"the Artifact sync is off on purpose since {sync['off_since']} "
@@ -639,6 +640,43 @@ def check_coordinator(prompts: dict[str, Any], clone: Path, home: Path, run=_run
     else:
         out.append(Check(s, "sync folder", "PASS", str(folder)))
     return out + _trust_check(s, conduct, clone, home)
+
+
+SYSTEMD_DIR = Path("/etc/systemd/system")
+FAST_LANE = ("cc-desk-presses.path", "cc-desk-presses.service")  # CC140, in <clone>/deployment/systemd/
+
+
+def fast_lane_install(clone: Path) -> str:
+    """CC140: the owner's lines that install the desk's fast lane (a session never runs them)."""
+    src = clone / "deployment" / "systemd"
+    return " && ".join([*(f"cp {src / u} {SYSTEMD_DIR}/" for u in FAST_LANE), "systemctl daemon-reload",
+                        f"systemctl enable --now {FAST_LANE[0]}"])
+
+
+def check_fast_lane(s: str, conduct: dict[str, Any], clone: Path, run=_run) -> list[Check]:
+    """CC140: the desk's fast lane (``conduct --presses-only`` on every inbox change): installed as in the repo and
+    active, or how to install it. Nothing when the desk is off. Read-only."""
+    if str(CLONE / "scripts") not in sys.path:
+        sys.path.insert(0, str(CLONE / "scripts"))
+    import prompt_desk
+
+    if not prompt_desk.config(conduct)["enabled"]:
+        return []
+    name = "desk fast lane"
+    install = fast_lane_install(clone)
+    if not all((SYSTEMD_DIR / u).is_file() for u in FAST_LANE):
+        return [Check(s, name, "OFF", "not installed: presses wait for the 2-minute tick", install)]
+    differs = [u for u in FAST_LANE if not (clone / "deployment" / "systemd" / u).is_file()
+               or (SYSTEMD_DIR / u).read_bytes() != (clone / "deployment" / "systemd" / u).read_bytes()]
+    if differs:
+        return [Check(s, name, "WARN", f"installed {', '.join(differs)} differs from the repo's copy", install)]
+    rc, o, _ = run(["systemctl", "is-active", FAST_LANE[0]], timeout=30)
+    state = (o or "").strip() or f"exit {rc}"
+    if state != "active":
+        return [Check(s, name, "WARN", f"installed but {FAST_LANE[0]} is {state}: presses wait for the tick",
+                      f"systemctl enable --now {FAST_LANE[0]}")]
+    return [Check(s, name, "PASS", f"{FAST_LANE[0]} is active: a press is applied within seconds "
+                  "(log: /var/log/cc-conduct-presses.log)")]
 
 
 def check_desk(s: str, conduct: dict[str, Any], now: float | None = None) -> list[Check]:

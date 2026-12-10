@@ -23,6 +23,8 @@ id; CC78: ``accept`` / ``drop`` (``ref``) and ``merge`` (``ref``, ``into``); CC7
 ``setting`` (``key`` one of ``SETTING_KEYS``, ``value`` true|false). These four refuse any field outside their own. No kind restarts a unit or spends credits. The only command a kind runs itself is ``stop``'s: one ``claude stop <short
 id>``, for a background session this tick listed.
 Inbox presses never read or move the Artifact's ``start_applied_at`` mark: they are ordered by their own ``at``.
+CC140: ``command_center.py conduct --presses-only`` (the fast lane, ``cc-desk-presses.path``) calls ``take_in`` too, under
+the tick's lock and with the tick's callbacks, within seconds of a press; the 2-minute tick stays the fallback.
 """
 from __future__ import annotations
 
