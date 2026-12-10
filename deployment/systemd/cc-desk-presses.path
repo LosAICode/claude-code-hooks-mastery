@@ -1,0 +1,12 @@
+# CC140: the desk's fast lane. A press on /master-admin/cc lands in the inbox; this runs
+# `conduct --presses-only` at once, so it is applied in seconds, not at the next 2-minute tick.
+# The owner installs it (docs/command-center.md, "The desk's fast lane"); a session never does.
+[Unit]
+Description=Command Center desk presses: apply them when the inbox changes (CC140)
+
+[Path]
+PathChanged=/opt/neurogenserver/var/cc-desk/inbox
+Unit=cc-desk-presses.service
+
+[Install]
+WantedBy=multi-user.target

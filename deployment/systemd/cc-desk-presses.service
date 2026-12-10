@@ -1,0 +1,18 @@
+# CC140: one pass of the desk's fast lane, started by cc-desk-presses.path. It holds the conduct
+# tick's own lock (waits up to 20 s, else leaves the press for the tick), applies the inbox,
+# resumes the sessions it answered and refreshes board.json's results. It launches nothing.
+# PATH and CC_CLAUDE_BIN are the conduct cron line's (CC94); HOME is what cron gives it.
+[Unit]
+Description=Command Center desk presses, one pass (CC140)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+Nice=10
+WorkingDirectory=/opt/claude-code-hooks-mastery
+Environment=HOME=/root
+Environment=PATH=/usr/bin:/bin:/usr/sbin:/usr/local/bin:/root/.local/bin
+Environment=CC_CLAUDE_BIN=/root/.local/bin/claude
+ExecStart=/usr/bin/python3 scripts/command_center.py conduct --presses-only
+StandardOutput=append:/var/log/cc-conduct-presses.log
+StandardError=append:/var/log/cc-conduct-presses.log

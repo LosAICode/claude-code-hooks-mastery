@@ -386,16 +386,22 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 @contextmanager
-def tick_lock() -> Iterator[bool]:
-    """True while this process holds the tick lock; False when another tick runs (nothing is done then)."""
+def tick_lock(wait_s: float = 0.0) -> Iterator[bool]:
+    """True while this process holds the tick lock; False when another tick runs (nothing is done then). CC140:
+    ``wait_s`` > 0 retries every half second until it is held or the wait is over."""
     path = _tracker() / "conductor.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
+    until = time.monotonic() + wait_s
     with open(path, "a") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= until:
+                    yield False
+                    return
+                time.sleep(min(0.5, max(0.0, until - time.monotonic())))
         try:
             yield True
         finally:

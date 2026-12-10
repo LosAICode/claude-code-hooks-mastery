@@ -1847,7 +1847,8 @@ its sync"). `cc doctor`'s Coordinator section checks the desk folder: `desk boar
 
 The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admin/cc` (owner, 11-29; plan:
 `Documentation/Command-Center-Desk-Plan-2026-11-29.md`, pages CC73-CC75). The page and the conductor tick exchange
-**files only**, with no model session in between. A press reaches the conductor at the next tick (2 minutes at most).
+**files only**, with no model session in between. A press reaches the conductor at the next tick (2 minutes at most),
+or within seconds with the fast lane installed (CC140, below).
 `scripts/prompt_desk.py` holds the file side. The page imports nothing from this repo.
 
 - **The switch.** `prompts.conduct.desk = {"enabled": true, "dir": "/opt/neurogenserver/var/cc-desk"}` in the tracker
@@ -1985,6 +1986,38 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
 
 Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87, CC138 `watch`), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), `tests/test_command_center_cc138.py` (CC138), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
+
+### The desk's fast lane (CC140, 2026-12-10)
+
+A press is applied within seconds, not at the next tick. `deployment/systemd/cc-desk-presses.path` watches the inbox
+(`PathChanged=`) and starts `cc-desk-presses.service` (oneshot, `Nice=10`, the conduct cron line's `PATH` and
+`CC_CLAUDE_BIN`, `HOME=/root`), which runs `command_center.py conduct --presses-only`. Its output goes to
+`/var/log/cc-conduct-presses.log`, one line per run: `taken N, bad N, failed N, left N; resume <ref> (1.4 s)`.
+
+- **What it does.** It applies the inbox with `take_in` and the tick's own callbacks (`desk_fns` + `desk_take_in`,
+  shared with the tick): same checks, same refusals, same `.done`/`.bad`, same `results.json`. For each ask it
+  answered, it runs `decide` and keeps only that ask's `resume`, `park` or `close`, so an answer resumes its session in
+  the same run. It writes `board.json`'s `results` key and leaves every other key as the tick wrote it, `written_at`
+  too. A press that lands while it runs is taken in the same run (up to 5 passes): systemd merges that trigger into
+  the running job.
+- **What it does not do.** It launches nothing, stops or frees no other session, claims nothing, runs no
+  auto-approve, sync or stale-card pass. A Start or Adopt press is queued, and the tick starts it. The cap, the
+  memory floor and Pause all hold an answer's resume exactly as a tick would; the tick resumes it later.
+- **The lock.** It takes the tick's own lock (`prompt_conduct.tick_lock`, `<tracker>/conductor.lock`) and waits up to
+  20 s (`PRESS_WAIT_S`). If the tick still holds it, the run exits 0 and leaves the press for the tick. A cron tick
+  that fires during a fast run prints "another tick is running" and the next tick runs 2 minutes later. Two appliers
+  never run at once, and a press is applied once: the rename to `.done`, and `mark_applied` on the ask.
+- **Exit 0, nothing done**, when the desk is off, the inbox is empty, or `claude agents` cannot be read.
+- **Install (owner only; a session never runs these):**
+  `cp /opt/claude-code-hooks-mastery/deployment/systemd/cc-desk-presses.path /etc/systemd/system/`,
+  `cp /opt/claude-code-hooks-mastery/deployment/systemd/cc-desk-presses.service /etc/systemd/system/`,
+  `systemctl daemon-reload`, `systemctl enable --now cc-desk-presses.path`.
+- **Turn it off:** `systemctl disable --now cc-desk-presses.path`. The 2-minute tick goes on applying presses.
+- **`cc doctor`**, in the Coordinator section with the desk on: `desk fast lane` PASS (installed as in the repo and
+  active), WARN (installed but inactive, or the installed copy differs from the repo's), OFF (not installed, with
+  the install lines).
+
+Tests: `tests/test_conduct_presses_only.py`.
 
 ## Session feed: what each session is doing now (CC138, 2026-12-08)
 

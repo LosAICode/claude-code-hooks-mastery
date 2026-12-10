@@ -4176,8 +4176,10 @@ def job_prompts(view: View) -> list[dict[str, Any]]:
     return out
 
 
-def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read."""
+def conduct_inputs(view: View, c: dict[str, Any],
+                   candidates: bool = True) -> tuple[dict[str, Any] | None, str | None]:
+    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read.
+    CC140: ``candidates=False`` (the fast lane, which launches nothing) skips the ``cc next`` order: ~15 s live."""
     import glob
 
     import prompt_asks as pa
@@ -4187,11 +4189,13 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
     agents, why = read_agents(c)
     if agents is None:
         return None, why
-    try:
-        umap = view.unit_map()
-    except (OSError, ValueError):
-        umap = None
-    cands = conduct_candidates(view, umap)
+    cands: list[dict[str, Any]] = []
+    if candidates:
+        try:
+            umap = view.unit_map()
+        except (OSError, ValueError):
+            umap = None
+        cands = conduct_candidates(view, umap)
     mem_gb, pace = tick_gauges(view)
     state = pcd.load_state()
     plans = Path(os.path.expanduser(c["plans_dir"]))
@@ -4694,6 +4698,281 @@ def adopt_unqueue(ref: str) -> bool:
     return True
 
 
+def desk_fns(view: View, c: dict[str, Any], inp: dict[str, Any]) -> dict[str, Callable[..., Any]]:
+    """CC140: the callbacks a tick gives the page sync and ``prompt_desk.take_in``, shared with ``conduct
+    --presses-only``. ``c`` and ``inp`` are the tick's own dicts: a press changes them for the rest of the run."""
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import prompt_sync as ps
+
+    def pause_off() -> None:
+        set_conduct_enabled(False)
+        c["enabled"] = False
+
+    def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
+        if op == "start":
+            line = unpark(view, ref) or queue_add(view, ref)
+        elif op == "adopt":  # CC70: inside this tick's lock; decide applies it below
+            line = unpark(view, ref) or adopt_queue(view, ref, c)
+        elif op == "cancel" and adopt_unqueue(_ref_or(view, ref)):
+            line = f"adopt of {ps.redact(ref)[:80]} cancelled before it started"
+        elif op in ("cancel", "remove"):
+            try:
+                line = queue_remove(view, ref, False)
+            except ValueError:
+                line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
+                       f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
+        elif op == "close":
+            line = queue_close()
+        elif op == "open":
+            line = queue_open()
+        else:
+            raise ValueError(f"unknown op {op!r}")
+        now_cfg = pcd.config(pc.prompts_cfg(load_config()))
+        c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
+        return line
+
+    def answer(i: str, t: str, k: str) -> Any:
+        return pa.answer(i, t, k, now=view.now)
+
+    def owner_answer(i: str, t: str, k: str) -> Any:  # CC123: a Retry on a finished prompt closes its card
+        return pcd.owner_answer(i, t, k, lambda r: inp["status"].get(r), view.now)
+
+    def needs_answer(ref: str, words: str) -> str:  # CC71: a decision answered on the page
+        return write_needs_answer(view, ref, words)
+
+    def auto_approve(on_: bool) -> None:  # CC77: the desk's press, for this tick too
+        set_auto_approve_plans(on_)
+        c["auto_approve_plans"] = on_
+
+    def setting(key: str, on_: bool) -> tuple[bool, str]:  # CC142: the Settings tab's press, for this tick too
+        if key == "enabled":  # Pause all's path and its way back
+            (resume_on if on_ else pause_off)()
+            return True, f"conduct: {'ON' if on_ else 'OFF'}"
+        try:
+            set_conduct_setting(key, on_)
+        except ValueError as e:
+            return False, f"setting: {e}"
+        if key.startswith("auto_approve_holds."):
+            hold = key.split(".", 1)[1]
+            c["auto_approve_holds"] = {**c["auto_approve_holds"], hold: on_}
+            words = f"auto-approve hold {hold.replace('_', ' ')}"
+        else:
+            c[key] = on_
+            words = {"auto_start": "auto start", "auto_approve_plans": "auto-approve plans"}[key]
+        return True, f"{words}: {'ON' if on_ else 'OFF'}"
+
+    def resume_on() -> None:  # CC84: the way back from pause, for this tick too
+        set_conduct_enabled(True)
+        c["enabled"] = True
+
+    def auto_start(on_: bool) -> None:  # CC84
+        set_auto_start(on_)
+        c["auto_start"] = on_
+
+    def rescan() -> None:
+        view.prompts = pc.scan(view.cfg)
+        try:
+            umap = view.unit_map()
+        except (OSError, ValueError):
+            umap = None
+        inp["candidates"] = conduct_candidates(view, umap)
+        inp["status"] = {ref_of(p): p.status for p in view.prompts}
+
+    def filed(kind: str, ref: str, into: str | None) -> tuple[bool, str]:  # CC78: what `cc accept|drop|merge` call
+        try:
+            line = (filed_merge(view, ref, str(into)) if kind == "merge" else
+                    filed_drop(view, ref) if kind == "drop" else filed_accept(view, ref))
+        except ValueError as e:
+            return False, f"{kind}: {e}"
+        rescan()
+        return True, f"{kind}: {line}"
+
+    def decision(ref: str, words: str | dict[str, str]) -> tuple[bool, str]:  # CC75: CC71's, from the page
+        try:
+            line = write_needs_answer(view, ref, words if isinstance(words, dict) else f"answered: {words}")
+        except (ValueError, LookupError) as e:
+            return False, f"decision: {e}"
+        rescan()
+        return True, f"decision: {line}"
+
+    def adopt(ref: str) -> tuple[bool, str]:  # CC75: CC70's; this tick holds the tick lock already
+        try:
+            line = adopt_queue(view, ref, c)
+        except (ValueError, LookupError) as e:
+            return False, f"adopt: {e}"
+        return True, line.splitlines()[0]
+
+    def deploy_request(text: str) -> tuple[bool, str]:  # CC75: a note only; no request row, nothing run
+        import prompt_requests as pq
+
+        return True, pq.desk_ask_line(pq.desk_ask(text, view.now))
+
+    def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                               env={**os.environ, **env})
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, type(e).__name__
+        return r.returncode, (r.stdout + r.stderr)
+
+    return {"pause_off": pause_off, "queue_op": queue_op, "answer": answer, "owner_answer": owner_answer, "needs_answer": needs_answer, "auto_approve": auto_approve, "setting": setting, "resume_on": resume_on, "auto_start": auto_start, "rescan": rescan, "filed": filed, "decision": decision, "adopt": adopt, "deploy_request": deploy_request, "run": run}
+
+
+def desk_take_in(view: View, c: dict[str, Any], inp: dict[str, Any], directory: str, snap: dict[str, Any] | None,
+                 fns: dict[str, Callable[..., Any]],
+                 owner_answer: Callable[[str, str, str], Any] | None = None) -> dict[str, int]:
+    """CC72's one ``prompt_desk.take_in`` call, for the tick and ``conduct --presses-only`` (CC140): the same checks and
+    callbacks. ``owner_answer`` replaces ``fns["owner_answer"]`` (the fast lane wraps it to learn which asks it answered).
+    Raises OSError when the inbox cannot be read."""
+    import desk_bridge as bridge
+    import prompt_asks as pa
+    import prompt_desk as pdesk
+
+    def known_ref(ref: str) -> bool:
+        try:
+            find_prompt(view, ref)
+        except LookupError:
+            return False
+        return True
+
+    server_asks = {str(a["id"]) for a in pa.load()}  # CC115: an id the server has stays the server's
+    return pdesk.take_in(directory, view.now, {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
+                         owner_answer or fns["owner_answer"], fns["pause_off"], fns["queue_op"], known_ref,
+                         auto_approve=fns["auto_approve"], resume_on=fns["resume_on"], auto_start=fns["auto_start"],
+                         stop=lambda sid: desk_stop(view, c, inp["agents"], sid, fns["run"]),
+                         message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
+                         filed=fns["filed"], decision=fns["decision"], adopt=fns["adopt"],
+                         deploy_request=fns["deploy_request"], setting=fns["setting"],
+                         route=(lambda g: None if str(g.get("ask_id")) in server_asks
+                                else bridge.owner(g, snap)) if snap else None)
+
+
+PRESS_WAIT_S = 20.0  # CC140: how long the fast lane waits for a running tick's lock before it leaves the press
+PRESS_ACTIONS = ("resume", "park", "close")  # CC140: what an answered ask may do in the fast lane
+PRESS_ROUNDS = 5  # CC140: inbox passes in one run, while new presses keep landing
+
+
+def presses_resume(view: View, inp: dict[str, Any], answered: set[str],
+                   run: Callable[[list[str], dict[str, str]], tuple[int, str]]) -> tuple[list[str], list[str]]:
+    """CC140: what the tick would do now for the asks this run answered, and nothing else: ``decide`` on the whole state,
+    only its resume/park/close actions on those asks are run, and only their prompts' entries change. The cap, memory
+    floor and Pause all hold a resume as in a tick (then nothing is kept and the tick resumes it). (errors, refs)."""
+    import prompt_conduct as pcd
+
+    state = pcd.load_state()
+    out = pcd.decide(state, inp)
+    keep = [a for a in out["actions"] if a["do"] in PRESS_ACTIONS and str(a.get("ask_id")) in answered]
+    if not keep:
+        return [], []
+    after = out["state"].get("sessions") or {}
+    sessions = state.setdefault("sessions", {})
+    for ref in {a["ref"] for a in keep}:
+        if ref in after:
+            sessions[ref] = after[ref]
+        else:
+            sessions.pop(ref, None)
+    errors = pcd.apply({"actions": keep, "state": state}, run, view.now, lambda _ref, _sid: 0,
+                       lambda sid, pid: stop_refusal_for(view, sid, pid))
+    pcd.save_state(state)
+    return errors, [f"{a['do']} {a['ref']}" for a in keep]
+
+
+def presses_board(directory: str, snap: dict[str, Any] | None) -> bool:
+    """CC140: ``board.json``'s ``results`` from ``results.json`` (the page reads only the board); every other key stays
+    the tick's, ``written_at`` too. No board yet: nothing is written (the tick makes it). True when written."""
+    import desk_bridge as bridge
+    import prompt_desk as pdesk
+
+    try:
+        doc = json.loads((Path(directory) / "board.json").read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    doc["results"] = bridge.results(pdesk.load_results(directory), snap)[-pdesk.RESULTS_CAP:]
+    pdesk.write_board(directory, doc)
+    return True
+
+
+def conduct_presses(view: View, args: argparse.Namespace) -> int:
+    """CC140: ``conduct --presses-only``, the desk's fast lane (``cc-desk-presses.path`` runs it when the inbox changes).
+    Applies the inbox with the tick's own callbacks (``desk_take_in``), resumes or parks the sessions whose asks it
+    answered (``presses_resume``) and refreshes ``board.json``'s results; it launches, frees, claims and syncs nothing.
+    It holds the tick lock, waiting up to ``PRESS_WAIT_S``; when a tick keeps it, it exits 0 and the tick applies the
+    press. Exit 0 also when the desk is off, nothing waits or ``claude agents`` cannot be read (the tick tries again)."""
+    import shutil
+
+    import desk_bridge as bridge
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import prompt_desk as pdesk
+
+    t0 = time.monotonic()
+    name = "conduct --presses-only"
+    dcfg = pdesk.config((view.spec or {}).get("conduct"))
+    inbox = Path(dcfg["dir"]) / "inbox"
+    if not dcfg["enabled"]:
+        print(f"{name}: the desk is off (prompts.conduct.desk): nothing done")
+        return 0
+    if not (inbox.is_dir() and any(inbox.glob("*.json"))):
+        print(f"{name}: no press waiting")
+        return 0
+    c = pcd.config(view.spec)
+    c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    with pcd.tick_lock(PRESS_WAIT_S) as mine:
+        if not mine:
+            print(f"{name}: a tick held the lock for {PRESS_WAIT_S:g} s: the press is left for the tick")
+            return 0
+        waited = time.monotonic() - t0
+        if waited >= 1:  # a tick ran meanwhile: what it changed, and the real time for applied_at
+            view = View(view.cfg, view.now + waited)
+        if not any(inbox.glob("*.json")):
+            print(f"{name}: the tick applied them first")
+            return 0
+        inp, why = conduct_inputs(view, c, candidates=False)
+        if inp is None:
+            print(f"{name}: {why}: the press is left for the tick", file=sys.stderr)
+            return 0
+        snap = bridge.load()
+        fns = desk_fns(view, c, inp)
+        answered: set[str] = set()
+
+        def owner_answer(i: str, t: str, k: str) -> Any:
+            got = fns["owner_answer"](i, t, k)
+            answered.add(str(i))
+            return got
+
+        counts = {"taken": 0, "bad": 0, "failed": 0, "left": 0}
+        start = view.now
+        for _ in range(PRESS_ROUNDS):  # a press that lands during a run gets no new trigger: take it in now
+            seen = {p.name for p in inbox.glob("*.json")}
+            view.now = start + (time.monotonic() - t0 - waited)
+            try:
+                got = desk_take_in(view, c, inp, dcfg["dir"], snap, fns, owner_answer)
+            except OSError as e:
+                print(f"{name}: inbox not read: {type(e).__name__}", file=sys.stderr)
+                return 1
+            counts = {k: (got[k] if k == "left" else counts[k] + got[k]) for k in counts}
+            if not {p.name for p in inbox.glob("*.json")} - seen:
+                break
+        errors: list[str] = []
+        done: list[str] = []
+        if answered:
+            inp["asks"], inp["cfg"] = pa.load(), c
+            errors, done = presses_resume(view, inp, answered, fns["run"])
+        if counts["taken"] or counts["bad"] or counts["failed"]:
+            try:
+                presses_board(dcfg["dir"], snap)
+            except OSError as e:
+                errors.append(f"board.json results not written: {type(e).__name__}")
+    print(f"{name}: taken {counts['taken']}, bad {counts['bad']}, failed {counts['failed']}, left {counts['left']}"
+          + (f"; {', '.join(done)}" if done else "") + f" ({time.monotonic() - t0:.1f} s)")
+    for e in errors:
+        print(f"{name}: {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
 def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     """CC60: one conductor tick (``prompt_conduct``), ``--dry-run`` (every action printed, none run; the switch is
     ignored and named), or ``on|off`` (the kill switch). Cron runs it every 2 min under flock once CC61 installs it."""
@@ -4701,6 +4980,11 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
     import prompt_conduct as pcd
 
+    if args.presses_only:  # CC140: the desk's fast lane, alone
+        if args.switch or args.queue or args.dry_run or args.mem_floor is not None:
+            print("conduct --presses-only takes no switch, --queue, --dry-run or --mem-floor", file=sys.stderr)
+            return 2
+        return conduct_presses(view, args)
     if args.switch in ("on", "off"):
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
@@ -4806,149 +5090,22 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         sst = ps.load_state(scfg) if syncing else {}
         snap = bridge.load()  # CC115: the laptop's newest snapshot, once per tick
 
-        def pause_off() -> None:
-            set_conduct_enabled(False)
-            c["enabled"] = False
-
-        def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
-            if op == "start":
-                line = unpark(view, ref) or queue_add(view, ref)
-            elif op == "adopt":  # CC70: inside this tick's lock; decide applies it below
-                line = unpark(view, ref) or adopt_queue(view, ref, c)
-            elif op == "cancel" and adopt_unqueue(_ref_or(view, ref)):
-                line = f"adopt of {ps.redact(ref)[:80]} cancelled before it started"
-            elif op in ("cancel", "remove"):
-                try:
-                    line = queue_remove(view, ref, False)
-                except ValueError:
-                    line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
-                           f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
-            elif op == "close":
-                line = queue_close()
-            elif op == "open":
-                line = queue_open()
-            else:
-                raise ValueError(f"unknown op {op!r}")
-            now_cfg = pcd.config(pc.prompts_cfg(load_config()))
-            c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
-            return line
-
-        def answer(i: str, t: str, k: str) -> Any:
-            return pa.answer(i, t, k, now=view.now)
-
-        def owner_answer(i: str, t: str, k: str) -> Any:  # CC123: a Retry on a finished prompt closes its card
-            return pcd.owner_answer(i, t, k, lambda r: inp["status"].get(r), view.now)
-
-        def needs_answer(ref: str, words: str) -> str:  # CC71: a decision answered on the page
-            return write_needs_answer(view, ref, words)
-
-        def auto_approve(on_: bool) -> None:  # CC77: the desk's press, for this tick too
-            set_auto_approve_plans(on_)
-            c["auto_approve_plans"] = on_
-
-        def setting(key: str, on_: bool) -> tuple[bool, str]:  # CC142: the Settings tab's press, for this tick too
-            if key == "enabled":  # Pause all's path and its way back
-                (resume_on if on_ else pause_off)()
-                return True, f"conduct: {'ON' if on_ else 'OFF'}"
-            try:
-                set_conduct_setting(key, on_)
-            except ValueError as e:
-                return False, f"setting: {e}"
-            if key.startswith("auto_approve_holds."):
-                hold = key.split(".", 1)[1]
-                c["auto_approve_holds"] = {**c["auto_approve_holds"], hold: on_}
-                words = f"auto-approve hold {hold.replace('_', ' ')}"
-            else:
-                c[key] = on_
-                words = {"auto_start": "auto start", "auto_approve_plans": "auto-approve plans"}[key]
-            return True, f"{words}: {'ON' if on_ else 'OFF'}"
-
-        def resume_on() -> None:  # CC84: the way back from pause, for this tick too
-            set_conduct_enabled(True)
-            c["enabled"] = True
-
-        def auto_start(on_: bool) -> None:  # CC84
-            set_auto_start(on_)
-            c["auto_start"] = on_
-
-        def rescan() -> None:
-            view.prompts = pc.scan(view.cfg)
-            try:
-                umap = view.unit_map()
-            except (OSError, ValueError):
-                umap = None
-            inp["candidates"] = conduct_candidates(view, umap)
-            inp["status"] = {ref_of(p): p.status for p in view.prompts}
-
-        def filed(kind: str, ref: str, into: str | None) -> tuple[bool, str]:  # CC78: what `cc accept|drop|merge` call
-            try:
-                line = (filed_merge(view, ref, str(into)) if kind == "merge" else
-                        filed_drop(view, ref) if kind == "drop" else filed_accept(view, ref))
-            except ValueError as e:
-                return False, f"{kind}: {e}"
-            rescan()
-            return True, f"{kind}: {line}"
-
-        def decision(ref: str, words: str | dict[str, str]) -> tuple[bool, str]:  # CC75: CC71's, from the page
-            try:
-                line = write_needs_answer(view, ref, words if isinstance(words, dict) else f"answered: {words}")
-            except (ValueError, LookupError) as e:
-                return False, f"decision: {e}"
-            rescan()
-            return True, f"decision: {line}"
-
-        def adopt(ref: str) -> tuple[bool, str]:  # CC75: CC70's; this tick holds the tick lock already
-            try:
-                line = adopt_queue(view, ref, c)
-            except (ValueError, LookupError) as e:
-                return False, f"adopt: {e}"
-            return True, line.splitlines()[0]
-
-        def deploy_request(text: str) -> tuple[bool, str]:  # CC75: a note only; no request row, nothing run
-            import prompt_requests as pq
-
-            return True, pq.desk_ask_line(pq.desk_ask(text, view.now))
-
-        def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
-            try:
-                r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
-                                   env={**os.environ, **env})
-            except (OSError, subprocess.TimeoutExpired) as e:
-                return 1, type(e).__name__
-            return r.returncode, (r.stdout + r.stderr)
-
+        fns = desk_fns(view, c, inp)
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
             applied = sst.get("needs_applied_at")
-            sync["msgs"] = ps.ingest(scfg, sst, view.now, owner_answer,
-                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
-                                     queue_op, needs_answer)
+            sync["msgs"] = ps.ingest(scfg, sst, view.now, fns["owner_answer"],
+                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, fns["pause_off"],
+                                     fns["queue_op"], fns["needs_answer"])
             if sync["msgs"]:
                 inp["asks"] = pa.load()
             if sst.get("needs_applied_at") != applied:  # CC71: this tick decides on, and shows, the answered prompt
-                rescan()
+                fns["rescan"]()
             inp["cfg"] = c
         dcfg = pdesk.config((view.spec or {}).get("conduct"))
         desk: dict[str, Any] = {"enabled": dcfg["enabled"], "dir": dcfg["dir"], "dry_run": bool(args.dry_run)}
         if dcfg["enabled"] and not args.dry_run:  # CC72: the desk's presses too, before decide (after the Artifact's:
-            def known_ref(ref: str) -> bool:     # an ask the Artifact answered first is "no longer open" here)
-                try:
-                    find_prompt(view, ref)
-                except LookupError:
-                    return False
-                return True
-
-            server_asks = {str(a["id"]) for a in pa.load()}  # CC115: an id the server has stays the server's
-            try:
-                desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
-                                               {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
-                                               owner_answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
-                                               resume_on=resume_on, auto_start=auto_start,
-                                               stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
-                                               message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
-                                               filed=filed, decision=decision, adopt=adopt,
-                                               deploy_request=deploy_request, setting=setting,
-                                               route=(lambda g: None if str(g.get("ask_id")) in server_asks
-                                                      else bridge.owner(g, snap)) if snap else None)
+            try:                                 # an ask the Artifact answered first is "no longer open" here)
+                desk["counts"] = desk_take_in(view, c, inp, dcfg["dir"], snap, fns)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -4963,7 +5120,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             auto.update(pcd.auto_approve_pass(
                 state, inp["asks"], {ref_of(p): {"cost": meta_str(p, "cost"), "needs_owner": open_needs(p),
                                                  "title": p.title or p.name} for p in view.prompts},
-                int(scfg["text_cap"]), bool(args.dry_run), answer, _iso(view.now), holds=c["auto_approve_holds"]))
+                int(scfg["text_cap"]), bool(args.dry_run), fns["answer"], _iso(view.now), holds=c["auto_approve_holds"]))
             if auto["approved"]:
                 inp["asks"] = pa.load()
         inp["adopt"] = adopt_inputs(view, list(state.get("adopt") or []), c)  # CC70: after this tick's presses
@@ -4974,7 +5131,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             def claim(ref: str, sid: str) -> int:
                 return cmd_claim(View(view.cfg, view.now), parse_args(["claim", ref, "--session", sid]))
 
-            errors = pcd.apply(out, run, view.now, claim, lambda sid, pid: stop_refusal_for(view, sid, pid))
+            errors = pcd.apply(out, fns["run"], view.now, claim, lambda sid, pid: stop_refusal_for(view, sid, pid))
             pcd.save_state(out["state"])
             try:  # CC91: a stalled card says why; after save_state, so a failure never loses a launch
                 pcd.name_causes(pa.load())
@@ -4988,7 +5145,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
                 acted = {a.get("sid") for a in out["actions"] if a.get("sid")}
                 rows = [a for a in inp["agents"] if a.get("sessionId") not in acted]
                 out["stopped"] = pcd.stop_finished(
-                    pcd.finished_jobs(rows, job_prompts(view), pa.load(), inp["own_sid"]), run, c["claude_bin"],
+                    pcd.finished_jobs(rows, job_prompts(view), pa.load(), inp["own_sid"]), fns["run"], c["claude_bin"],
                     False, lambda sid, pid: stop_refusal_for(view, sid, pid),
                     {a["sessionId"]: a.get("pid") for a in rows if a.get("sessionId")})
             except Exception as e:  # noqa: BLE001 - one part never stops the tick
@@ -7544,6 +7701,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
     cnd.add_argument("--dry-run", action="store_true", help="print every action, run none")
+    cnd.add_argument("--presses-only", dest="presses_only", action="store_true",
+                     help="CC140: apply the desk's inbox now and resume what it answered; launch nothing "
+                          "(cc-desk-presses.path runs it)")
     cnd.add_argument("--mem-floor", dest="mem_floor", type=float, metavar="GB",
                      help="CC68, with --dry-run only: decide as if prompts.conduct.mem_floor_gb were GB")
     cnd.add_argument("--json", action="store_true")
