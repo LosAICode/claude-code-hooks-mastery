@@ -334,9 +334,11 @@ def scan(cfg: dict[str, Any], references: list[str] | None = None) -> list[Promp
         for folder in sorted(root.iterdir()):
             if folder.is_dir() and not folder.name.startswith("_") and not folder.is_symlink():
                 for path in sorted(folder.iterdir()):
-                    if path.is_dir() and not path.name.startswith("_") and not path.is_symlink():
-                        for sub in sorted(path.iterdir()):
-                            add(sub, module_of(folder), False, depth=1, top=folder.name)
+                    if path.is_dir():
+                        # Only Pending/ and Completed/ hold prompts; docs/ and any other folder never do (owner 2026-12-08).
+                        if path.name in (PENDING_FOLDER, COMPLETED_FOLDER) and not path.is_symlink():
+                            for sub in sorted(path.iterdir()):
+                                add(sub, module_of(folder), False, depth=1, top=folder.name)
                     else:
                         add(path, module_of(folder), False, top=folder.name)
     for pattern in spec.get("legacy_globs") or []:
