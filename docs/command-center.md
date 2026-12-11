@@ -87,7 +87,7 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
 | `proof_class` | CC128: how the proof is done: `free-cmd`, `free-hand`, `paid`, `owner` or `event` (absent = guessed from the cost, `needs_owner`, `proof_cmd` and the proof text). CC129: `set … --proof-class <class>` writes it (any other value is refused) |
-| `batch`, `cursor`, `carried`, `carried_to` | CC129, on a generated proof or land sweep: the refs it owns (at most 15), the refs whose outcome is written (`set … running --cursor <ref>`), how many it carried in, and on a superseded one the sweep id its unreached refs went to. See "Batches" under the morning |
+| `batch`, `cursor`, `carried`, `carried_out`, `carried_to` | CC129, on a generated proof or land sweep: the refs it owns (at most 15), the refs whose outcome is written (`set … running --cursor <ref>`), how many it carried in, the refs it handed to a newer sweep, and on a superseded one the sweep id its last unreached refs went to. Unreached = batch − cursor − carried_out. See "Batches" under the morning |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `holder`, `branch` | CC108: `holder: laptop` + `branch: laptop/<name>` on a `pending` prompt = held for laptop hand work (`claim <ref> --laptop`; see "Laptop work"). `claim --release` removes both; `adopt-branch` removes `holder` and keeps `branch` (then the worktree's branch) |
@@ -618,13 +618,21 @@ tidy step and the `ops_watch` push are CC29b (next section). Logic in `scripts/p
   - The next generator (`write_sweep`, shared with the land sweep): an older open sweep that is `running` or
     `blocked` and whose session is gone (`live_sid` None) goes back to `pending` with its batch and cursor, note
     "session <sid8> gone: back to pending with its cursor". One a live session holds is not touched, and its refs stay
-    out of the new batch. Every older `pending` sweep gives its unreached, still-eligible refs first (oldest sweep
-    first; a sweep from before CC129 with no `batch:` uses its `- **ref**` lines), then becomes `superseded` with
-    `carried_to: <new id>` and "superseded by <path>: N unreached refs carried to <new id>" (its issue closed with
-    the same words). The rest of the batch is filled oldest first.
+    out of the new batch; so do the refs of an older sweep in any other status, and of one whose write fails (a
+    session claimed it meanwhile: the batch is re-planned without it). Every older `pending` sweep gives its
+    unreached, still-eligible refs first (oldest sweep first; a sweep from before CC129 with no `batch:` uses its
+    `- **ref**` lines) and records them in `carried_out:`. Only when nothing is left to carry (a ref that is no
+    longer eligible counts as resolved) does it become `superseded` with `carried_to: <new id>` and "superseded by
+    <path>: N unreached refs carried to <new id>" (its issue closed with the same words); otherwise it stays
+    `pending` with "N of M unreached carried to <new id>; K still to carry", and its remaining refs go first the
+    next day. No sweep is superseded with refs unreached. The rest of the batch is filled oldest first. The new
+    file is written first, then the older sweeps.
   - A ref in the `cursor:` of a sweep of the same kind dated within `RESWEEP_DAYS` = 7 days is skipped: its outcome
     stands. Refs over the cap stay in the pool for the next batch.
-  - Today's own sweep: `pending` with an empty cursor is rewritten (its issue kept); `pending` with a cursor was
+  - `--cursor` writes only if the cursor is still what `set` read, so two sessions moving it at once cannot lose
+    one (the second is refused; run it again).
+  - Today's own sweep: `pending` with an empty cursor is rewritten (its issue kept, the refs it carried in kept
+    first); `pending` with a cursor was
     started, so it is left as it is (exit 0, says why); any other status means a session has it (exit 1).
   - The frontmatter's `carried:` counts the refs carried in; the morning summary, the `/cc` header and the report's
     "Today's sweep" name the batch ("sweep PS<date>: 15 refs, 3 carried"); "proofs owed" stays the full count.
@@ -1344,7 +1352,8 @@ were in `/cc` itself:
   back to `pending`, a live-held one untouched, the 7-day cursor skip, and a claimed one never rewritten (exit 1).
   Each landing ends with its concrete next command written into THAT prompt's notes (`LS<date> next: cc conduct add
   <ref>`, `… adopt <ref>` for a laptop branch (`adopt-branch`), `… owner applies migration <revision>`), then
-  `set ops/LS<date> running --cursor <ref>`. Its session triages: no merge, no restart. Each landing is one fresh
+  `set ops/LS<date> running --cursor <ref>`. The sweep only writes these commands; it runs none of them. Its
+  session triages: no merge, no restart. Each landing is one fresh
   session. The morning chain writes it after the proof sweep.
 - **Finish first.** In `status <module>`, a branch that no session has held for 3 days and whose salvage outcome is
   `salvage` or `rebase` is **Run next** ("land it"), oldest first. An owner question, uncommitted work or an unknown
