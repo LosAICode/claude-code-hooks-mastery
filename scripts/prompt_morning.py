@@ -79,6 +79,76 @@ def is_legacy(p: pc.Prompt) -> bool:
     return at is None or at < (pc._parse_iso(TRACKED_SINCE) or 0)
 
 
+# --- CC129: a sweep is a batch of at most 15 refs with a cursor (both kinds: proof and land) ----------------------
+
+BATCH_MAX = 15  # what one session finishes under its context limit (CC129 assumption)
+RESWEEP_DAYS = 7  # a ref whose outcome a sweep of the last 7 days wrote is not listed again (CC128's audit window)
+_BODY_REF = re.compile(r"^- \*\*([\w.-]+/[\w.-]+)\*\*", re.MULTILINE)  # a legacy sweep's `- **module/ID**` lines
+
+
+def _refs(value: Any) -> list[str]:
+    values = value if isinstance(value, list) else [value] if value not in (None, "") else []
+    return [s for s in (str(v).strip() for v in values) if s]
+
+
+def batch_of(p: pc.Prompt) -> list[str]:
+    """The refs a sweep owns: its ``batch:``, or a legacy sweep's (no ``batch:`` key) ``- **ref**`` body lines."""
+    if "batch" in p.meta:
+        return _refs(p.meta.get("batch"))
+    import prompt_plan as pp
+
+    return list(dict.fromkeys(_BODY_REF.findall(pp.body_of(p))))
+
+
+def cursor_of(p: pc.Prompt) -> list[str]:
+    """The refs whose outcome the sweep wrote (``set … --cursor <ref>``)."""
+    return _refs(p.meta.get("cursor"))
+
+
+def carried_out_of(p: pc.Prompt) -> list[str]:
+    """The refs an older sweep handed to a newer one (``carried_out:``); they are not carried from it again."""
+    return _refs(p.meta.get("carried_out"))
+
+
+def unreached(p: pc.Prompt) -> list[str]:
+    """``batch`` minus ``cursor`` minus ``carried_out``."""
+    done = set(cursor_of(p)) | set(carried_out_of(p))
+    return [r for r in batch_of(p) if r not in done]
+
+
+def recently_swept(sweeps: list[pc.Prompt], date: str, days: int = RESWEEP_DAYS) -> set[str]:
+    """Refs in the cursor of a sweep (of the kind given) dated within ``days`` before ``date``: their outcome stands."""
+    try:
+        since = (datetime.strptime(date, "%Y-%m-%d") - timedelta(days=days)).strftime("%Y-%m-%d")
+    except ValueError:
+        return set()
+    return {r for p in sweeps if since <= str(p.meta.get("sweep_date") or "") <= date for r in cursor_of(p)}
+
+
+def plan_batch(eligible: list[str], carry_from: list[pc.Prompt], skip: set[str], cap: int = BATCH_MAX,
+               first: list[str] | tuple[str, ...] = ()) -> tuple[list[str], dict[str, list[str]]]:
+    """(batch, {sweep rel: its unreached refs that are in the batch}): ``first`` (a same-day rerun's carried refs),
+    then the unreached, still-eligible refs of ``carry_from`` (oldest sweep first), then the other eligible refs in
+    their order, up to ``cap``; ``skip`` never goes in (but for ``first``: already written as carried)."""
+    ok = set(eligible)
+    batch: list[str] = [r for r in dict.fromkeys(first) if r in ok][:cap]
+    ordered = sorted(carry_from, key=lambda s: (str(s.meta.get("sweep_date") or ""), s.rel))
+    for r in [*(r for p in ordered for r in unreached(p)), *eligible]:
+        if len(batch) >= cap:
+            break
+        if r in ok and r not in skip and r not in batch:
+            batch.append(r)
+    inside = set(batch)
+    return batch, {p.rel: [r for r in unreached(p) if r in inside] for p in ordered}
+
+
+def still_to_carry(p: pc.Prompt, batch: list[str], eligible: list[str], resolved: set[str]) -> list[str]:
+    """An older sweep's unreached refs that are neither in ``batch`` nor resolved (no longer eligible: closed, or a
+    written outcome within ``RESWEEP_DAYS``): while any is left, the sweep stays pending."""
+    ok, inside = set(eligible), set(batch)
+    return [r for r in unreached(p) if r not in inside and r in ok and r not in resolved]
+
+
 def sweep_rows(view: Any) -> list[dict[str, Any]]:
     """Every deployed prompt, each once, oldest deploy first; ``owed`` when CC26 recorded ``proof_owed``."""
     import prompt_plan as pp
@@ -94,7 +164,7 @@ def sweep_rows(view: Any) -> list[dict[str, Any]]:
                      "days": max(0, int((view.now - at) // 86400)) if at else None,
                      "owed": bool(p.meta.get("proof_owed")), "proof": pr["proof"] if pr["source"] == "proof" else "",
                      "asks": _owner_ask(p), "legacy": is_legacy(p), "rank": pr.get("rank", ""),
-                     "carry": bool(pr.get("carry"))})
+                     "carry": bool(pr.get("carry")), "class": pr.get("class", "")})
     return sorted(rows, key=lambda r: (r["at"] is None, r["at"] or 0, r["rel"]))
 
 
@@ -127,9 +197,30 @@ def _row_line(r: dict[str, Any]) -> str:
     return head + " **No proof written down.** Write one from its `## Done when`."
 
 
-def build_sweep(view: Any, date: str, issue: str | None = None) -> str:
-    """The prompt text: PS1's rules (owner's conditions verbatim, 0 credits), one row per deployed prompt."""
+def eligible_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """CC129: what a proof sweep attempts: the ``free-hand`` proofs (free-cmd ones run by themselves, CC128; owner,
+    paid and event ones are never attempted by a sweep)."""
+    return [r for r in rows if r.get("class") == "free-hand"]
+
+
+def not_in_batch_line(rows: list[dict[str, Any]]) -> str:
+    """``Not in this batch: 31 owner, 12 paid, …: see `command_center.py proofs``` (the classes a sweep never runs)."""
+    import prompt_plan as pp
+
+    n = {c: sum(1 for r in rows if r.get("class") == c) for c in pp.PROOF_CLASSES if c != "free-hand"}
+    parts = ", ".join(f"{k} {c}" for c, k in sorted(n.items(), key=lambda x: -x[1]) if k) or "none"
+    return f"Not in this batch: {parts}: see `command_center.py proofs`."
+
+
+def build_sweep(view: Any, date: str, issue: str | None = None, batch: list[str] | None = None,
+                carried: int = 0) -> str:
+    """The prompt text: PS1's rules (owner's conditions verbatim, 0 credits), one row per ref of the batch (CC129:
+    at most ``BATCH_MAX`` free-hand proofs; ``batch`` None = the oldest ones)."""
     rows = sweep_rows(view)
+    if batch is None:
+        batch = [r["ref"] for r in eligible_rows(rows)][:BATCH_MAX]
+    by_ref = {r["ref"]: r for r in rows}
+    listed = [by_ref[ref] for ref in batch if ref in by_ref]
     sid = sweep_id(date)
     rel = sweep_rel(view, date)
     meta = {"module": "ops", "id": sid, "kind": SWEEP_KIND, "sweep_date": date, "status": "pending",
@@ -137,20 +228,27 @@ def build_sweep(view: Any, date: str, issue: str | None = None) -> str:
             "cost": "session tokens only; 0 AI credits (a proof that would cost credits or send real mail, texts or "
                     "calls is not run, it goes to the owner)",
             "depends_on": [], "issue": issue or "",
-            "proof": "every prompt listed below is done (proven live) or waits on a named owner question or fix "
-                     "prompt; `command_center.py proofs` shows none left unexplained"}
+            "proof": "every prompt in the batch has its outcome written (cursor = batch): done, a fix prompt named, "
+                     "an owner question named, or marked for a paid proof",
+            "batch": list(batch), "cursor": [], "carried": str(carried)}
     meta = {k: v for k, v in meta.items() if v != ""}
-    owed = sum(1 for r in rows if r["owed"])
-    bare = sum(1 for r in rows if not r["proof"])
+    owed = sum(1 for r in listed if r["owed"])
+    bare = sum(1 for r in listed if not r["proof"])
+    free = len(eligible_rows(rows))
     body = f"""# Ops {sid}: the morning proof sweep for {date} (generated)
 
 Paste: `run {rel}`
 
-Generated by `command_center.py proof-sweep` (CC29) on {date}. It replaces the hand-made PS1 snapshots: each morning
-lists every `deployed` prompt (live, not proven yet), oldest first. {len(rows)} prompts, {owed} whose session was gone
-at deploy, {bare} with no proof written down. `deployed` means the code is live in every unit it needs. It does not
-mean finished: the live proof is still owed, and only `done` (proven) counts as completed (CC14). Work through
-them **one at a time**, so each one ends `done` with a real proof or waits on a named owner question.
+Generated by `command_center.py proof-sweep` (CC29, batches CC129) on {date}. A batch of at most {BATCH_MAX}
+`deployed` prompts whose proof is free and done by hand (class `free-hand`), oldest first; refs an unfinished sweep
+did not reach come first. {len(listed)} prompts ({carried} carried), {owed} whose session was gone at deploy, {bare}
+with no proof written down; {free} free-hand proofs are owed in all, {len(rows)} deployed.
+
+{not_in_batch_line(rows)}
+
+`deployed` means the code is live in every unit it needs. It does not mean finished: the live proof is still owed,
+and only `done` (proven) counts as completed (CC14). Work through them **one at a time**, so each one ends with
+its outcome written before the next starts.
 
 **Model:** Opus (Fable sessions plan and verify only). No code changes and no restarts in this prompt. A proof that
 fails becomes a new fix prompt, not a fix made here.
@@ -166,10 +264,11 @@ fails becomes a new fix prompt, not a fix made here.
   template in `Documentation/Prompts/README.md` with its own issue, and go on to the next one.
 
 ## The prompts
-""" + ("\n".join(_row_line(r) for r in rows) if rows else "- none: no prompt is `deployed` this morning.") + f"""
+""" + ("\n".join(_row_line(r) for r in listed) if listed else "- none: no free-hand proof is owed this morning.") + f"""
 
 ## Do
-For each prompt above, in order, one at a time:
+For each prompt above, in order, one at a time (`cursor:` in this prompt's frontmatter lists the ones whose outcome
+is written; start at the first one not in it):
 1. Read the prompt's frontmatter, `## Done when` and its `commits:` (`git show --stat <sha>`). Check that it is
    really live: every commit is in main, and the units it needs started after its landing (`command_center.py
    deploy-check`). A web change needs the web units to be newer than the commit. If it isn't live, say so in
@@ -183,16 +282,23 @@ For each prompt above, in order, one at a time:
    0 credits (memory: add-page billed auto SEO).
 4. Run it and keep the evidence: status codes, row ids, screenshots. Clean up what it created (test data as
    `*@neurogen.invalid`; say so if something can't be cleaned up).
-5. PASS: `set <module>/<ID> done --proof "<what ran, when, result, cost>" --notes "<evidence>" --close`.
-   Use `--dry-run` first to see what it would remove (worktrees, branches), and stop if it lists uncommitted edits.
-6. FAIL or owner needed: follow the conditions above. After each prompt, `set ops/{sid} running --progress <n>/{len(rows)}`.
-7. If the session's context passes ~300k before the list is done, stop at a clean prompt boundary and write the
-   handoff (which are done, which wait, and why). The next session takes this prompt over (`claim ops/{sid}`).
+5. Write exactly ONE of these four outcomes with `set` before the next prompt starts:
+   - **done**: `set <module>/<ID> done --proof "<what ran, when, result, cost>" --notes "<evidence>" --close`. Use
+     `--dry-run` first to see what it would remove (worktrees, branches), and stop if it lists uncommitted edits.
+   - **fix prompt named**: the proof fails. Write a fix prompt from the template in `Documentation/Prompts/README.md`
+     with its own issue, then `set <module>/<ID> deployed --notes "{sid}: fails <what>; fix prompt <module/ID> #<issue>"`.
+   - **owner step named**: `set <module>/<ID> deployed --needs-owner "<the exact question, with its price>"`.
+   - **needs a paid proof**: `set <module>/<ID> deployed --proof-class paid --notes "<what it would cost, and why>"`.
+6. Then move the cursor: `set ops/{sid} running --cursor <ref>` (the ref as listed above, e.g. `agents/A3`). It
+   refuses a ref that is not in this batch; `progress:` becomes n/{len(batch)}.
+7. If the session's context passes ~250k before the batch is done, stop at a ref boundary (the last outcome and its
+   cursor written) and `set ops/{sid} pending`: the cursor is the handoff, and the next session or tomorrow's batch
+   starts at the first ref not in it; never `blocked` for a context limit.
 
 ## Done when
-- Every prompt listed above is `done` with a recorded proof, or `deployed` with a `needs_owner` question or a filed
-  fix prompt. None is left unexplained.
-- The handoff (memory, `reports/STATUS.md`, this prompt's status and an issue comment) lists each prompt's outcome.
+- The cursor lists every ref of the batch (each with one of the four outcomes written); then `set ops/{sid} done
+  --no-deploy "ops sweep" --proof "cursor = batch ({len(batch)} refs)" --close`.
+- The handoff (memory, `reports/STATUS.md`, an issue comment) lists each prompt's outcome.
 
 ## Rules that bite here
 - CLAUDE.md §1: never `create_app()`, never run full-app tests bare, never print a secret's value, never start a
@@ -796,8 +902,10 @@ def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[st
                   "Deployed before CC26 (2026-11-09) with no `proof:`: `command_center.py proofs --legacy` lists them "
                   "with the one command the owner OKs to close them."]
         lines += [_proof_row_line(r) for r in legacy]
+    words = batch_words(view, date)
     lines += ["", "## Today's sweep",
-              f"- `{sweep}`" + ("" if sweep.exists() else " (not generated yet: `command_center.py proof-sweep`)"),
+              f"- `{sweep}`" + (f": {words}" if words else "")
+              + ("" if sweep.exists() else " (not generated yet: `command_center.py proof-sweep`)"),
               "", "## Today's queue (top 5)"]
     lines += [f"{r['rank']}. {r['module']}/{r['id'] or r['name']} ({r['status']}): {r['why']}"
               + ("" if r["status"] in NO_CLAIM else f" · `run {repo / r['rel']}`")  # CC46: nothing to run there
@@ -805,11 +913,28 @@ def build_report(view: Any, date: str, top: list[dict[str, Any]], night: dict[st
     return "\n".join(lines) + "\n"
 
 
+def batch_words(view: Any, date: str) -> str:
+    """CC129: ``sweep PS<date>: 15 refs, 3 carried`` (+ ``, 4 written`` once its cursor moved) for the day's proof
+    sweep; "" when there is none."""
+    p = next((p for p in view.prompts if is_sweep(p) and sweep_date(p) == date), None)
+    if p is None:
+        return ""
+    try:
+        carried = int(str(p.meta.get("carried") or 0))
+    except ValueError:
+        carried = 0
+    written = len(cursor_of(p))
+    return (f"sweep {p.id or sweep_id(date)}: {len(batch_of(p))} refs, {carried} carried"
+            + (f", {written} written" if written else ""))
+
+
 def session_summary(view: Any, top: list[dict[str, Any]], date: str) -> str:
     """At most ``SUMMARY_MAX_LINES`` lines: the counts, then the top 3 to claim (repo-relative paths, CC39)."""
     c = counts(view, top)
+    sweep = batch_words(view, date)
     head = (f"Morning {date}: {c['deployed']} proofs owed ({c['owed']} with no live holder"
-            + (f", {c['legacy']} before tracking" if c["legacy"] else "") + f") · {c['fix']} fix tasks")
+            + (f", {c['legacy']} before tracking" if c["legacy"] else "") + f") · {c['fix']} fix tasks"
+            + (f" · {sweep}" if sweep else ""))
     # CC39 Do 10: repo-relative paths (`run` resolves them, CC35); the report path is /cc's first landing of the day
     # CC46: an on-main or deployed prompt waits on a deploy or its proof; a `run` there finds nothing to do
     picks = [f"  {r['rank']}. run {r['rel']}  ({r['why'][:70]})" for r in top if r["status"] not in NO_CLAIM][:3]
@@ -825,5 +950,6 @@ def header_line(view: Any) -> str | None:
         return None
     rows = sweep_rows(view)
     legacy = sum(1 for r in rows if r["legacy"])
+    sweep = batch_words(view, date)
     return (f"Morning {date} · {len(rows)} proofs owed" + (f" ({legacy} before tracking)" if legacy else "")
-            + f" · report {report_rel(date) or rp}")
+            + (f" · {sweep}" if sweep else "") + f" · report {report_rel(date) or rp}")

@@ -138,6 +138,9 @@ def box(tmp_path, monkeypatch, fakebin):
     monkeypatch.setenv("SESSION_TRACKER_CONFIG", str(tmp_path / "config.json"))
     monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    if not (fake / "claude").exists():  # CC124: no box test reaches the real claude (`asks --close-finished`)
+        (fake / "claude").write_text("#!/bin/sh\necho 'fake claude: this test set none up' >&2\nexit 1\n")
+        (fake / "claude").chmod(0o755)
     assert shutil.which("systemctl") == str(fake / "systemctl")
     assert os.environ["PATH"].split(os.pathsep)[0] == str(fake)
     return r

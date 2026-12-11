@@ -160,7 +160,8 @@ def cards(asks: list[dict[str, Any]], titles: dict[str, str], blocks: dict[str, 
         out.append({"id": a["id"], "ref": ref, "title": titles.get(ref, ""), "kind": a.get("kind"), "at": a.get("at"),
                     "cost": a.get("cost_credits"), "text": redact(body), "truncated": cut,
                     "file": a.get("file"), "blocks_window": blocks.get(ref) if a.get("kind") == "review" else None,
-                    "images": images, "sent": how or None})
+                    "images": images, "sent": how or None,
+                    **{k: redact(str(a[k])) for k in ("cause", "commit") if a.get(k)}})  # CC131: a stalled card
     return out, list(dict.fromkeys(uploads))
 
 
@@ -175,7 +176,8 @@ def last_text(path: str | None, tail: int = TAIL_BYTES) -> str:
 def tail_activity(path: str | None, tail: int = TAIL_BYTES) -> dict[str, str]:
     """CC87: what a transcript's last ``tail`` bytes say the session did last: ``last_text`` (as ``last_text``),
     ``last_tool`` (``session_tracker.tool_summary``: a command's description, never the command), ``last_seen``,
-    ``branch`` and ``cwd``; {} when it cannot be read. A conductor session has no tracker record: this is its only
+    ``branch``, ``cwd`` and (CC133) the last main assistant line's ``model`` and ``effort`` ("" when unknown); {} when
+    it cannot be read. A conductor session has no tracker record: this is its only
     activity."""
     from session_tracker import tool_summary
 
@@ -190,7 +192,7 @@ def tail_activity(path: str | None, tail: int = TAIL_BYTES) -> dict[str, str]:
         return {}
     if size > tail:
         raw = raw.split(b"\n", 1)[-1]
-    out = dict.fromkeys(("last_text", "last_tool", "last_seen", "branch", "cwd"), "")
+    out = dict.fromkeys(("last_text", "last_tool", "last_seen", "branch", "cwd", "model", "effort"), "")
     for line in raw.decode("utf-8", errors="replace").splitlines():
         try:
             row = json.loads(line)
@@ -200,7 +202,10 @@ def tail_activity(path: str | None, tail: int = TAIL_BYTES) -> dict[str, str]:
             continue
         for k, v in (("last_seen", row.get("timestamp")), ("branch", row.get("gitBranch")), ("cwd", row.get("cwd"))):
             out[k] = str(v or out[k])
-        content = (row.get("message") or {}).get("content") if row.get("type") == "assistant" else None
+        message = row.get("message") if isinstance(row.get("message"), dict) else {}
+        if row.get("type") == "assistant" and message.get("model") and message.get("model") != "<synthetic>":
+            out["model"], out["effort"] = str(message["model"]), str(row.get("effort") or "")  # CC133
+        content = message.get("content") if row.get("type") == "assistant" else None
         if isinstance(content, list):
             blocks = [b for b in content if isinstance(b, dict)]
             text = "\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")

@@ -334,9 +334,11 @@ def scan(cfg: dict[str, Any], references: list[str] | None = None) -> list[Promp
         for folder in sorted(root.iterdir()):
             if folder.is_dir() and not folder.name.startswith("_") and not folder.is_symlink():
                 for path in sorted(folder.iterdir()):
-                    if path.is_dir() and not path.name.startswith("_") and not path.is_symlink():
-                        for sub in sorted(path.iterdir()):
-                            add(sub, module_of(folder), False, depth=1, top=folder.name)
+                    if path.is_dir():
+                        # Only Pending/ and Completed/ hold prompts; docs/ and any other folder never do (owner 2026-12-08).
+                        if path.name in (PENDING_FOLDER, COMPLETED_FOLDER) and not path.is_symlink():
+                            for sub in sorted(path.iterdir()):
+                                add(sub, module_of(folder), False, depth=1, top=folder.name)
                     else:
                         add(path, module_of(folder), False, top=folder.name)
     for pattern in spec.get("legacy_globs") or []:
@@ -849,7 +851,30 @@ def join(prompts: list[Prompt], sessions: list[dict[str, Any]], cfg: dict[str, A
         for own in by_sid.get(sid, []):  # the prompt's frontmatter names this session (claimed later or by hand)
             if own != rel:
                 runs.setdefault(own, []).append(run_of(s, sid))
+    _add_laptop_runs(prompts, runs, now)
     return runs
+
+
+def _add_laptop_runs(prompts: list[Prompt], runs: dict[str, list[dict[str, Any]]], now: float) -> None:
+    """CC121: a laptop session has no server tracker file, so a ``host: laptop`` running prompt whose session the
+    fresh heartbeat lists gets a live run from that heartbeat; stale or absent, none (it reads ``stalled``). The
+    worktree stays None: the heartbeat's ``cwd`` is a laptop path."""
+    held = [(p, sid) for p in prompts if (sid := laptop_session(p.meta))]
+    if not held:
+        return
+    hb = laptop_heartbeat()
+    live = laptop_live_sids(now, hb or {})
+    if not live:
+        return
+    got = _parse_iso((hb or {}).get("received_at")) or now
+    entries = {str(e.get("sid")): e for e in (hb or {}).get("sessions") or [] if isinstance(e, dict)}
+    for p, sid in held:
+        if sid not in live or any(r.get("sid") == sid for r in runs.get(p.rel, [])):
+            continue
+        e = entries.get(sid) or {}
+        runs.setdefault(p.rel, []).insert(0, {
+            "sid": sid, "sid8": sid[:8], "state": "laptop", "age_s": max(0, int(now - got)), "live": True,
+            "branch": e.get("branch") or None, "worktree": None, "last_commit": None})
 
 
 _NAMED_PAREN = re.compile(r"\(\s*((?:[A-Za-z][\w-]*\s+)?)([A-Za-z][\w-]*\d[\w-]*)\s*,\s*#\d+\s*\)")

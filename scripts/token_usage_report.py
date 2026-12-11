@@ -28,6 +28,13 @@ PROJECTS = Path.home() / ".claude" / "projects"
 LONG_CONTEXT = 300_000
 VERY_LONG_CONTEXT = 400_000
 BIG_RESULT_CHARS = 40_000  # ~10k tokens
+SYNTHETIC = "<synthetic>"
+# CC133: the owner's rule (CC132) is "Opus at medium writes code"; these agent types only read, so an Agent call to
+# one is not code work. A call with no ``subagent_type`` is general-purpose, which writes code.
+AGENT_TOOLS = ("Agent", "Task")
+READ_ONLY_AGENTS = frozenset({"Explore", "Plan", "validator", "code-reviewer", "ux-ui-reviewer", "web-fetch",
+                              "claude-code-guide", "statusline-setup"})
+RULE_DEFAULTS = ("claude-opus-5-5", "medium")
 
 
 @dataclass
@@ -44,6 +51,10 @@ class Session:
     over_300: int = 0
     over_400: int = 0
     output_by_model: Counter[str] = field(default_factory=Counter)
+    # CC133: per (model, effort): [turns, input (incl. cache writes), output, cache read, call units]
+    by_model_effort: dict[tuple[str, str], list[float]] = field(default_factory=dict)
+    code_edits: Counter[tuple[str, str]] = field(default_factory=Counter)  # (model, effort): code Edit/Write calls
+    agent_calls: list[tuple[str, str]] = field(default_factory=list)  # code-writing Agent calls: (effort, model)
 
 
 def call_time(entry: dict[str, Any]) -> float | None:
@@ -55,6 +66,15 @@ def call_time(entry: dict[str, Any]) -> float | None:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def subagent_effort(path: Path) -> str:
+    """CC133: ``agent-<id>.meta.json``'s ``effort`` beside a subagent transcript; "" when absent or unreadable."""
+    try:
+        meta = json.loads(path.with_name(path.stem + ".meta.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    return str(meta.get("effort") or "") if isinstance(meta, dict) else ""
 
 
 def scan(
@@ -70,8 +90,11 @@ def scan(
     session = Session(
         path, subagent="subagents" in path.parts or path.name.startswith("agent-")
     )
+    import usage_cache as uc  # CC133: its call units and edit rules (it imports this module at its top)
+
     seen = set() if seen is None else seen
     tool_names: dict[str, str] = {}
+    meta_effort = subagent_effort(path) if session.subagent else ""
     with path.open(errors="ignore") as fh:
         for line in fh:
             try:
@@ -89,6 +112,15 @@ def scan(
             if entry.get("type") == "assistant":
                 usage = message.get("usage")
                 key = (message.get("id"), entry.get("requestId"))
+                model = str(message.get("model") or "?")
+                effort = str(entry.get("effort") or meta_effort or "-")
+                if isinstance(usage, dict) and key not in seen and model != SYNTHETIC:
+                    row = session.by_model_effort.setdefault((model, effort), [0, 0, 0, 0, 0.0])
+                    row[0] += 1
+                    row[1] += usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+                    row[2] += usage.get("output_tokens", 0)
+                    row[3] += usage.get("cache_read_input_tokens", 0)
+                    row[4] += uc.call_units(usage)
                 if isinstance(usage, dict) and key not in seen:
                     seen.add(key)
                     context = (
@@ -116,6 +148,19 @@ def scan(
                             and "limit" not in tool_input
                         ):
                             reads[str(tool_input.get("file_path", ""))] += 1
+                        tool_key = ("tool_use", block.get("id"))  # a resumed copy repeats it: count it once
+                        if model == SYNTHETIC or not isinstance(tool_input, dict) or tool_key in seen:
+                            continue
+                        if block.get("id"):
+                            seen.add(tool_key)
+                        if block.get("name") in uc.EDIT_TOOLS:
+                            p = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
+                            if p and not p.lower().endswith(uc.DOC_SUFFIXES):
+                                session.code_edits[(model, effort)] += 1
+                        elif block.get("name") in AGENT_TOOLS \
+                                and str(tool_input.get("subagent_type") or "") not in READ_ONLY_AGENTS:
+                            session.agent_calls.append((str(tool_input.get("effort") or ""),
+                                                        str(tool_input.get("model") or "")))
             elif entry.get("type") == "user" and isinstance(content, list):
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -154,12 +199,125 @@ def week_window(start: datetime) -> tuple[float, float]:
     return start.timestamp(), (start + timedelta(days=7)).timestamp()
 
 
+def model_effort_rows(sessions: list[Session], cost_by_model: dict[str, float] | None) -> list[dict[str, Any]]:
+    """CC133: one row per (model, effort): turns, input (fresh + cache writes), output, cache read, and ``cost`` =
+    the model's cost x this effort's share of the model's call units (None without a cost for the model). Sorted by
+    cost, then output."""
+    acc: dict[tuple[str, str], list[float]] = {}
+    for s in sessions:
+        for k, v in s.by_model_effort.items():
+            row = acc.setdefault(k, [0, 0, 0, 0, 0.0])
+            for i, x in enumerate(v):
+                row[i] += x
+    units: Counter[str] = Counter()
+    for (model, _), v in acc.items():
+        units[model] += v[4]
+    rows = []
+    for (model, effort), v in acc.items():
+        model_cost = (cost_by_model or {}).get(model)
+        cost = None if model_cost is None else round(model_cost * v[4] / units[model], 2) if units[model] else 0.0
+        rows.append({"model": model, "effort": effort, "turns": int(v[0]), "input": int(v[1]), "output": int(v[2]),
+                     "cache_read": int(v[3]), "cost": cost})
+    return sorted(rows, key=lambda r: (-(r["cost"] or 0.0), -r["output"], r["model"], r["effort"]))
+
+
+def rule_build() -> tuple[str, str]:
+    """CC133: the conductor's ``build_model`` and ``build_effort`` (``prompt_conduct.config``); opus/medium when the
+    config cannot be read, so the report never fails for it."""
+    try:
+        import prompt_center as pc
+        import prompt_conduct as pcd
+        from session_tracker import load_config
+
+        c = pcd.config(pc.prompts_cfg(load_config()))
+        return str(c.get("build_model") or RULE_DEFAULTS[0]), str(c.get("build_effort") or RULE_DEFAULTS[1])
+    except Exception:  # noqa: BLE001 - the defaults
+        return RULE_DEFAULTS
+
+
+def rule_counts(sessions: list[Session], build: tuple[str, str]) -> dict[str, Any]:
+    """CC133: who wrote code (transcripts with a code Edit/Write in the window, and those edit calls) on the build
+    model at the build effort, at another effort, or on another model; and the Agent calls to code-writing agents,
+    with an effort (by value) or without, on opus, another model or none named. A transcript with edits in two
+    buckets counts in both."""
+    model_b, effort_b = build
+
+    def on_model(m: str) -> bool:
+        return model_b.lower() in m.lower()
+
+    code: dict[str, Any] = {"sessions": 0, "edits": 0, "on_rule": {"sessions": 0, "edits": 0},
+                            "other_effort": {}, "other_model": {}}
+    agents: dict[str, Any] = {"calls": 0, "with_effort": Counter(), "without_effort": 0,
+                              "model": {"opus": 0, "other": 0, "not named": 0}}
+    for s in sessions:
+        if s.code_edits:
+            code["sessions"] += 1
+            code["edits"] += sum(s.code_edits.values())
+        buckets: Counter[tuple[str, str]] = Counter()
+        for (m, e), n in s.code_edits.items():
+            buckets[("on_rule", "") if on_model(m) and e == effort_b else ("other_effort", e) if on_model(m)
+                    else ("other_model", m)] += n
+        for (kind, name), n in buckets.items():
+            slot = code[kind] if kind == "on_rule" else code[kind].setdefault(name, {"sessions": 0, "edits": 0})
+            slot["sessions"] += 1
+            slot["edits"] += n
+        for effort, model in s.agent_calls:
+            agents["calls"] += 1
+            if effort:
+                agents["with_effort"][effort] += 1
+            else:
+                agents["without_effort"] += 1
+            agents["model"]["opus" if "opus" in model.lower() else "other" if model else "not named"] += 1
+    agents["with_effort"] = dict(agents["with_effort"].most_common())
+    return {"build_model": model_b, "build_effort": effort_b, "code": code, "agents": agents}
+
+
+def _share(n: int, total: int) -> str:
+    return f" ({100 * n / total:.0f}%)" if total else ""
+
+
+def render_model_effort(rows: list[dict[str, Any]]) -> list[str]:
+    """CC133: the (model, effort) table; cost ``-`` when unknown."""
+    def cost(c: float | None) -> str:
+        return "-" if c is None else f"${c:,.2f}"
+
+    head = f"  {'by model and effort':34s} {'turns':>6s} {'input':>8s} {'output':>8s} {'cache read':>11s} {'cost':>11s}"
+    lines = [head]
+    lines += [f"    {r['model']:24s} {r['effort']:7s} {r['turns']:6,d} {r['input'] / 1e6:7.2f}M"
+              f" {r['output'] / 1e6:7.2f}M {r['cache_read'] / 1e9:10.3f}B {cost(r['cost']):>11s}" for r in rows]
+    costs = [r["cost"] for r in rows if r["cost"] is not None]
+    lines.append(f"    {'total':32s} {sum(r['turns'] for r in rows):6,d} {sum(r['input'] for r in rows) / 1e6:7.2f}M"
+                 f" {sum(r['output'] for r in rows) / 1e6:7.2f}M {sum(r['cache_read'] for r in rows) / 1e9:10.3f}B"
+                 f" {cost(round(sum(costs), 2) if costs else None):>11s}")
+    return lines
+
+
+def render_rule(rule: dict[str, Any]) -> list[str]:
+    """CC133: the rule block under the table."""
+    code, agents = rule["code"], rule["agents"]
+    mb, eb = rule["build_model"], rule["build_effort"]
+    buckets = [(f"on {mb} at {eb}", code["on_rule"]),
+               *((f"on {mb} at {e}", v) for e, v in code["other_effort"].items()),
+               *((f"on {m}", v) for m, v in code["other_model"].items())]
+    width = max(len(label) for label, _ in buckets)
+    lines = [f"  rule: code by {mb} at {eb}",
+             f"    code written  {code['sessions']} sessions · {code['edits']} edit calls"]
+    lines += [f"      {label:{width}s}  {v['sessions']} sessions · {v['edits']} edit calls"
+              + _share(v["edits"], code["edits"]) for label, v in buckets]
+    with_effort = ", ".join(f"{e} {n}" for e, n in agents["with_effort"].items()) or "none"
+    lines.append(f"    code-writing agent calls {agents['calls']} · with effort: {with_effort} · without "
+                 f"{agents['without_effort']} · model opus {agents['model']['opus']}, other {agents['model']['other']}, "
+                 f"not named {agents['model']['not named']}")
+    return lines
+
+
 def digest(
     sessions: list[Session],
     week_start: str,
     cache: dict[str, Any] | None,
     dollars_per_percent: float,
     generated: str | None = None,
+    build: tuple[str, str] = RULE_DEFAULTS,
 ) -> dict[str, Any]:
     """CC25: one plan week in numbers. Cost by model comes from the CC23 cache's ``days`` for this week's dates;
     a cache from another week gives ``cost: None`` (the cache holds the current plan week only)."""
@@ -203,6 +361,8 @@ def digest(
         "dollars_per_1m_output": round(cost / (output / 1e6), 2) if cost is not None and output else None,
         "dollars_per_percent": dollars_per_percent,
         "plan_pct": round(cost / dollars_per_percent, 1) if cost is not None and dollars_per_percent else None,
+        "by_model_effort": model_effort_rows(sessions, cost_by_model),  # CC133
+        "rule": rule_counts(sessions, build),  # CC133
     }
 
 
@@ -230,6 +390,10 @@ def render_digest(d: dict[str, Any]) -> str:
                      + (f" · ${d['dollars_per_1m_output']:,.0f} per 1M output"
                         if d["dollars_per_1m_output"] is not None else ""))
         lines += [f"    {m:28s} ${c:,.2f}" for m, c in d["cost_by_model"].items()]
+    if d.get("by_model_effort") is not None:  # CC133: an older digest has neither key and prints as before
+        lines += render_model_effort(d["by_model_effort"])
+    if d.get("rule"):
+        lines += render_rule(d["rule"])
     if d.get("filed"):
         lines.append(render_filed(d["filed"]))
     return "\n".join(lines)
@@ -290,7 +454,8 @@ def week_digest(
     """The digest of the plan week that begins at ``start`` (local time), scanned from ``root``."""
     root = root or Path(str(ucfg.get("projects_dir") or PROJECTS)).expanduser()
     sessions = scan_all(root, week_window(start))[0]
-    return digest(sessions, start.strftime("%Y-%m-%d"), cache, float(ucfg.get("dollars_per_percent") or 21.4))
+    return digest(sessions, start.strftime("%Y-%m-%d"), cache, float(ucfg.get("dollars_per_percent") or 21.4),
+                  build=rule_build())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -363,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"  base context (first call, median main session) {firsts[len(firsts) // 2] / 1e3:.0f}k"
         )
+    print("\n".join(render_model_effort(model_effort_rows(sessions, None))  # CC133: no cost in --days
+                    + render_rule(rule_counts(sessions, rule_build()))))
 
     print(f"\nTop {args.top} sessions by cache read:")
     for s in sorted(sessions, key=lambda s: s.cache_read, reverse=True)[: args.top]:

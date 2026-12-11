@@ -176,6 +176,36 @@ def test_a_worktree_sbx_copy_goes_through_git_and_one_with_tracked_edits_stays(r
     assert (root / "sbx-ops-CC9-2" / "a.txt").read_text() == "edited"
 
 
+def test_day_old_session_feeds_go_on_apply_stay_on_dry_run_and_fresh_ones_stay(root, monkeypatch, capsys):
+    """CC138: the janitor prunes session feeds (``cc watch``) not written for a day; dry run only reports them."""
+    monkeypatch.setattr(tj, "load_prompts", lambda: [])
+    monkeypatch.setattr(tj.pcl, "busy_paths", lambda: set())
+    watch = Path(os.environ["CC_WATCH_DIR"])
+    old, fresh = watch / "aaaa1111.json", watch / "bbbb2222.json"
+    old.write_text("{}")
+    fresh.write_text("{}")
+    os.utime(old, (NOW - 2 * DAY, NOW - 2 * DAY))
+    res = tj.run(False, str(root))
+    assert old.exists() and fresh.exists()
+    assert [(r["path"], r["action"]) for r in res["rows"] if r["kind"] == "session feed"] == [(str(old), "remove")]
+    assert "REMOVE (dry run) session feed" in capsys.readouterr().out
+    res = tj.run(True, str(root))
+    assert not old.exists() and fresh.exists()
+    assert [(r["path"], r["action"]) for r in res["rows"] if r["kind"] == "session feed"] == [(str(old), "remove")]
+    assert "REMOVE session feed" in capsys.readouterr().out
+
+
+def test_a_feed_prune_error_never_fails_the_janitor(root, monkeypatch):
+    monkeypatch.setattr(tj, "load_prompts", lambda: [])
+    monkeypatch.setattr(tj.pcl, "busy_paths", lambda: set())
+    import session_feed
+
+    def boom(**kw):
+        raise RuntimeError("feed dir unreadable")
+    monkeypatch.setattr(session_feed, "prune", boom)
+    assert tj.run(True, str(root))["rows"] == []
+
+
 def test_disk_use_reports_percent_and_free(root):
     use = tj.disk_use(str(root))
     assert 0 <= use["used_pct"] <= 100 and use["free_gb"] >= 0

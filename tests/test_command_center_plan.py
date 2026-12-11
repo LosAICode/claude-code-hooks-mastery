@@ -158,7 +158,9 @@ def test_set_commit_appends_and_folds_the_legacy_key_in(plan, capsys):
 def test_audit_counts_a_commits_list_as_a_commit(plan, capsys):
     run("audit")
     out = capsys.readouterr().out
-    assert "C01" not in out and any("C03" in line and "deployed with no commit" in line for line in out.splitlines())
+    lines = out.splitlines()  # CC128: C01 (on-main, no proof) gets a no-proof line; only its commit matters here
+    assert not any("C01" in line and "no commit" in line for line in lines)
+    assert any("C03" in line and "deployed with no commit" in line for line in lines)
 
 
 # --- 2. inbox ----------------------------------------------------------------------------------------

@@ -11,7 +11,7 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py --html              # write the HTML dashboard, print its path
     python3 scripts/command_center.py set <id|module/id|file> <status> [--commit SHA] [--deployed TS]
                                           [--notes TEXT] [--needs-owner TEXT] [--comment] [--close] [--no-commit]
-                                          running: [--progress 3/6 text]
+                                          running: [--progress 3/6 text]; a sweep: [--cursor REF] (CC129)
                                           done: [--proof TEXT] [--no-deploy WHY] [--dry-run] [--keep-worktree]
     python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]  # prompts × GitHub issues
     python3 scripts/command_center.py audit [--module M]       # exit 1 when it finds something
@@ -74,6 +74,7 @@ import cc_proxy  # noqa: E402  (CC111)
 import host_role  # noqa: E402  (CC110)
 import prompt_center as pc  # noqa: E402
 import prompt_issues as pi  # noqa: E402
+import session_feed  # noqa: E402  (CC138)
 from session_tracker import _second_claim_warning, attach_prompt, load_config, release_prompt, tracker_dir  # noqa: E402
 import cc_render  # noqa: E402  (CC39: every word the view prints)
 from cc_render import (  # noqa: E402,F401  (CC39: moved there; still importable from here)
@@ -150,6 +151,10 @@ class View:
         self._memo: dict[str, Any] = {}
         self.runs = pc.join(self.prompts, self.sessions, cfg, now, alive=self.alive)
         self.modules = pc.progress(self.prompts, self.runs, (self.spec or {}).get("project_order"))  # CC48
+        waits = owner_waits(self)  # CC122: a stalled prompt whose session waits on the owner is not stalled
+        for m in self.modules:
+            m["waiting"] = [(p, waits[p.rel]) for p in m["stalled"] if p.rel in waits]
+            m["stalled"] = [p for p in m["stalled"] if p.rel not in waits]
 
     # CC43 Do 3: each store is read once per view, on first use
     def _once(self, key: str, load: Callable[[], Any]) -> Any:
@@ -316,6 +321,48 @@ def _since(p: pc.Prompt) -> float | None:
         except OSError:
             pass
     return since
+
+
+WAITING_STATES = ("waiting_owner", "queued")  # CC122: the conductor's "asked the owner" and "answered, resumes"
+
+
+def owner_waits(view: View) -> dict[str, dict[str, Any]]:
+    """CC122 (live 12-06: comms/27, AFF2): a ``running`` prompt reads ``stalled`` once its session has no process, but
+    a background session that filed an ask and ended its turn is waiting on the owner, not gone. {rel: {ask_id, kind,
+    sid8, text}} for each stalled prompt whose holder (or the conductor's resumed copy of it) has an open ask on it, or
+    whose conductor entry waits (``waiting_owner``) or is answered and queued to resume. A ``parked`` entry stays
+    stalled. Reads the stores only when some prompt is stalled."""
+
+    def load() -> dict[str, dict[str, Any]]:
+        stalled = [p for p in view.prompts if p.meta.get("session_id") and view.status_of(p) == "stalled"]
+        if not stalled:
+            return {}
+        import prompt_asks as pa
+        import prompt_conduct as pcd
+
+        asks, sessions = pa.open_asks(), pcd.load_state()["sessions"]
+        out: dict[str, dict[str, Any]] = {}
+        for p in stalled:
+            ref, holder = ref_of(p), str(p.meta["session_id"])
+            e = sessions.get(ref) or {}
+            ids = {str(s) for s in [e.get("sid"), *(e.get("retired") or [])] if s}
+            if holder not in ids:
+                e, ids = {}, set()
+            if e.get("state") == "parked":
+                continue
+            ids.add(holder)
+            ask = next((a for a in asks if a.get("prompt") == ref and str(a.get("session_id") or "") in ids), None)
+            if ask:
+                sid8 = pcd.short_id(str(ask["session_id"]))
+                out[p.rel] = {"ask_id": ask["id"], "kind": ask.get("kind") or "", "sid8": sid8,
+                              "text": f"waits on the owner: {ask.get('kind') or ''} ask {ask['id']} (session {sid8})"}
+            elif e.get("state") in WAITING_STATES:
+                sid8 = pcd.short_id(str(e.get("sid") or holder))
+                out[p.rel] = {"ask_id": None, "kind": e["state"], "sid8": sid8,
+                              "text": f"its conductor session {sid8} waits on the owner"}
+        return out
+
+    return view._once("owner_waits", load)
 
 
 def ref_of(p: pc.Prompt) -> str:
@@ -775,11 +822,11 @@ def stale_claims(view: View, edits: bool = True) -> list[dict[str, Any]]:
     by_sid = {str(s["session_id"]): s for s in view.sessions}
     repos = {os.path.normpath(str(view.spec["repo"]))} | {os.path.normpath(str(r["path"]))
                                                            for r in view.spec.get("repos") or [] if r.get("path")}
-    out = []
+    out, waits = [], owner_waits(view)
     for p in view.prompts:
         sid = str(p.meta.get("session_id") or "")
-        if str(p.meta.get("status") or p.status) != "running" or not sid or sid in view.live:
-            continue
+        if str(p.meta.get("status") or p.status) != "running" or not sid or sid in view.live or p.rel in waits:
+            continue  # CC122: one waiting on the owner is no stale claim to take over
         s = by_sid.get(sid)
         seen = pc._parse_iso((s or {}).get("last_seen")) or pc._parse_iso(p.meta.get("updated"))
         if seen is None or view.now - seen <= STALE_CLAIM_S:
@@ -871,7 +918,9 @@ def view_sections(view: View) -> dict[str, Any]:
         "sessions": rows,
         "session_counts": counts,
         "work_queue": {
-            "counts": queue, "stalled": stalled, "top": top["top"][:5], "top_all": top["top"], "top_total": top["total"],
+            "counts": queue, "stalled": stalled,
+            "waiting": [{"module": m["module"], "prompt": p, "wait": w} for m in mods for p, w in m["waiting"]],  # CC122
+            "top": top["top"][:5], "top_all": top["top"], "top_total": top["total"],
             "next": [{"module": m["module"], "prompt": m["next"], **dict(zip(("ask", "ask_kind"), ask_of(m["next"])))}
                      for m, _ in nxt],
             "parked": [{"module": mod, "prompt": p, "tip": tip, "age_s": secs} for mod, p, tip, secs in parked(view)],
@@ -1230,6 +1279,7 @@ def usage_view(view: View) -> dict[str, Any] | None:
     except (TypeError, ValueError, AttributeError):  # a bad config value or a hand-edited cache never breaks /cc
         return {"line": "Plan week: unreadable usage cache or prompts.usage config ⚠", "hygiene": [], "summary": None}
     out["sessions"] = session_usage_rows(cache, view.now)
+    mark_conductor_builds(view, out["sessions"])
     if ucfg.get("digest"):  # CC25: the hourly digest, for the --html card only
         d = uc.load(str(ucfg["digest"]))
         if d:
@@ -1238,9 +1288,25 @@ def usage_view(view: View) -> dict[str, Any] | None:
     return out
 
 
+def mark_conductor_builds(view: View, rows: dict[str, dict[str, Any]]) -> None:
+    """CC133: a usage row whose session is a conductor session at stage ``build`` gains ``stage`` and the rule's
+    ``build_effort`` (``prompt_conduct.config``), so ``usage_parts`` can mark a build off its effort. An unreadable
+    conductor state or config marks nothing."""
+    import prompt_conduct as pcd
+
+    try:
+        build_effort = str(pcd.config(view.spec).get("build_effort") or "")
+        for e in pcd.load_state()["sessions"].values():
+            row = rows.get(str(e.get("sid") or ""))
+            if row is not None and e.get("stage") == "build":
+                row.update(stage="build", build_effort=build_effort)
+    except (AttributeError, TypeError, ValueError):
+        return
+
+
 def session_usage_rows(cache: dict[str, Any] | None, now: float) -> dict[str, dict[str, Any]]:
-    """CC24: the cache's per-session rows, flat (``ctx``, ``model``, ``cost_today``, ``code_edits``). A cache from
-    another day keeps the context and model but drops the cost, which was yesterday's."""
+    """CC24: the cache's per-session rows, flat (``ctx``, ``model``, ``effort`` (CC133), ``cost_today``,
+    ``code_edits``). A cache from another day keeps the context and model but drops the cost, which was yesterday's."""
     rows = (cache or {}).get("sessions")
     if not isinstance(rows, dict):
         return {}
@@ -1250,7 +1316,7 @@ def session_usage_rows(cache: dict[str, Any] | None, now: float) -> dict[str, di
         if not isinstance(s, dict):
             continue
         last = s.get("last") if isinstance(s.get("last"), dict) else {}
-        out[str(sid)] = {"ctx": last.get("ctx"), "model": last.get("model"),
+        out[str(sid)] = {"ctx": last.get("ctx"), "model": last.get("model"), "effort": str(last.get("effort") or ""),
                          "cost_today": s.get("cost_today") if same_day else None,
                          "code_edits": list(s.get("code_edits") or [])}
     return out
@@ -1328,8 +1394,15 @@ def last_deploy_board(rec: dict[str, Any] | None) -> dict[str, Any] | None:
     reason = f"memory {mem.group(1)} MB < {mem.group(2)}" if mem else " ".join(m.group(2).split())[:120]
     units = [str(u) for u in rec.get("units") or []]
     done = units[:units.index(m.group(1))] if m.group(1) in units else []
-    return {"id": str(rec.get("id") or ""), "ok": False, "stopped": stopped, "reason": reason,
-            "restarted": [_short_unit(u) for u in done], "line": f"last deploy stopped at {stopped}: {reason}"}
+    out = {"id": str(rec.get("id") or ""), "ok": False, "stopped": stopped, "reason": reason,
+           "restarted": [_short_unit(u) for u in done], "line": f"last deploy stopped at {stopped}: {reason}"}
+    f = rec.get("failure")
+    if isinstance(f, dict) and f.get("class"):  # CC137: records from before CC137 have none
+        import prompt_run as prun
+
+        out.update({"class": str(f["class"]), "continue": prun.continue_command(str(f["class"])),
+                    "step": f"{f.get('step')} of {f.get('of')}" if f.get("step") else ""})
+    return out
 
 
 def deploy_needs_row(ld: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -1343,7 +1416,8 @@ def deploy_needs_row(ld: dict[str, Any] | None) -> dict[str, Any] | None:
     if "memory" in str(ld.get("reason") or ""):
         why += " Close idle sessions to free memory before the next window."
     return {"kind": "deploy", "ref": f"deploy {ld.get('id') or ''}".strip(), "title": "The last deploy stopped",
-            "why": why[:200], "at": "", "blocks": 0, "held_refs": [], "do": "/cc deploy-ready", "answer": "elsewhere",
+            "why": why[:200], "at": "", "blocks": 0, "held_refs": [], "do": ld.get("continue") or "/cc deploy-ready",
+            "answer": "elsewhere",
             "where": NEEDS_WHERE["deploy"], "links": [], "quick": [], "id": "deploy"}
 
 
@@ -1464,6 +1538,9 @@ def render_module_table(view: View, m: dict[str, Any]) -> str:
         if status in ("running", "stalled"):
             who = live[0]["sid8"] if live else str(p.meta.get("session_id") or (runs[0]["sid8"] if runs else ""))[:8]
             st += f" ({who})" if who else ""
+        wait = owner_waits(view).get(p.rel) if status == "stalled" else None
+        if wait:  # CC122
+            st += f" · waits on owner ({wait['ask_id'] or wait['kind']})"
         st += progress_tail(p).replace("  ", " ")
         commit = commit_cell(p)
         cells = [p.order or "", f"`{p.name}`", st, meta_str(p, "needs_owner"), f"`{commit}`" if commit else "",
@@ -1503,7 +1580,8 @@ def render_board(view: View) -> str:
         pct = int(round(100 * m["finished"] / m["total"])) if m["total"] else 0
         cells_bar = "█" * (pct // 20) + "░" * (5 - pct // 20)  # CC39: not the imported ``bar``
         running = ", ".join(f"{r['sid8']} {p.id or p.name}" if r else (p.id or p.name) for p, r in m["running"])
-        stalled = ", ".join(f"⚠ {p.id or p.name}" for p in m["stalled"])
+        stalled = ", ".join([f"⚠ {p.id or p.name}" for p in m["stalled"]]
+                            + [f"⏳ {p.id or p.name}" for p, _w in m["waiting"]])  # CC122: waits on the owner
         blocked = ", ".join(p.id or p.name for p in m["blocked"])
         cells = [name, f"{m['finished']}/{m['total']}", f"{cells_bar} {pct}%", " · ".join(x for x in (running, stalled) if x),
                  str(m["counts"].get("pending", 0)) + (f" (next {m['next'].id})" if m["next"] and m["next"].id else ""), blocked]
@@ -1761,6 +1839,10 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     proof_fields = proof_cmd_fields(view, p, args)
     if proof_fields is None:
         return 2
+    sweep_fields = sweep_cursor_fields(p, args)
+    if sweep_fields is None:
+        return 2
+    proof_fields.update(sweep_fields)
     if args.dry_run:
         if carry is not None:
             print(f"--carry would write {carry_rel(view, p)} (blocked, needs_owner: {carry}) with its own issue")
@@ -1782,6 +1864,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     notes = notes_value(view, p, args)
     old_notes = str(p.meta.get("notes") or "")
     expect = {"status": (p.meta.get("status"),)} if getattr(args, "expect_status", None) else None
+    if "cursor" in sweep_fields:  # CC129: two --cursor writes at once must not lose one (the second is refused)
+        expect = {**(expect or {}), "cursor": (p.meta.get("cursor"),)}
     replace = getattr(args, "replace_notes", None)
     with signals_held():  # CC35 Do 2: a kill waits until the file and its commit are written
         todo = carry_todo(view, p, carry, args.proof) if carry is not None else None  # CC46 Do 5: before the parent
@@ -1942,6 +2026,41 @@ def proof_cmd_fields(view: View, p: pc.Prompt, args: argparse.Namespace) -> dict
         print(f"{ref_of(p)}: {e}; nothing written", file=sys.stderr)
         return None
     return {k: str(v).strip() for k, v in (("proof_cmd", cmd), ("proof_account", acct)) if v is not None}
+
+
+SWEEP_KINDS = ("proof-sweep", "land-sweep")
+
+
+def sweep_cursor_fields(p: pc.Prompt, args: argparse.Namespace) -> dict[str, Any] | None:
+    """CC129: ``--cursor <ref>`` appends a ref of a sweep's ``batch:`` to its ``cursor:`` and sets ``progress:`` n/batch
+    (a legacy sweep gets its ``batch:`` written from its body); ``--proof-class <class>`` writes ``proof_class:``. The
+    fields to write ({} when neither is given), None (printed) if refused: nothing is written then."""
+    import prompt_morning as pm
+    import prompt_plan as pp
+
+    fields: dict[str, Any] = {}
+    cls = getattr(args, "proof_class", None)
+    if cls is not None:
+        if cls not in pp.PROOF_CLASSES:
+            print(f"--proof-class {cls!r}: one of {', '.join(pp.PROOF_CLASSES)}; nothing written", file=sys.stderr)
+            return None
+        fields["proof_class"] = cls
+    ref = str(getattr(args, "cursor", None) or "").strip()
+    if not ref:
+        return fields
+    if str(p.meta.get("kind") or "") not in SWEEP_KINDS:
+        print(f"--cursor moves a sweep's cursor; {ref_of(p)} is no sweep; nothing written", file=sys.stderr)
+        return None
+    batch = pm.batch_of(p)
+    if ref not in batch:
+        print(f"{ref} is not in {ref_of(p)}'s batch ({', '.join(batch) or 'empty'}); nothing written", file=sys.stderr)
+        return None
+    cursor = pm.cursor_of(p)
+    cursor = cursor if ref in cursor else [*cursor, ref]
+    fields.update({"cursor": cursor, "batch": batch})
+    if getattr(args, "progress", None) is None:
+        args.progress = f"{len(cursor)}/{len(batch)}"
+    return fields
 
 
 def run_owed(view: View, p: pc.Prompt, journal: dict[str, Any]) -> int:
@@ -2570,6 +2689,92 @@ def cmd_where(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+_watch_sleep = time.sleep  # CC138: ``watch --follow``'s poll wait (tests swap it)
+
+
+def watch_feed(view: View, target: str) -> tuple[Path, dict[str, Any]]:
+    """CC138: the feed file ``target`` names and its doc: a session id prefix (4+ chars) of exactly one feed, else a
+    prompt (``find_prompt``) whose holder has a feed. Raises LookupError with one plain line."""
+    d = session_feed.feed_dir()
+    if re.fullmatch(r"[\w-]{4,}", target):
+        hits = sorted(p for p in d.glob("*.json") if p.stem.startswith(target[:8]))
+        if len(hits) > 1:
+            raise LookupError(f"{target!r} is ambiguous: " + ", ".join(p.stem for p in hits))
+        if hits:
+            doc = session_feed.read(hits[0].stem)
+            if doc is None:
+                raise LookupError(f"the feed of session {hits[0].stem} is unreadable")
+            return hits[0], doc
+    try:
+        p = find_prompt(view, target)
+    except LookupError as e:
+        raise LookupError(f"no session feed or prompt matches {target!r}") from e
+    holder = str(p.meta.get("session_id") or "")
+    if not holder:
+        raise LookupError(f"no session holds {ref_of(p)}")
+    doc = session_feed.read(holder[:8])
+    if doc is None:
+        raise LookupError(f"session {holder[:8]} (holds {ref_of(p)}) has no feed yet")
+    return d / f"{holder[:8]}.json", doc
+
+
+def watch_lines(doc: dict[str, Any], sid8: str) -> list[str]:
+    """CC138: the feed as plain lines: header, ``now``, ``waits`` (recomputed from the tracker), one block per step."""
+    import session_tracker
+
+    ref, sid = str(doc.get("ref") or ""), str(doc.get("sid") or "")
+    waits = str(doc.get("waits") or "")
+    try:
+        s = session_tracker.load_session(sid) if sid else None
+        if s:
+            waits = session_feed.waits_of(s, ref)
+    except Exception:  # noqa: BLE001 - the stored value stands
+        pass
+    model = f"{doc.get('model') or '?'}/{doc.get('effort') or '?'}"
+    lines = [f"{sid8}  {ref or '-'}  {model}  {doc.get('tty') or 'no tty'}  {doc.get('worktree') or '-'}  "
+             f"written {doc.get('written_at') or '?'}", f"now: {doc.get('now') or '-'}", f"waits: {waits or '-'}"]
+    for step in doc.get("steps") or []:
+        try:
+            at = datetime.fromisoformat(str(step.get("at")).replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+        except (TypeError, ValueError):
+            at = "--:--:--"
+        head = f"{at}  {str(step.get('kind') or '?'):<5} "
+        text = str(step.get("text") or "").splitlines() or [""]
+        if step.get("result"):
+            text[-1] += f"  → {step['result']}"
+        lines += [head + text[0], *(" " * len(head) + t for t in text[1:])]
+    return [session_feed.scrub(ln) for ln in lines]
+
+
+def cmd_watch(view: View, args: argparse.Namespace) -> int:
+    """CC138: print a session's feed (its own PostToolUse/Stop hooks write it); ``--follow`` reprints on change.
+    Read-only: nothing is written, nothing is sent to the session."""
+    try:
+        path, doc = watch_feed(view, args.target.strip())
+    except LookupError as e:
+        print(str(e).splitlines()[0], file=sys.stderr)
+        return 2
+    print("\n".join(watch_lines(doc, path.stem)), flush=True)
+    if not args.follow:
+        return 0
+    seen = None
+    with contextlib.suppress(OSError):
+        seen = path.stat().st_mtime
+    try:
+        while True:
+            _watch_sleep(1)
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime != seen:
+                seen = mtime
+                doc = session_feed.read(path.stem) or doc
+                print("\n" + "\n".join(watch_lines(doc, path.stem)), flush=True)
+    except KeyboardInterrupt:
+        return 0
+
+
 def session_prompts(view: View, sid: str | None) -> list[pc.Prompt]:
     """The open prompts ``sid`` (or a prefix of it) holds."""
     return [q for q in view.prompts if sid and str(q.meta.get("session_id") or "").startswith(sid)
@@ -2752,7 +2957,8 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
     import prompt_plan as pp
 
     prompts = [p for p in view.prompts if not module or p.module == module]
-    out = []
+    out: list[str] = []
+    hand_old: list[str] = []
     for p in prompts:
         raw = str(p.meta.get("status") or "pending")
         if raw in ("on-main", "deployed", "done") and not (pc.commits_of(p.meta) or p.meta.get("commit")):
@@ -2776,9 +2982,23 @@ def audit_findings(view: View, module: str | None = None) -> list[str]:
         if ask and p.status not in pc.CLOSED and ask_kind(ask) in ("dependency", "proof"):
             out.append(f"{pi.label(p)}: needs_owner \"{fit(ask, 70)}\" is a {ask_kind(ask)}, not an owner ask; "
                        "move it to notes")
-        if raw == "deployed" and not pp.proof_row(p)["proof"]:
-            out.append(f"{pi.label(p)}: deployed with no proof (no `proof:` line, no live bullet under Done when), "
+        row = pp.proof_row(p) if raw in ("on-main", "deployed") else None
+        if row is not None and not row["proof"]:  # CC128: on-main too
+            out.append(f"{pi.label(p)}: {raw} with no proof (no `proof:` line, no live bullet under Done when), "
                        "so `proofs` can't say how to close it")
+        key = meta_str(p, "proof_class").strip()
+        if key and p.status not in pc.CLOSED and key not in pp.PROOF_CLASSES:
+            out.append(f"{pi.label(p)}: proof_class \"{key}\" is not one of {', '.join(pp.PROOF_CLASSES)} ({p.rel})")
+        elif key == "free-cmd" and p.status not in pc.CLOSED and not meta_str(p, "proof_cmd").strip():
+            out.append(f"{pi.label(p)}: proof_class free-cmd with no proof_cmd: name the probe "
+                       f"(`set {p.module}/{p.id or p.name} {raw} --proof-cmd '<probe>'`) or make it free-hand")
+        deployed_at = pc._parse_iso(p.meta.get("deployed")) if raw == "deployed" else None
+        if (row and row["class"] == "free-hand" and row["rank"] != "proved" and deployed_at
+                and view.now - deployed_at > 7 * 86400):
+            hand_old.append(f"{p.module}/{p.id or p.name}")
+    if hand_old:  # CC128 (d): one line, every ref
+        out.append(f"{len(hand_old)} free-hand proofs deployed more than 7 days ago (a person must do each; give it a "
+                   f"proof_cmd or do it): {', '.join(hand_old)}")
     out += filed_findings(view, prompts)
     history = pd.history_for(view.spec)
     for p in prompts:
@@ -3783,6 +4003,37 @@ def cmd_asks(view: View, args: argparse.Namespace) -> int:
     """CC59: the asks background sessions recorded, oldest first (``--open``: the unanswered ones)."""
     import prompt_asks as pa
 
+    if args.close_finished:  # CC123: the owner's one action; the tick does the same every run
+        import prompt_conduct as pcd
+
+        lines = pcd.close_stale(pa.load(), {ref_of(p): p.status for p in view.prompts}, args.dry_run, view.now)
+        print(f"{'Would close' if args.dry_run else 'Closed'} {len(lines)} card(s) on finished prompts"
+              + (" (dry run: nothing changed)" if args.dry_run else ""))
+        print("\n".join(f"  {x}" for x in lines) if lines else "  none")
+        import shutil
+
+        c = pcd.config(view.spec)  # CC124: then the sessions on those prompts
+        c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+        agents, why = read_agents(c)
+        if agents is None:
+            print(f"Sessions to stop: {why}")
+            return 0
+
+        def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+            try:
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                                   env={**os.environ, **env})
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return 1, type(e).__name__
+            return r.returncode, (r.stdout + r.stderr)
+
+        lines = pcd.stop_finished(pcd.finished_jobs(agents, job_prompts(view), pa.load(), own_sid()), run,
+                                  c["claude_bin"], args.dry_run, lambda sid, pid: stop_refusal_for(view, sid, pid),
+                                  {a["sessionId"]: a.get("pid") for a in agents if a.get("sessionId")})
+        print(f"Sessions to stop ({len(lines)}) (dry run: nothing changed)" if args.dry_run
+              else f"Stopped {sum(x.startswith('stopped ') for x in lines)} session(s) on finished prompts")
+        print("\n".join(f"  {x}" for x in lines) if lines else "  none")
+        return 0
     rows = pa.open_asks() if args.open else pa.load()
     if args.json:
         print(json.dumps({"now": _iso(view.now), "asks": rows}, indent=1, default=str))
@@ -3835,6 +4086,30 @@ def set_auto_start(on: bool) -> Path:
     """CC84 ``conduct auto-start on|off`` and the desk's ``auto_start`` press: write ``prompts.conduct.auto_start``, the
     only key it changes (Pause all is ``enabled``)."""
     return _set_conduct_key("auto_start", lambda _: on)[0]
+
+
+def set_auto_approve_hold(reason: str, on: bool) -> Path:
+    """CC142 ``conduct auto-approve hold <reason> on|off``: write ``prompts.conduct.auto_approve_holds.<reason>``, the
+    only value it changes; ValueError (nothing written) for a reason outside ``prompt_conduct.HOLDS``."""
+    import prompt_conduct as pcd
+
+    if reason not in pcd.HOLDS:
+        raise ValueError(f"no auto-approve hold {reason!r}")
+    return _set_conduct_key("auto_approve_holds",
+                            lambda cur: {**(cur if isinstance(cur, dict) else {}), reason: bool(on)})[0]
+
+
+def set_conduct_setting(key: str, value: bool) -> Path:
+    """CC142: the desk's ``setting`` press: one key of ``prompt_desk.SETTING_KEYS`` through its own setter; ValueError
+    (nothing written) for any other key."""
+    import prompt_desk as pdesk
+
+    if key not in pdesk.SETTING_KEYS:
+        raise ValueError(f"setting {key!r} is not allowed")
+    if key.startswith("auto_approve_holds."):
+        return set_auto_approve_hold(key.split(".", 1)[1], value)
+    return {"auto_start": set_auto_start, "auto_approve_plans": set_auto_approve_plans,
+            "enabled": set_conduct_enabled}[key](bool(value))
 
 
 def set_conduct_only(edit: Callable[[list[str]], list[str]]) -> list[str]:
@@ -3939,14 +4214,8 @@ def open_needs(p: pc.Prompt) -> str:
     return "" if ANSWERED.match(ask) else ask
 
 
-def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read."""
-    import glob
-
-    import prompt_asks as pa
-    import prompt_conduct as pcd
-    import slots
-
+def read_agents(c: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """``claude agents --json --all``, or (None, why) when it cannot be read."""
     try:
         r = subprocess.run([c["claude_bin"], "agents", "--json", "--all"], capture_output=True, text=True,
                            timeout=60, cwd=c["cwd"])
@@ -3955,11 +4224,42 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
         return None, f"`claude agents --json` failed: {type(e).__name__}"
     if not isinstance(agents, list):
         return None, f"`claude agents --json` failed (exit {r.returncode}): {r.stderr.strip()[:200]}"
-    try:
-        umap = view.unit_map()
-    except (OSError, ValueError):
-        umap = None
-    cands = conduct_candidates(view, umap)
+    return agents, None
+
+
+def job_prompts(view: View) -> list[dict[str, Any]]:
+    """CC124: each prompt's ref, status, session ids (``previous_sessions`` + ``session_id``) and file name, for
+    ``prompt_conduct.finished_jobs``."""
+    out = []
+    for p in view.prompts:
+        prev = p.meta.get("previous_sessions")
+        out.append({"ref": ref_of(p), "status": p.status,
+                    "sids": [str(x) for x in [*(prev if isinstance(prev, list) else []), p.meta.get("session_id")]
+                             if x],
+                    "file": os.path.basename(p.rel)})
+    return out
+
+
+def conduct_inputs(view: View, c: dict[str, Any],
+                   candidates: bool = True) -> tuple[dict[str, Any] | None, str | None]:
+    """What a tick decides from (``prompt_conduct.decide``), or (None, why) when ``claude agents`` cannot be read.
+    CC140: ``candidates=False`` (the fast lane, which launches nothing) skips the ``cc next`` order: ~15 s live."""
+    import glob
+
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import slots
+
+    agents, why = read_agents(c)
+    if agents is None:
+        return None, why
+    cands: list[dict[str, Any]] = []
+    if candidates:
+        try:
+            umap = view.unit_map()
+        except (OSError, ValueError):
+            umap = None
+        cands = conduct_candidates(view, umap)
     mem_gb, pace = tick_gauges(view)
     state = pcd.load_state()
     plans = Path(os.path.expanduser(c["plans_dir"]))
@@ -3973,14 +4273,49 @@ def conduct_inputs(view: View, c: dict[str, Any]) -> tuple[dict[str, Any] | None
                     plan_files[sid] = hits[-1]
     tree = pcd.proc_tree()
     hand = [a for a in agents if a.get("pid") and a.get("kind") == "interactive"]
+    facts: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def stall_facts(ref: str, sid: str | None) -> dict[str, Any]:
+        """CC131: read only for a session that may be stalled (decide asks), once per tick; the prompt's worktree
+        names the last commit."""
+        key = (ref, str(sid or ""))
+        if key not in facts:
+            f = pcd.stall_facts(sid, view.now)
+            try:
+                f.update(stall_commit(view, ref, facts))
+            except Exception:  # noqa: BLE001 - a commit line is a nicety; the facts stand without it
+                pass
+            facts[key] = f
+        return facts[key]
+
     return {"now": view.now, "cfg": c, "agents": agents, "asks": pa.load(),
             "status": {ref_of(p): p.status for p in view.prompts},
             "holder": {ref_of(p): str(p.meta.get("session_id") or "") for p in view.prompts if p.meta.get("session_id")},
             "live": set(view.live), "candidates": cands, "guard": slots.guard_reason(), "pace": pace,
             "plan_files": plan_files, "mem_gb": mem_gb,
             "idle_procs": pcd.idle_procs(state, agents, tree),  # CC97
+            "stall_facts": stall_facts,  # CC131
             "hand_mb": (len(hand), sum(pcd.tree_mb(int(a["pid"]), tree) for a in hand)),  # reported, never closed
             "own_sid": os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID")}, None
+
+
+def stall_commit(view: View, ref: str, memo: dict[Any, Any]) -> dict[str, str]:
+    """CC131: ``{commit, branch, worktree}`` of the prompt's worktree (``prompt_conduct._worktree_for`` over the app's
+    and the hooks repo's worktrees, listed once per tick in ``memo``), {} when none is found."""
+    import prompt_conduct as pcd
+
+    if ("worktrees",) not in memo:
+        repo = Path(os.path.expanduser(str(view.spec["repo"])))
+        memo[("worktrees",)] = [*git_worktrees(repo), *git_worktrees(pcd.REPO)]
+    p = find_prompt(view, ref)
+    wt = pcd._worktree_for({"ref": ref_of(p), "text": " ".join([meta_str(p, "notes"), meta_str(p, "progress")])},
+                           memo[("worktrees",)])
+    if not wt:
+        return {}
+    r = subprocess.run(["git", "-C", str(wt["path"]), "log", "-1", "--format=%h %s"], capture_output=True, text=True,
+                       timeout=20)
+    line = r.stdout.strip()[:100] if r.returncode == 0 else ""
+    return {"branch": str(wt.get("branch") or ""), "worktree": str(wt["path"]), **({"commit": line} if line else {})}
 
 
 def tick_gauges(view: View) -> tuple[float | None, float | None]:
@@ -4427,6 +4762,284 @@ def adopt_unqueue(ref: str) -> bool:
     return True
 
 
+def desk_fns(view: View, c: dict[str, Any], inp: dict[str, Any]) -> dict[str, Callable[..., Any]]:
+    """CC140: the callbacks a tick gives the page sync and ``prompt_desk.take_in``, shared with ``conduct
+    --presses-only``. ``c`` and ``inp`` are the tick's own dicts: a press changes them for the rest of the run."""
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import prompt_sync as ps
+
+    def pause_off() -> None:
+        set_conduct_enabled(False)
+        c["enabled"] = False
+
+    def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
+        if op == "start":
+            line = unpark(view, ref) or queue_add(view, ref)
+        elif op == "adopt":  # CC70: inside this tick's lock; decide applies it below
+            line = unpark(view, ref) or adopt_queue(view, ref, c)
+        elif op == "cancel" and adopt_unqueue(_ref_or(view, ref)):
+            line = f"adopt of {ps.redact(ref)[:80]} cancelled before it started"
+        elif op in ("cancel", "remove"):
+            try:
+                line = queue_remove(view, ref, False)
+            except ValueError:
+                line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
+                       f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
+        elif op == "close":
+            line = queue_close()
+        elif op == "open":
+            line = queue_open()
+        else:
+            raise ValueError(f"unknown op {op!r}")
+        now_cfg = pcd.config(pc.prompts_cfg(load_config()))
+        c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
+        return line
+
+    def answer(i: str, t: str, k: str) -> Any:
+        return pa.answer(i, t, k, now=view.now)
+
+    def owner_answer(i: str, t: str, k: str) -> Any:  # CC123: a Retry on a finished prompt closes its card
+        return pcd.owner_answer(i, t, k, lambda r: inp["status"].get(r), view.now)
+
+    def needs_answer(ref: str, words: str) -> str:  # CC71: a decision answered on the page
+        return write_needs_answer(view, ref, words)
+
+    def auto_approve(on_: bool) -> None:  # CC77: the desk's press, for this tick too
+        set_auto_approve_plans(on_)
+        c["auto_approve_plans"] = on_
+
+    def setting(key: str, on_: bool) -> tuple[bool, str]:  # CC142: the Settings tab's press, for this tick too
+        if key == "enabled":  # Pause all's path and its way back
+            (resume_on if on_ else pause_off)()
+            return True, f"conduct: {'ON' if on_ else 'OFF'}"
+        try:
+            set_conduct_setting(key, on_)
+        except ValueError as e:
+            return False, f"setting: {e}"
+        if key.startswith("auto_approve_holds."):
+            hold = key.split(".", 1)[1]
+            c["auto_approve_holds"] = {**c["auto_approve_holds"], hold: on_}
+            words = f"auto-approve hold {hold.replace('_', ' ')}"
+        else:
+            c[key] = on_
+            words = {"auto_start": "auto start", "auto_approve_plans": "auto-approve plans"}[key]
+        return True, f"{words}: {'ON' if on_ else 'OFF'}"
+
+    def resume_on() -> None:  # CC84: the way back from pause, for this tick too
+        set_conduct_enabled(True)
+        c["enabled"] = True
+
+    def auto_start(on_: bool) -> None:  # CC84
+        set_auto_start(on_)
+        c["auto_start"] = on_
+
+    def rescan() -> None:
+        view.prompts = pc.scan(view.cfg)
+        try:
+            umap = view.unit_map()
+        except (OSError, ValueError):
+            umap = None
+        inp["candidates"] = conduct_candidates(view, umap)
+        inp["status"] = {ref_of(p): p.status for p in view.prompts}
+
+    def filed(kind: str, ref: str, into: str | None) -> tuple[bool, str]:  # CC78: what `cc accept|drop|merge` call
+        try:
+            line = (filed_merge(view, ref, str(into)) if kind == "merge" else
+                    filed_drop(view, ref) if kind == "drop" else filed_accept(view, ref))
+        except ValueError as e:
+            return False, f"{kind}: {e}"
+        rescan()
+        return True, f"{kind}: {line}"
+
+    def decision(ref: str, words: str | dict[str, str]) -> tuple[bool, str]:  # CC75: CC71's, from the page
+        try:
+            line = write_needs_answer(view, ref, words if isinstance(words, dict) else f"answered: {words}")
+        except (ValueError, LookupError) as e:
+            return False, f"decision: {e}"
+        rescan()
+        return True, f"decision: {line}"
+
+    def adopt(ref: str) -> tuple[bool, str]:  # CC75: CC70's; this tick holds the tick lock already
+        try:
+            line = adopt_queue(view, ref, c)
+        except (ValueError, LookupError) as e:
+            return False, f"adopt: {e}"
+        return True, line.splitlines()[0]
+
+    def deploy_request(text: str) -> tuple[bool, str]:  # CC75: a note only; no request row, nothing run
+        import prompt_requests as pq
+
+        return True, pq.desk_ask_line(pq.desk_ask(text, view.now))
+
+    def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
+                               env={**os.environ, **env})
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, type(e).__name__
+        return r.returncode, (r.stdout + r.stderr)
+
+    return {"pause_off": pause_off, "queue_op": queue_op, "answer": answer, "owner_answer": owner_answer,
+            "needs_answer": needs_answer, "auto_approve": auto_approve, "setting": setting, "resume_on": resume_on,
+            "auto_start": auto_start, "rescan": rescan, "filed": filed, "decision": decision, "adopt": adopt,
+            "deploy_request": deploy_request, "run": run}
+
+
+def desk_take_in(view: View, c: dict[str, Any], inp: dict[str, Any], directory: str, snap: dict[str, Any] | None,
+                 fns: dict[str, Callable[..., Any]],
+                 owner_answer: Callable[[str, str, str], Any] | None = None) -> dict[str, int]:
+    """CC72's one ``prompt_desk.take_in`` call, for the tick and ``conduct --presses-only`` (CC140): the same checks and
+    callbacks. ``owner_answer`` replaces ``fns["owner_answer"]`` (the fast lane wraps it to learn which asks it answered).
+    Raises OSError when the inbox cannot be read."""
+    import desk_bridge as bridge
+    import prompt_asks as pa
+    import prompt_desk as pdesk
+
+    def known_ref(ref: str) -> bool:
+        try:
+            find_prompt(view, ref)
+        except LookupError:
+            return False
+        return True
+
+    server_asks = {str(a["id"]) for a in pa.load()}  # CC115: an id the server has stays the server's
+    return pdesk.take_in(directory, view.now, {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
+                         owner_answer or fns["owner_answer"], fns["pause_off"], fns["queue_op"], known_ref,
+                         auto_approve=fns["auto_approve"], resume_on=fns["resume_on"], auto_start=fns["auto_start"],
+                         stop=lambda sid: desk_stop(view, c, inp["agents"], sid, fns["run"]),
+                         message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
+                         filed=fns["filed"], decision=fns["decision"], adopt=fns["adopt"],
+                         deploy_request=fns["deploy_request"], setting=fns["setting"],
+                         route=(lambda g: None if str(g.get("ask_id")) in server_asks
+                                else bridge.owner(g, snap)) if snap else None)
+
+
+PRESS_WAIT_S = 20.0  # CC140: how long the fast lane waits for a running tick's lock before it leaves the press
+PRESS_ACTIONS = ("resume", "park", "close")  # CC140: what an answered ask may do in the fast lane
+PRESS_ROUNDS = 5  # CC140: inbox passes in one run, while new presses keep landing
+
+
+def presses_resume(view: View, inp: dict[str, Any], answered: set[str],
+                   run: Callable[[list[str], dict[str, str]], tuple[int, str]]) -> tuple[list[str], list[str]]:
+    """CC140: what the tick would do now for the asks this run answered, and nothing else: ``decide`` on the whole state,
+    only its resume/park/close actions on those asks are run, and only their prompts' entries change. The cap, memory
+    floor and Pause all hold a resume as in a tick (then nothing is kept and the tick resumes it). (errors, refs)."""
+    import prompt_conduct as pcd
+
+    state = pcd.load_state()
+    out = pcd.decide(state, inp)
+    keep = [a for a in out["actions"] if a["do"] in PRESS_ACTIONS and str(a.get("ask_id")) in answered]
+    if not keep:
+        return [], []
+    after = out["state"].get("sessions") or {}
+    sessions = state.setdefault("sessions", {})
+    for ref in {a["ref"] for a in keep}:
+        if ref in after:
+            sessions[ref] = after[ref]
+        else:
+            sessions.pop(ref, None)
+    errors = pcd.apply({"actions": keep, "state": state}, run, view.now, lambda _ref, _sid: 0,
+                       lambda sid, pid: stop_refusal_for(view, sid, pid))
+    pcd.save_state(state)
+    return errors, [f"{a['do']} {a['ref']}" for a in keep]
+
+
+def presses_board(directory: str, snap: dict[str, Any] | None) -> bool:
+    """CC140: ``board.json``'s ``results`` from ``results.json`` (the page reads only the board); every other key stays
+    the tick's, ``written_at`` too. No board yet: nothing is written (the tick makes it). True when written."""
+    import desk_bridge as bridge
+    import prompt_desk as pdesk
+
+    try:
+        doc = json.loads((Path(directory) / "board.json").read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    doc["results"] = bridge.results(pdesk.load_results(directory), snap)[-pdesk.RESULTS_CAP:]
+    pdesk.write_board(directory, doc)
+    return True
+
+
+def conduct_presses(view: View, args: argparse.Namespace) -> int:
+    """CC140: ``conduct --presses-only``, the desk's fast lane (``cc-desk-presses.path`` runs it when the inbox changes).
+    Applies the inbox with the tick's own callbacks (``desk_take_in``), resumes or parks the sessions whose asks it
+    answered (``presses_resume``) and refreshes ``board.json``'s results; it launches, frees, claims and syncs nothing.
+    It holds the tick lock, waiting up to ``PRESS_WAIT_S``; when a tick keeps it, it exits 0 and the tick applies the
+    press. Exit 0 also when the desk is off, nothing waits or ``claude agents`` cannot be read (the tick tries again)."""
+    import shutil
+
+    import desk_bridge as bridge
+    import prompt_asks as pa
+    import prompt_conduct as pcd
+    import prompt_desk as pdesk
+
+    t0 = time.monotonic()
+    name = "conduct --presses-only"
+    dcfg = pdesk.config((view.spec or {}).get("conduct"))
+    inbox = Path(dcfg["dir"]) / "inbox"
+    if not dcfg["enabled"]:
+        print(f"{name}: the desk is off (prompts.conduct.desk): nothing done")
+        return 0
+    if not (inbox.is_dir() and any(inbox.glob("*.json"))):
+        print(f"{name}: no press waiting")
+        return 0
+    c = pcd.config(view.spec)
+    c["claude_bin"] = c.get("claude_bin") or os.environ.get("CC_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    with pcd.tick_lock(PRESS_WAIT_S) as mine:
+        if not mine:
+            print(f"{name}: a tick held the lock for {PRESS_WAIT_S:g} s: the press is left for the tick")
+            return 0
+        waited = time.monotonic() - t0
+        if waited >= 1:  # a tick ran meanwhile: what it changed, and the real time for applied_at
+            view = View(view.cfg, view.now + waited)
+        if not any(inbox.glob("*.json")):
+            print(f"{name}: the tick applied them first")
+            return 0
+        inp, why = conduct_inputs(view, c, candidates=False)
+        if inp is None:
+            print(f"{name}: {why}: the press is left for the tick", file=sys.stderr)
+            return 0
+        snap = bridge.load()
+        fns = desk_fns(view, c, inp)
+        answered: set[str] = set()
+
+        def owner_answer(i: str, t: str, k: str) -> Any:
+            got = fns["owner_answer"](i, t, k)
+            answered.add(str(i))
+            return got
+
+        counts = {"taken": 0, "bad": 0, "failed": 0, "left": 0}
+        start = view.now
+        for _ in range(PRESS_ROUNDS):  # a press that lands during a run gets no new trigger: take it in now
+            seen = {p.name for p in inbox.glob("*.json")}
+            view.now = start + (time.monotonic() - t0 - waited)
+            try:
+                got = desk_take_in(view, c, inp, dcfg["dir"], snap, fns, owner_answer)
+            except OSError as e:
+                print(f"{name}: inbox not read: {type(e).__name__}", file=sys.stderr)
+                return 1
+            counts = {k: (got[k] if k == "left" else counts[k] + got[k]) for k in counts}
+            if not {p.name for p in inbox.glob("*.json")} - seen:
+                break
+        errors: list[str] = []
+        done: list[str] = []
+        if answered:
+            inp["asks"], inp["cfg"] = pa.load(), c
+            errors, done = presses_resume(view, inp, answered, fns["run"])
+        if counts["taken"] or counts["bad"] or counts["failed"]:
+            try:
+                presses_board(dcfg["dir"], snap)
+            except OSError as e:
+                errors.append(f"board.json results not written: {type(e).__name__}")
+    print(f"{name}: taken {counts['taken']}, bad {counts['bad']}, failed {counts['failed']}, left {counts['left']}"
+          + (f"; {', '.join(done)}" if done else "") + f" ({time.monotonic() - t0:.1f} s)")
+    for e in errors:
+        print(f"{name}: {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
 def cmd_conduct(view: View, args: argparse.Namespace) -> int:
     """CC60: one conductor tick (``prompt_conduct``), ``--dry-run`` (every action printed, none run; the switch is
     ignored and named), or ``on|off`` (the kill switch). Cron runs it every 2 min under flock once CC61 installs it."""
@@ -4434,9 +5047,26 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
 
     import prompt_conduct as pcd
 
+    if args.presses_only:  # CC140: the desk's fast lane, alone
+        if args.switch or args.queue or args.dry_run or args.mem_floor is not None:
+            print("conduct --presses-only takes no switch, --queue, --dry-run or --mem-floor", file=sys.stderr)
+            return 2
+        return conduct_presses(view, args)
     if args.switch in ("on", "off"):
         path = set_conduct_enabled(args.switch == "on")
         print(f"conduct {args.switch.upper()}: prompts.conduct.enabled = {args.switch == 'on'} in {path}")
+        return 0
+    if args.switch == "auto-approve" and args.ref == "hold":  # CC142: one named hold
+        import prompt_conduct as pcd
+
+        more = list(getattr(args, "more", None) or [])
+        reason = more[0].replace("-", "_") if more else ""
+        if len(more) != 2 or reason not in pcd.HOLDS or more[1] not in ("on", "off"):
+            print("conduct auto-approve hold needs migration, restart-deploy or paid, then on or off", file=sys.stderr)
+            return 1
+        path = set_auto_approve_hold(reason, more[1] == "on")
+        print(f"auto-approve hold {reason} {more[1].upper()}: prompts.conduct.auto_approve_holds.{reason} = "
+              f"{more[1] == 'on'} in {path}")
         return 0
     if args.switch == "auto-approve":  # CC77
         if args.ref not in ("on", "off"):
@@ -4536,129 +5166,22 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
         sst = ps.load_state(scfg) if syncing else {}
         snap = bridge.load()  # CC115: the laptop's newest snapshot, once per tick
 
-        def pause_off() -> None:
-            set_conduct_enabled(False)
-            c["enabled"] = False
-
-        def queue_op(op: str, ref: str) -> str:  # CC64/CC66: a page press changes the queue, for this tick too
-            if op == "start":
-                line = unpark(view, ref) or queue_add(view, ref)
-            elif op == "adopt":  # CC70: inside this tick's lock; decide applies it below
-                line = unpark(view, ref) or adopt_queue(view, ref, c)
-            elif op == "cancel" and adopt_unqueue(_ref_or(view, ref)):
-                line = f"adopt of {ps.redact(ref)[:80]} cancelled before it started"
-            elif op in ("cancel", "remove"):
-                try:
-                    line = queue_remove(view, ref, False)
-                except ValueError:
-                    line = f"{ps.redact(ref)[:80]} was never queued: nothing to {op} · " \
-                           f"{queue_line(view, pcd.config(pc.prompts_cfg(load_config())).get('only'))}"
-            elif op == "close":
-                line = queue_close()
-            elif op == "open":
-                line = queue_open()
-            else:
-                raise ValueError(f"unknown op {op!r}")
-            now_cfg = pcd.config(pc.prompts_cfg(load_config()))
-            c["only"], c["owner_starts"] = now_cfg.get("only") or [], now_cfg.get("owner_starts") or []
-            return line
-
-        def answer(i: str, t: str, k: str) -> Any:
-            return pa.answer(i, t, k, now=view.now)
-
-        def needs_answer(ref: str, words: str) -> str:  # CC71: a decision answered on the page
-            return write_needs_answer(view, ref, words)
-
-        def auto_approve(on_: bool) -> None:  # CC77: the desk's press, for this tick too
-            set_auto_approve_plans(on_)
-            c["auto_approve_plans"] = on_
-
-        def resume_on() -> None:  # CC84: the way back from pause, for this tick too
-            set_conduct_enabled(True)
-            c["enabled"] = True
-
-        def auto_start(on_: bool) -> None:  # CC84
-            set_auto_start(on_)
-            c["auto_start"] = on_
-
-        def rescan() -> None:
-            view.prompts = pc.scan(view.cfg)
-            try:
-                umap = view.unit_map()
-            except (OSError, ValueError):
-                umap = None
-            inp["candidates"] = conduct_candidates(view, umap)
-            inp["status"] = {ref_of(p): p.status for p in view.prompts}
-
-        def filed(kind: str, ref: str, into: str | None) -> tuple[bool, str]:  # CC78: what `cc accept|drop|merge` call
-            try:
-                line = (filed_merge(view, ref, str(into)) if kind == "merge" else
-                        filed_drop(view, ref) if kind == "drop" else filed_accept(view, ref))
-            except ValueError as e:
-                return False, f"{kind}: {e}"
-            rescan()
-            return True, f"{kind}: {line}"
-
-        def decision(ref: str, words: str | dict[str, str]) -> tuple[bool, str]:  # CC75: CC71's, from the page
-            try:
-                line = write_needs_answer(view, ref, words if isinstance(words, dict) else f"answered: {words}")
-            except (ValueError, LookupError) as e:
-                return False, f"decision: {e}"
-            rescan()
-            return True, f"decision: {line}"
-
-        def adopt(ref: str) -> tuple[bool, str]:  # CC75: CC70's; this tick holds the tick lock already
-            try:
-                line = adopt_queue(view, ref, c)
-            except (ValueError, LookupError) as e:
-                return False, f"adopt: {e}"
-            return True, line.splitlines()[0]
-
-        def deploy_request(text: str) -> tuple[bool, str]:  # CC75: a note only; no request row, nothing run
-            import prompt_requests as pq
-
-            return True, pq.desk_ask_line(pq.desk_ask(text, view.now))
-
-        def run(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
-            try:
-                r = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=c["cwd"],
-                                   env={**os.environ, **env})
-            except (OSError, subprocess.TimeoutExpired) as e:
-                return 1, type(e).__name__
-            return r.returncode, (r.stdout + r.stderr)
-
+        fns = desk_fns(view, c, inp)
         if syncing and not args.dry_run:  # CC61 step 1: the page's answers first, so they resume in this tick
             applied = sst.get("needs_applied_at")
-            sync["msgs"] = ps.ingest(scfg, sst, view.now, answer,
-                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, pause_off,
-                                     queue_op, needs_answer)
+            sync["msgs"] = ps.ingest(scfg, sst, view.now, fns["owner_answer"],
+                                     {str(a["id"]) for a in inp["asks"] if not a.get("answer_kind")}, fns["pause_off"],
+                                     fns["queue_op"], fns["needs_answer"])
             if sync["msgs"]:
                 inp["asks"] = pa.load()
             if sst.get("needs_applied_at") != applied:  # CC71: this tick decides on, and shows, the answered prompt
-                rescan()
+                fns["rescan"]()
             inp["cfg"] = c
         dcfg = pdesk.config((view.spec or {}).get("conduct"))
         desk: dict[str, Any] = {"enabled": dcfg["enabled"], "dir": dcfg["dir"], "dry_run": bool(args.dry_run)}
         if dcfg["enabled"] and not args.dry_run:  # CC72: the desk's presses too, before decide (after the Artifact's:
-            def known_ref(ref: str) -> bool:     # an ask the Artifact answered first is "no longer open" here)
-                try:
-                    find_prompt(view, ref)
-                except LookupError:
-                    return False
-                return True
-
-            server_asks = {str(a["id"]) for a in pa.load()}  # CC115: an id the server has stays the server's
-            try:
-                desk["counts"] = pdesk.take_in(dcfg["dir"], view.now,
-                                               {str(a["id"]) for a in pa.load() if not a.get("answer_kind")},
-                                               answer, pause_off, queue_op, known_ref, auto_approve=auto_approve,
-                                               resume_on=resume_on, auto_start=auto_start,
-                                               stop=lambda sid: desk_stop(view, c, inp["agents"], sid, run),
-                                               message=lambda sid, t: desk_message(view, inp["agents"], sid, t),
-                                               filed=filed, decision=decision, adopt=adopt,
-                                               deploy_request=deploy_request,
-                                               route=(lambda g: None if str(g.get("ask_id")) in server_asks
-                                                      else bridge.owner(g, snap)) if snap else None)
+            try:                                 # an ask the Artifact answered first is "no longer open" here)
+                desk["counts"] = desk_take_in(view, c, inp, dcfg["dir"], snap, fns)
             except OSError as e:
                 desk["error"] = f"inbox not read: {type(e).__name__}"
             if (desk.get("counts") or {}).get("taken"):
@@ -4673,7 +5196,7 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             auto.update(pcd.auto_approve_pass(
                 state, inp["asks"], {ref_of(p): {"cost": meta_str(p, "cost"), "needs_owner": open_needs(p),
                                                  "title": p.title or p.name} for p in view.prompts},
-                int(scfg["text_cap"]), bool(args.dry_run), answer, _iso(view.now)))
+                int(scfg["text_cap"]), bool(args.dry_run), fns["answer"], _iso(view.now), holds=c["auto_approve_holds"]))
             if auto["approved"]:
                 inp["asks"] = pa.load()
         inp["adopt"] = adopt_inputs(view, list(state.get("adopt") or []), c)  # CC70: after this tick's presses
@@ -4684,12 +5207,25 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             def claim(ref: str, sid: str) -> int:
                 return cmd_claim(View(view.cfg, view.now), parse_args(["claim", ref, "--session", sid]))
 
-            errors = pcd.apply(out, run, view.now, claim, lambda sid, pid: stop_refusal_for(view, sid, pid))
+            errors = pcd.apply(out, fns["run"], view.now, claim, lambda sid, pid: stop_refusal_for(view, sid, pid))
             pcd.save_state(out["state"])
             try:  # CC91: a stalled card says why; after save_state, so a failure never loses a launch
                 pcd.name_causes(pa.load())
             except Exception as e:  # noqa: BLE001 - one part never stops the tick
                 errors.append(f"stalled causes not written: {type(e).__name__}")
+            try:  # CC123: the leftover cards on finished prompts that no entry closed (after apply: those are answered)
+                out.setdefault("closed", []).extend(pcd.close_stale(pa.load(), inp["status"], False, view.now))
+            except Exception as e:  # noqa: BLE001 - one part never stops the tick
+                errors.append(f"finished cards not closed: {type(e).__name__}")
+            try:  # CC124: the listed sessions on finished prompts (not the ones this tick's actions stopped already)
+                acted = {a.get("sid") for a in out["actions"] if a.get("sid")}
+                rows = [a for a in inp["agents"] if a.get("sessionId") not in acted]
+                out["stopped"] = pcd.stop_finished(
+                    pcd.finished_jobs(rows, job_prompts(view), pa.load(), inp["own_sid"]), fns["run"], c["claude_bin"],
+                    False, lambda sid, pid: stop_refusal_for(view, sid, pid),
+                    {a["sessionId"]: a.get("pid") for a in rows if a.get("sessionId")})
+            except Exception as e:  # noqa: BLE001 - one part never stops the tick
+                errors.append(f"finished sessions not stopped: {type(e).__name__}")
         live, bg = hand_live(view), background_work(view)  # CC69: one ps each, shared by the cards and Working now
         hand = hand_board(view, scfg, out["state"], live, bg)  # CC63: built whether the sync is on or not
         writing = dcfg["enabled"] and not args.dry_run
@@ -4719,7 +5255,9 @@ def cmd_conduct(view: View, args: argparse.Namespace) -> int:
             try:
                 pdesk.write_board(dcfg["dir"], pdesk.doc(
                     view.now, built[0], extras, bridge.results(pdesk.load_results(dcfg["dir"]), snap),
-                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"]), sessions, **blocks))
+                    pdesk.conductor(built[0], bool(c["auto_start"]), out["stops"],
+                                    pdesk.settings_block(c, pcd.holds_24h(out["state"], view.now))),
+                    sessions, **blocks))
                 desk["written_at"] = view.now
             except OSError as e:
                 errors.append(f"desk: board.json not written: {type(e).__name__}")
@@ -5246,12 +5784,14 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
                       live: dict[str, dict[str, Any]], holders: dict[str, tuple[str, str]], now: float,
                       refs: dict[str, tuple[str, str]], stages: dict[str, tuple[str, str]],
                       background: dict[str, str], *, agents: list[dict[str, Any]], asks: list[dict[str, Any]],
-                      titles: dict[str, str], activity: dict[str, dict[str, str]], mem: dict[str, int]
-                      ) -> dict[str, Any]:
+                      titles: dict[str, str], activity: dict[str, dict[str, str]], mem: dict[str, int],
+                      build_effort: str = "medium") -> dict[str, Any]:
     """CC87: ``board.json``'s ``sessions``: ``{counts, rows}``, one row per session that ``claude agents --json`` lists
     (``listed_agents``) or the conductor holds, process or not. Takes ``working_rows``' inputs, the tick's agents and
     asks, ``activity`` ({sid: ``prompt_sync.tail_activity``}) and ``mem`` ({sid: MB}). The tracker record wins; the
-    transcript fills what it lacks (a conductor session has none). Groups: ``session_group``."""
+    transcript fills what it lacks (a conductor session has none). Groups: ``session_group``. CC133: each row has the
+    transcript's last ``model`` and ``effort``; a conductor build at another effort than ``build_effort`` has
+    ``effort_off`` and the mark at the end of ``why``."""
     import prompt_conduct as pcd
     import prompt_sync as ps
 
@@ -5271,6 +5811,7 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
         sid = str(a["sessionId"])
         found.setdefault(sid, (retired.get(sid, ""), None, a))
     open_asks = [a for a in asks if not a.get("answer_kind")]
+    watch = session_feed.feed_dir()  # CC138: ``watch`` = this session has a feed (``cc watch``)
     rows = []
     for sid, (ref, e, agent) in [*found.items(), *unborn]:
         t, act = trackers.get(sid, {}), activity.get(sid, {})
@@ -5281,11 +5822,14 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
             ref, title = holders.get(sid) or ps.session_ref(t, refs, None)
         mine = [a for a in open_asks if (sid and a.get("session_id") == sid) or (e and a.get("prompt") == ref)]
         group, why = session_group(e, agent, t, mine[-1] if mine else None, background.get(sid, ""), now)
+        effort = str(act.get("effort") or "")
+        mark = cc_render.effort_mark(str((e or {}).get("stage") or ""), effort, build_effort) if e else ""
         started = (agent or {}).get("startedAt")
         rows.append({
             "sid": sid[:8], "sid_full": sid, "origin": origin, "ref": ref,
             "title": title or ps.redact(" ".join(str(t.get("task") or name).split()))[:120],
-            "group": group, "why": why, "stage": str((e or {}).get("stage") or stages.get(ref, ("", ""))[0]),
+            "group": group, "why": f"{why} {mark}" if mark else why,
+            "stage": str((e or {}).get("stage") or stages.get(ref, ("", ""))[0]),
             "tty": (live.get(sid) or {}).get("tty") or None, "process": bool((agent or {}).get("pid")),
             "mem_mb": mem.get(sid),
             "started": _iso(started / 1000) if isinstance(started, (int, float)) else str(t.get("started") or ""),
@@ -5294,7 +5838,9 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
             "last_text": ps.redact(act.get("last_text") or "")[-SESSION_TEXT_CAP:],  # redacted first: no half secret
             "cwd": str(t.get("worktree") or act.get("cwd") or (agent or {}).get("cwd") or ""),
             "branch": str(t.get("branch") or act.get("branch") or ""),
-            "last_commit": ps.redact(t.get("last_commit") or "")[:160]})
+            "last_commit": ps.redact(t.get("last_commit") or "")[:160],
+            "watch": (watch / f"{sid[:8]}.json").is_file() if sid else False,
+            "model": str(act.get("model") or ""), "effort": effort, "effort_off": bool(mark)})
     rows.sort(key=lambda r: (SESSION_GROUPS.index(r["group"]), r["ref"], r["sid_full"]))
     counts = {g: sum(r["group"] == g for r in rows) for g in SESSION_GROUPS}
     return {"counts": {**counts, "total": len(rows)}, "rows": rows}
@@ -5305,6 +5851,7 @@ def sessions_block(view: View, agents: list[dict[str, Any]], state: dict[str, An
     """CC87: ``desk_session_rows`` with this tick's inputs read: the asks (this tick's own too), the end of each row's
     transcript and each live process's resident memory."""
     import prompt_asks as pa
+    import prompt_conduct as pcd
     import prompt_quote as pqt
     import prompt_sync as ps
 
@@ -5328,7 +5875,8 @@ def sessions_block(view: View, agents: list[dict[str, Any]], state: dict[str, An
         sessions, view.sessions, live, holders, view.now, refs,
         {r: (str(p.status or ""), str(p.meta.get("updated") or "")) for r, p in by_ref.items()}, background,
         agents=[a for a in agents if a in listed or a.get("name") in names or a.get("sessionId") in sids],
-        asks=pa.load(), titles={r: ps.redact(p.title or p.name) for r, p in by_ref.items()}, activity=activity, mem=mem)
+        asks=pa.load(), titles={r: ps.redact(p.title or p.name) for r, p in by_ref.items()}, activity=activity, mem=mem,
+        build_effort=str(pcd.config(view.spec).get("build_effort") or ""))  # CC133
 
 
 def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
@@ -5407,7 +5955,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
     today = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
     item = lambda r, **kw: {"ref": r, "title": titles.get(r, ""), **kw}  # noqa: E731
     calm = lambda t: calm_words(ps.redact(t))  # noqa: E731
-    blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in by_ref.items() if p.status == "blocked"]
+    blocked = [item(r, why=ps.redact(owner_ask(p))[:160]) for r, p in sorted(by_ref.items()) if p.status == "blocked"]
     done = [item(r, status=p.status) for r, p in by_ref.items() if p.status in ("on-main", "deployed", "done")
             and str(p.meta.get("updated") or "").startswith(today)]
     refs, holders = prompt_holders(view)
@@ -5435,7 +5983,7 @@ def sync_board(view: View, c: dict[str, Any], scfg: dict[str, Any], sst: dict[st
         **working_board(working),
         "next": [item(r["ref"], why="starts now" if r["verdict"] == "start" else calm(r["why"]))
                  for r in out["next"][:5]],
-        "blocked": blocked[:10], "blocked_total": len(blocked),
+        "blocked": blocked, "blocked_total": len(blocked),  # CC145: every blocked row, in ref order
         "done_today": done[:15], "done_total": len(done),
         "stops": [calm(x) for x in out["stops"]],
         "pause_applied_at": sst.get("pause_applied_at"),
@@ -5660,8 +6208,14 @@ def conduct_report(view: View, c: dict[str, Any], inp: dict[str, Any], out: dict
         lines += [f"  {r['verdict']:<6} {r['ref']:<14} {r['why']}" for r in out["adopt"]]
     if out["stops"]:
         lines += ["", "No new starts: " + "; ".join(out["stops"])]
+    if out.get("recovered"):  # CC131: one line per stalled build resumed once, when its copy is claimed
+        lines += ["", f"Recovered ({len(out['recovered'])})"] + [f"  {x}" for x in out["recovered"]]
     if out.get("freed"):  # CC97: what each stop and free gave back
         lines += ["", f"Freed ({len(out['freed'])})"] + [f"  {x}" for x in out["freed"]]
+    if out.get("closed"):  # CC123: one line per card closed on a finished prompt
+        lines += ["", f"Closed cards ({len(out['closed'])})"] + [f"  {x}" for x in out["closed"]]
+    if out.get("stopped"):  # CC124: one line per session on a finished prompt
+        lines += ["", f"Stopped on finished prompts ({len(out['stopped'])})"] + [f"  {x}" for x in out["stopped"]]
     if mem is not None and mem < float(c["mem_floor_gb"]) and inp.get("hand_mb"):
         n, mb = inp["hand_mb"]
         lines += ["", f"Open terminals: {n} · ~{mb / 1024:.1f} GB (never closed by the conductor)"]
@@ -5738,7 +6292,7 @@ def _plan_inputs(view: View, args: argparse.Namespace) -> tuple[list[pc.Prompt],
 
 def _proof_line(r: dict[str, Any]) -> str:
     what = r["proof"] or "(no proof: line and no live bullet under Done when)"
-    return f"  {fit(r['module'] + ' ' + (r['id'] or r['name']), 22):<23}{r['rank']:<8}{fit(what, 110)}" + (
+    return f"  {fit(r['module'] + ' ' + (r['id'] or r['name']), 22):<23}{r['rank']:<8}{r.get('class', ''):<10}{fit(what, 110)}" + (
         f"  · cost: {r['cost']}" if r["cost"] else "") + ("  · auto: proof_cmd runs at deploy" if r.get("auto") else "")
 
 
@@ -5935,6 +6489,33 @@ def _close_window_cmd(view: View, args: argparse.Namespace) -> int:
     return 0
 
 
+_floor_sleep = time.sleep  # CC144: the floor wait's sleep (tests fake it)
+
+
+def _floor_waiter(pr: Any, floor: int, every: float, wait_for: float, first: str) -> Callable[[dict[str, Any]], str | None]:
+    """CC144: ``before_step`` while a sandbox holds its lock. The first step was read just before the run (no second
+    read); a later step below the floor is read again every ``every`` s for up to ``wait_for`` s and goes on at the first
+    read at or above it. Still low: the reason (its start is what ``failure_class`` and ``_MEM_FLOOR`` read)."""
+    def check(st: dict[str, Any]) -> str | None:
+        if st["unit"] == first:
+            return None
+        c = pr.memory(floor)
+        if c["ok"]:
+            return None
+        reason = f"memory below the floor before {st['unit']}: {c['detail']}"
+        n = int(wait_for // every) if every > 0 and wait_for > 0 else 0
+        for i in range(1, n + 1):
+            print(f"{reason}; waiting {every:g} s ({i} of {n})")
+            _floor_sleep(every)
+            c = pr.memory(floor)
+            if c["ok"]:
+                print(f"memory back above the floor before {st['unit']}: {c['detail']}")
+                return None
+            reason = f"memory below the floor before {st['unit']}: {c['detail']}"
+        return reason + (f" (waited {wait_for / 60:g} min)" if n else "")
+    return check
+
+
 def _take_lock(path: str) -> Any:
     """CC36 Do 3: the sandbox lock, taken if free (never waited on): the open file holding it, or None."""
     try:
@@ -5998,7 +6579,8 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
                   + (", ".join(n for _, n in _live_others(view)) or "nobody (no other live session)"))
             if sbx:
                 print(f"would take the sandbox lock {sbx} if free (now {sbx_now}); if held, restart anyway with the "
-                      "memory floor checked before each step")
+                      "memory floor checked before each step (low before the first: nothing restarts; low before a "
+                      "later one: waited on)")
         if todo:
             print(f"\nwould stop first: {len(todo)} migrations to apply by hand ({', '.join(m['file'] for m in todo)})")
         if not ok:
@@ -6007,6 +6589,10 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     if not ok:
         _drop_window(held_window, prior)
         print("\nNothing restarted. Rerun when every check is OK.")
+        bad = [c for c in checks if not c["ok"]]
+        cls = "memory" if bad and all(c["name"] == "memory" for c in bad) else "not-ready"  # CC144: the window retries it
+        _say_failed({"class": cls, "reason": " ".join(str(waits[0] if waits else "a check WAITs").split())[:160],
+                     "live": [], "not_live": list(plan["units"])})
         return 1
     if todo:
         _drop_window(held_window, prior)
@@ -6014,6 +6600,9 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         lines += [f"  {m['file']}  ({m['module']} {m['id']}, {m['sha']})" for m in todo]
         lines += ["", f"Then rerun: {rerun}" + (f" --only {args.only}" if args.only else "")]
         print("\n".join(lines))
+        _say_failed({"class": "migrations", "reason": (f"{len(todo)} migration{'s' if len(todo) != 1 else ''} to "
+                     f"apply by hand: " + ", ".join(m["file"] for m in todo))[:160],
+                     "live": [], "not_live": list(plan["units"])})
         return 3
     if not plan["steps"]:
         print("\nnothing to restart: every needed unit already runs these commits")
@@ -6026,13 +6615,21 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         print(f"\nsandbox lock taken ({sbx}): no new sandbox starts during this restart")
     elif sbx:
         who = sbx_now if sbx_now.startswith("held by") else "held by another process"
-        print(f"\nsandbox lock {who}: restarting anyway; memory floor checked before each step")
+        print(f"\nsandbox lock {who}: restarting anyway; memory floor checked before each step (before the first; "
+              "waited on before a later one)")
         floor = int(opt.get("min_available_mb") or 0)
-
-        def floor_check(st: dict[str, Any]) -> str | None:
-            c = pr.memory(floor)
-            return None if c["ok"] else f"memory below the floor before {st['unit']}: {c['detail']}"
-        before = floor_check if floor else None
+        first = plan["steps"][0]["unit"]
+        c = pr.memory(floor) if floor else {"ok": True}
+        if not c["ok"]:  # CC144: low before step 1 restarts nothing; no window opened, no record, nobody told
+            reason = f"memory below the floor before {first}: {c['detail']}"
+            print(f"\nNothing restarted: {reason}")
+            _drop_window(held_window, prior)
+            _say_failed({"class": "memory", "reason": " ".join(reason.split())[:160], "live": [],
+                         "not_live": list(plan["units"])})
+            return 1
+        if floor:
+            before = _floor_waiter(pr, floor, float(opt.get("floor_wait_every_s") or 0),
+                                   float(opt.get("floor_wait_for_s") or 0), first)
     window = open_window(view, owner_ok, plan["units"], window_minutes(plan))  # rewrites the held one and tells all
     code = 1
     try:
@@ -6045,6 +6642,11 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
         if code:
             print(f"\nThen: fix it, `{me} deploy-plan`, and rerun `{rerun}` (it runs only the steps not yet live; the "
                   f"window stays open), or `{me} deploy-run --close-window` to give up.")
+            _say_failed((rec or {}).get("failure") or {
+                "class": "locked" if rec is None else "other",
+                "reason": "the deploy lock is held or unusable: nothing restarted" if rec is None
+                else " ".join(str(rec.get("result") or "no result").split())[:160],
+                "live": [], "not_live": list(plan["units"])})
             return code
         code = _deploy_run_tail(view, args, umap, rec)
     finally:
@@ -6052,6 +6654,15 @@ def cmd_deploy_run(view: View, args: argparse.Namespace) -> int:
     # CC47 Do 2: after the window ends (a probe never holds main closed), only when every step came up
     run_proofs(View(view.cfg, view.now), getattr(args, "deployed_rels", []), args.no_commit, umap=umap)
     return code
+
+
+def _say_failed(failure: dict[str, Any]) -> None:
+    """CC137: one ``FAILED: {json}`` line (class, step, reason, live / not live, the continue command) for the window's
+    report line. Never the owner's quote: only plan unit names and a reason of at most 160 characters."""
+    import prompt_run as prun
+
+    f = {**failure, "continue": prun.continue_command(str(failure.get("class") or ""))}
+    print(prun.FAILED_PREFIX + json.dumps(f, sort_keys=True))
 
 
 def _deploy_run_tail(view: View, args: argparse.Namespace, umap: dict, rec: dict | None) -> int:
@@ -6108,7 +6719,9 @@ def cmd_proofs(view: View, args: argparse.Namespace) -> int:
             print("  none")
         return 0
     counts = " · ".join(f"{n} {k}" for k in pp.RANKS if (n := sum(r["rank"] == k for r in rows)))
-    print(f"Proofs owed · {stamp} · {len(rows)} deployed prompts ({counts or 'none'}): proved first, owner last")
+    classes = " · ".join(f"{n} {k}" for k in pp.PROOF_CLASSES if (n := sum(r["class"] == k for r in rows)))
+    print(f"Proofs owed · {stamp} · {len(rows)} deployed prompts ({counts or 'none'}): proved first, owner last"
+          + (f" · class: {classes}" if classes else ""))
     print("\n".join(_proof_line(r) for r in rows) if rows else "  none")
     return 0
 
@@ -6492,65 +7105,171 @@ def _create_issue(view: View, title: str, body: str) -> str:
     return m.group(1) if m else ""
 
 
-def write_sweep(view: View, args: argparse.Namespace, *, date: str, mine: Any, opened: list[pc.Prompt], rel_new: str,
-                sid: str, build: Any, count: str, issue_title: str, issue_body: str, commit_msg: str) -> int:
-    """CC29 Do 4, shared by CC55's land sweep: write today's generated sweep prompt (``build(issue)`` gives its text)
-    + its issue; an older one still pending is superseded by it (its issue closed). A sweep a session has claimed is
-    never rewritten (exit 1). ``mine(p)``: p is a sweep of this kind for ``date``; ``opened``: open ones of the kind."""
-    same = next((p for p in view.prompts if mine(p)), None)
+def _with_note(view: View, p: pc.Prompt, text: str) -> str:
+    """``p``'s notes with ``YYYY-MM-DD: text`` appended (as ``set --notes`` writes them)."""
+    day = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
+    old = str(p.meta.get("notes") or "")
+    return "; ".join([old, f"{day}: {text}"] if old else [f"{day}: {text}"])
+
+
+def write_sweep(view: View, args: argparse.Namespace, *, date: str, is_kind: Any, rel_new: str, sid: str,
+                eligible: list[str], build: Any, noun: str, issue_title: str, issue_body: str, commit_msg: str) -> int:
+    """CC29 Do 4, shared by CC55's land sweep; CC129: a batch of at most ``BATCH_MAX`` refs with a cursor.
+
+    1. An older open sweep of the kind that is running or blocked and whose holder is gone goes back to ``pending``
+       (batch and cursor kept). One a live session holds, or in any other status, is never touched, and its refs stay
+       out of the new batch; so do the refs of one whose write fails (a session claimed it meanwhile).
+    2. The unreached, still-eligible refs of the older pending ones go first (oldest sweep first). Each records them in
+       ``carried_out:``; it is ``superseded`` (``carried_to:``, its issue closed) only once nothing is left to carry
+       (a ref no longer eligible counts as resolved), else it stays pending ("N of M unreached carried …").
+    3. ``eligible`` fills the batch, minus any ref in the cursor of a sweep of the kind from the last
+       ``RESWEEP_DAYS``. 4. Today's own sweep: not pending = a session has it (exit 1); pending with a cursor = started,
+       so it is not rewritten (exit 0); else rewritten, its carried refs kept first.
+    ``build(issue, batch, carried)`` gives the text; ``is_kind(p)``: p is a sweep of this kind."""
+    import prompt_morning as pm
+
+    sweeps = [p for p in view.prompts if is_kind(p)]
+    same = next((p for p in sweeps if str(p.meta.get("sweep_date") or "") == date), None)
     if same and same.status != "pending":
         print(f"{same.rel} is {same.status}: a session has it, so it is not regenerated", file=sys.stderr)
         return 1
+    if same and pm.cursor_of(same):
+        print(f"{same.rel} is pending with a cursor ({len(pm.cursor_of(same))}/{len(pm.batch_of(same))} written): a "
+              f"session started it, so it is not rewritten; `run {same.rel}` goes on from its cursor")
+        return 0
     rel = same.rel if same else rel_new
+    older = [p for p in sweeps if p.status not in pc.CLOSED and p.rel != rel
+             and str(p.meta.get("sweep_date") or "") < date]
+    held = [p for p in older if p.status not in ("pending", "running", "blocked") or live_sid(view, p, view.live)]
+    held_rels = {h.rel for h in held}
+    gone = [p for p in older if p.rel not in held_rels and p.status in ("running", "blocked")]
+    carry = [p for p in older if p.rel not in held_rels]
+    recent = pm.recently_swept(sweeps, date)
+    skip = {r for p in held for r in pm.batch_of(p)} | recent
+    first: list[str] = []
+    if same:  # a same-day rerun: the refs it carried in stay first (their sources may be closed already)
+        try:
+            first = pm.batch_of(same)[:int(str(same.meta.get("carried") or 0))]
+        except ValueError:
+            first = []
     issue = str(same.meta.get("issue") or "") if same else ""
+    gone_notes = {p.rel: (f"session {str(p.meta['session_id'])[:8]} gone" if p.meta.get("session_id")
+                          else "no session holds it") + ": back to pending with its cursor" for p in gone}
+    rels: list[str] = []
+    if not args.dry_run:
+        for p in gone:
+            notes = _with_note(view, p, gone_notes[p.rel])
+            try:
+                pc.set_status(view.spec, p.rel, "pending", clear=["session_id"], notes=notes,
+                              expect={"status": (p.status,)})
+            except (ValueError, OSError) as e:
+                print(f"{p.rel}: left alone, its refs stay out of the batch ({e})")
+                carry.remove(p)
+                skip |= set(pm.batch_of(p))
+                continue
+            p.meta["notes"] = notes  # the carry note below appends to it
+            for s in {r["sid"] for r in view.runs_of(p)}:
+                release_prompt(s, p.rel)
+            rels.append(p.rel)
+            print(f"{p.module} {p.id or p.name}: {p.status} → pending ({gone_notes[p.rel]})")
+
+    def plan() -> tuple[list[str], dict[str, list[str]], int]:
+        batch, credit = pm.plan_batch(eligible, carry, skip, first=first)
+        carried_in = set(first) | {r for refs in credit.values() for r in refs}
+        return batch, credit, sum(1 for r in batch if r in carried_in)
+
+    batch, credit, n_carried = plan()
     if args.dry_run:
-        print(build(issue or None))
+        for p in held:
+            who = live_sid(view, p, view.live)
+            print(f"{p.module} {p.id}: " + (f"held by live session {who}" if who else f"{p.status}")
+                  + ": not touched, its refs stay out of the batch")
+        for p in gone:
+            print(f"{p.module} {p.id}: {p.status} → pending ({gone_notes[p.rel]})")
+        for p in carry:
+            left = pm.still_to_carry(p, batch, eligible, recent)
+            print(f"{p.module} {p.id}: {len(credit.get(p.rel) or [])} of {len(pm.unreached(p))} unreached carried to "
+                  f"{sid}, then " + (f"pending ({len(left)} still to carry)" if left else "superseded"))
+        print(build(issue or None, batch, n_carried))
         return 0
     if not issue and not args.no_issue:
         issue = _create_issue(view, issue_title, issue_body.format(rel=rel))
     path = Path(str(view.spec["repo"])) / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(build(issue or None))
-    print(f"{'rewrote' if same else 'wrote'} {rel}: {count}" + (f", issue #{issue}" if issue else ", no issue"))
-    rels = [rel]
-    for old in opened:
-        if old.rel == rel or old.status != "pending" or str(old.meta.get("sweep_date") or "") >= date:
-            continue
-        try:
-            pc.set_status(view.spec, old.rel, "superseded", notes=f"superseded by {rel}", expect={"status": ("pending",)})
-        except (ValueError, OSError) as e:
-            print(f"{old.rel}: left alone ({e})")
-            continue
-        rels += [old.rel, *(pc.place(view.spec, old.rel, "superseded")[1] if view.spec.get("status_folders") else [])]
-        print(f"{old.module} {old.id or old.name}: pending → superseded (by {sid})")
+    closed: list[tuple[pc.Prompt, str]] = []
+    done: set[str] = set()
+    while True:  # the sources are written after the new file; one whose write fails is dropped and the batch re-planned
+        path.write_text(build(issue or None, batch, n_carried))
+        failed = []
+        for old in carry:
+            if old.rel in done:
+                continue
+            took = credit.get(old.rel) or []
+            unreached = pm.unreached(old)
+            left = pm.still_to_carry(old, batch, eligible, recent)
+            out = [*pm.carried_out_of(old), *took]
+            if left:
+                note = f"{len(took)} of {len(unreached)} unreached carried to {sid}; {len(left)} still to carry"
+                fields = {"carried_out": out}
+                status = "pending"
+            else:
+                note = f"superseded by {rel}: {len(took)} unreached refs carried to {sid}"
+                fields = {"carried_out": out, "carried_to": sid}
+                status = "superseded"
+            try:
+                pc.set_status(view.spec, old.rel, status, notes=_with_note(view, old, note),
+                              expect={"status": ("pending",)}, **fields)
+            except (ValueError, OSError) as e:
+                print(f"{old.rel}: left alone, its refs stay out of the batch ({e})")
+                failed.append(old)
+                continue
+            done.add(old.rel)
+            first = [*first, *(r for r in took if r not in first)]  # a re-plan keeps what was written as carried
+            skip |= set(left)  # ... and leaves what it still owns to its next carry
+            rels += [old.rel, *(pc.place(view.spec, old.rel, status)[1]
+                                if status in pc.CLOSED and view.spec.get("status_folders") else [])]
+            print(f"{old.module} {old.id or old.name}: pending → {status} ({note})")
+            if status == "superseded":
+                closed.append((old, note))
+        if not failed:
+            break
+        for old in failed:
+            carry.remove(old)
+            skip |= set(pm.batch_of(old))
+        carry = [p for p in carry if p.rel not in done]
+        batch, credit, n_carried = plan()
+    print(f"{'rewrote' if same else 'wrote'} {rel}: {len(batch)} {noun} ({n_carried} carried, {len(eligible)} eligible)"
+          + (f", issue #{issue}" if issue else ", no issue"))
+    rels.append(rel)
+    for old, note in closed:
         olds = pi.issues_of(old.meta)
         if olds and not args.no_issue:
             try:
                 pi.gh(str(view.spec["repo"]), "issue", "close", str(olds[0]), "--comment",
-                      f"Superseded by {sid}" + (f" (#{issue})" if issue else "") + f": `{rel}`")
+                      f"Superseded by {sid}" + (f" (#{issue})" if issue else "") + f": `{rel}`; {note}")
             except (OSError, subprocess.SubprocessError) as e:
                 print(f"#{olds[0]} NOT closed ({type(e).__name__}); close it yourself", file=sys.stderr)
     if not args.no_commit:  # a new file: a pathspec commit needs it in the index (this file only, never add -A)
         subprocess.run(["git", "-C", str(view.spec["repo"]), "add", "--", rel], capture_output=True, timeout=20)
-    commit_change(view, ["ops"], rels, commit_msg, args.no_commit)
+    commit_change(view, ["ops"], rels, commit_msg.format(n=len(batch)), args.no_commit)
     return 0
 
 
 def cmd_proof_sweep(view: View, args: argparse.Namespace) -> int:
-    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` (every deployed prompt, oldest first) + its issue;
-    an older sweep still pending is superseded by it. A sweep a session has claimed is never rewritten."""
+    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` + its issue; CC129: a batch of at most 15
+    free-hand proofs, oldest first, an unfinished sweep's unreached refs first (``write_sweep``)."""
     import prompt_morning as pm
 
     date = args.date or pm.day_of(view.now)
     sid = pm.sweep_id(date)
-    n = len(pm.sweep_rows(view))
+    eligible = [r["ref"] for r in pm.eligible_rows(pm.sweep_rows(view))]
     return write_sweep(
-        view, args, date=date, mine=lambda p: pm.is_sweep(p) and pm.sweep_date(p) == date,
-        opened=pm.open_sweeps(view), rel_new=pm.sweep_rel(view, date), sid=sid,
-        build=lambda issue: pm.build_sweep(view, date, issue), count=f"{n} deployed prompts",
+        view, args, date=date, is_kind=pm.is_sweep, rel_new=pm.sweep_rel(view, date), sid=sid, eligible=eligible,
+        build=lambda issue, batch, carried: pm.build_sweep(view, date, issue, batch, carried), noun="free-hand proofs",
         issue_title=f"[Ops] {sid}: morning proof sweep {date}",
-        issue_body="Generated prompt `{rel}` (CC29): " + f"{n} deployed prompts to prove live, oldest first.",
-        commit_msg=f"docs(prompts): ops {sid} proof sweep for {date} ({n} prompts)")
+        issue_body="Generated prompt `{rel}` (CC29, CC129): " + f"a batch of at most {pm.BATCH_MAX} of the "
+                   f"{len(eligible)} free-hand proofs owed, oldest first.",
+        commit_msg=f"docs(prompts): ops {sid} proof sweep for {date} ({{n}} prompts)")
 
 
 def cmd_land_sweep(view: View, args: argparse.Namespace) -> int:
@@ -6565,12 +7284,13 @@ def cmd_land_sweep(view: View, args: argparse.Namespace) -> int:
     by_ref = {ref_of(p): p for p in view.prompts}
     asks = {ref: ask for ref, ask in ((r["ref"], owner_ask(by_ref[r["ref"]])) for r in rows if r["ref"] in by_ref) if ask}
     return write_sweep(
-        view, args, date=date, mine=lambda p: pls.is_land(p) and pls.land_date(p) == date,
-        opened=pls.open_lands(view), rel_new=pls.land_rel(view, date), sid=sid,
-        build=lambda issue: pls.build_land(view, rows, date, issue, asks), count=f"{len(rows)} stalled landings",
-        issue_title=f"[Ops] {sid}: land sweep {date}",
-        issue_body="Generated prompt `{rel}` (CC55): " + f"{len(rows)} stalled landings, salvage first.",
-        commit_msg=f"docs(prompts): ops {sid} land sweep for {date} ({len(rows)} landings)")
+        view, args, date=date, is_kind=pls.is_land, rel_new=pls.land_rel(view, date), sid=sid,
+        eligible=[r["ref"] for r in rows],
+        build=lambda issue, batch, carried: pls.build_land(view, rows, date, issue, asks, batch, carried),
+        noun="stalled landings", issue_title=f"[Ops] {sid}: land sweep {date}",
+        issue_body="Generated prompt `{rel}` (CC55, CC129): " + f"a batch of at most {pm.BATCH_MAX} of the "
+                   f"{len(rows)} stalled landings, salvage first.",
+        commit_msg=f"docs(prompts): ops {sid} land sweep for {date} ({{n}} landings)")
 
 
 def cmd_morning(view: View, args: argparse.Namespace) -> int:
@@ -6752,6 +7472,8 @@ def salvage_rows(view: View, module: str | None = None) -> list[dict[str, Any]]:
 
     stalled = [(p, "running") for m in view.modules for p in m["stalled"]]
     stalled += [(p, "on-branch") for _mod, p, _tip, _age in stale_branches(view)]
+    stalled += [(p, "running") for m in view.modules for p, _w in m["waiting"]]  # CC122
+    waits = owner_waits(view)
     rows, seen = [], set()
     for p, kind in stalled:
         if not wanted(p):
@@ -6781,6 +7503,10 @@ def salvage_rows(view: View, module: str | None = None) -> list[dict[str, Any]]:
                "age_days": None if since is None else int((view.now - since) // 86400),
                "size": sum(known) if known else None}
         row["next"] = ps.next_step(row)
+        wait = waits.get(p.rel) if kind == "running" else None
+        if wait:  # CC122: its session resumes on the owner's answer; releasing the claim would start a second one
+            row.update(outcome="needs owner", waits=wait,
+                       next=f"{wait['text']}: its session resumes on the answer; do not release the claim")
         rows.append(row)
     by_rel = {p.rel: p for p in view.prompts}
     groups, _total = parked_disk(rep)
@@ -7120,6 +7846,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     s.add_argument("--progress", nargs="+", metavar="N[/M] [text]",
                    help="how far a running prompt is, e.g. --progress 3/6 text (the words after it are its text); "
                         "M defaults to its ## Do items")
+    s.add_argument("--cursor", metavar="REF",
+                   help="CC129, on a proof or land sweep: REF (one of its batch:) has its outcome written; appends it "
+                        "to cursor: and sets progress: n/batch (refused for a ref outside the batch)")
+    s.add_argument("--proof-class", dest="proof_class", metavar="CLASS",
+                   help="CC129: write proof_class: (free-cmd, free-hand, paid, owner, event), e.g. a sweep's "
+                        "\"needs a paid proof\" outcome")
     s.add_argument("--needs-owner", dest="needs_owner")
     s.add_argument("--clear", action="append", metavar="KEY", help="remove a frontmatter key (repeatable)")
     s.add_argument("--no-commit", action="store_true")
@@ -7157,6 +7889,9 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     sub.add_parser("next-cache", help="CC56: rewrite <tracker>/next.json (the status line's next: segment) and push "
                                       "each new owner change once (cron every 10 min, deploy windows, the night)")
     sub.add_parser("where", help="CC57: the config file in use, the project repo and its prompts folder")
+    wa = sub.add_parser("watch", help="CC138: what a session is doing now (its feed: last 20 steps, scrubbed); read-only")
+    wa.add_argument("target", help="the session id (4+ chars of it) or the prompt it holds (module/ID or ID)")
+    wa.add_argument("--follow", action="store_true", help="reprint when the feed changes (Ctrl-C ends)")
     dr_ = sub.add_parser("doctor", help="CC57: check the install (tools, config, settings, hooks, Command Center); "
                                         "PASS/WARN/FAIL, each problem with its fix")
     dr_.add_argument("--json", action="store_true")
@@ -7171,6 +7906,10 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     aks = sub.add_parser("asks", help="CC59: the asks background sessions recorded, oldest first")
     aks.add_argument("--open", action="store_true", help="only the unanswered ones")
     aks.add_argument("--json", action="store_true")
+    aks.add_argument("--close-finished", action="store_true",
+                     help="CC123: close the conductor's and plan cards on done/deployed/superseded/skipped prompts, "
+                          "and stop the background sessions on them (CC124)")
+    aks.add_argument("--dry-run", action="store_true", help="with --close-finished: list them, change nothing")
     for name, words in (("accept", "let the conductor start a prompt a session filed"),
                         ("drop", "set a filed prompt skipped (the file stays)"),
                         ("merge", "set a filed prompt superseded by an open one")):
@@ -7184,16 +7923,23 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
                                                    "adopt", "builder-host"],
                      help="on|off: the kill switch; add|remove <ref>: the queue (prompts.conduct.only, CC64); "
                           "close: start nothing (CC66); auto-start on|off: off = only what you queued starts (CC84); "
-                          "auto-approve on|off: plans inside the rails (CC77); "
+                          "auto-approve on|off: plans inside the rails (CC77); auto-approve hold "
+                          "migration|restart-deploy|paid on|off: one switchable rail (CC142); "
                           "adopt <ref>: the next tick takes over an on-branch prompt with no live holder (CC70); "
                           "builder-host server|laptop --owner: who starts prompts (CC115)")
     cnd.add_argument("ref", nargs="?", help="add|remove|adopt: the prompt (module/ID, file name or path); "
-                                            "auto-start|auto-approve: on or off; builder-host: server or laptop")
+                                            "auto-start|auto-approve: on or off (auto-approve: or hold); "
+                                            "builder-host: server or laptop")
+    cnd.add_argument("more", nargs="*", metavar="REASON ON|OFF",
+                     help="auto-approve hold: migration, restart-deploy or paid, then on or off (CC142)")
     cnd.add_argument("--owner", metavar="WORDS", help="builder-host: the owner's words, quoted (checked like hold's)")
     cnd.add_argument("--open", action="store_true",
                      help="remove: empty the queue (= anything in cc next); without it the last remove closes it")
     cnd.add_argument("--queue", action="store_true", help="print the queue and exit")
     cnd.add_argument("--dry-run", action="store_true", help="print every action, run none")
+    cnd.add_argument("--presses-only", dest="presses_only", action="store_true",
+                     help="CC140: apply the desk's inbox now and resume what it answered; launch nothing "
+                          "(cc-desk-presses.path runs it)")
     cnd.add_argument("--mem-floor", dest="mem_floor", type=float, metavar="GB",
                      help="CC68, with --dry-run only: decide as if prompts.conduct.mem_floor_gb were GB")
     cnd.add_argument("--json", action="store_true")
@@ -7555,6 +8301,8 @@ def _dispatch(view: View, args: argparse.Namespace) -> int:
         return cmd_audit(view, args)
     if args.cmd == "where":
         return cmd_where(view, args)
+    if args.cmd == "watch":
+        return cmd_watch(view, args)
     if args.cmd == "map-check":
         return cmd_map_check(view, args)
     if args.cmd == "board-check":

@@ -14,6 +14,7 @@ never through a symlink, never outside /var/tmp and /tmp, never one a process ha
     ``--keep-root`` copy for a rerun) or a sandbox holds the wave lock. A git worktree copy goes through
     ``git worktree remove``, and one with tracked edits stays.
   * ``*-pv-*.archive``: preview captures, kept 7 days.
+  * CC138: session feeds (``<desk dir>/watch/<sid8>.json``, ``cc watch``) not written for a day.
 
 Runs from neurogenserver's 04:30 ``scripts/cleanup_dev_copies.py`` and at the end of each nightly run (``nightly.py``).
 Each line says ``REMOVE``/``KEEP`` with the size and why.
@@ -179,6 +180,25 @@ def disk_use(path: str = SCAN_ROOT) -> dict:
             "free_gb": round(u.free / 1e9, 2), "total_gb": round(u.total / 1e9, 2)}
 
 
+def feed_rows(do_apply: bool, now: float | None, say: Callable[[str], None] = print) -> list[dict]:
+    """CC138: session feeds (``cc watch``) not written for a day, removed when ``do_apply``; one ``remove`` row each.
+    An error here never fails the janitor."""
+    try:
+        import session_feed
+
+        names = session_feed.prune(now=now, dry=not do_apply)
+        d = session_feed.feed_dir()
+    except Exception as e:  # noqa: BLE001 - the feeds are a side job of the clean-up
+        say(f"session feeds: not pruned: {e}")
+        return []
+    verb = "REMOVE" if do_apply else "REMOVE (dry run)"
+    rows = [{"path": str(d / n), "kind": "session feed", "age_days": None, "action": "remove",
+             "why": "not written for a day"} for n in names]
+    for r in rows:
+        say(f"{verb} session feed {r['path']}: {r['why']}")
+    return rows
+
+
 def run(do_apply: bool, root: str = SCAN_ROOT, say: Callable[[str], None] = print, now: float | None = None) -> dict:
     """One pass: plan, print every row, remove when ``do_apply``. Returns before/after disk use and bytes freed."""
     before = disk_use(root)
@@ -188,6 +208,7 @@ def run(do_apply: bool, root: str = SCAN_ROOT, say: Callable[[str], None] = prin
             verb = "KEEP  " if r["action"] == "keep" else "REMOVE (dry run)"
             say(f"{verb} {r['kind']} {r['path']} ({r['age_days']} d): {r['why']}")
     freed = apply(rows, say) if do_apply else 0
+    rows += feed_rows(do_apply, now, say)
     after = disk_use(root)
     say(f"test scratch: {sum(r['action'] == 'remove' for r in rows)} to remove, "
         f"{sum(r['action'] == 'keep' for r in rows)} kept, {freed / 1e9:.2f} GB freed; {root} "

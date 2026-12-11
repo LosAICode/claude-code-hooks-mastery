@@ -110,7 +110,8 @@ def test_digest_numbers_and_cost_by_model_from_the_cache(tmp_path):
     assert d["cache_reads_per_output_token"] == pytest.approx(700_000 / 4_000)
     text = tur.render_digest(d)
     assert "sessions past 300k  1 of 2 (1 main, 1 helper agents)" in text
-    fable = [x for x in text.splitlines() if "claude-fable-5-1" in x and "$" in x]
+    by_model = text.split("\n  by model and effort")[0]  # CC133: the (model, effort) table names models too
+    fable = [x for x in by_model.splitlines() if "claude-fable-5-1" in x and "$" in x]
     assert len(fable) == 1 and "$20.00" in fable[0]  # Fable on its own line
 
 

@@ -72,6 +72,14 @@ def test_cards_show_open_asks_and_sent_ones_until_applied(tmp_path):
     assert got[0]["title"] == "The thing" and got[0]["text"] == "do the thing" and uploads == []
 
 
+def test_a_stalled_card_carries_its_cause_and_last_commit(tmp_path):  # CC131
+    rows = [ask("s1", kind="stalled", text="stalled: c; Adopt or Stop?", cause="the turn ended", commit="abc1234 x"),
+            ask("a1")]
+    got, _ = ps.cards(rows, {}, {}, {}, T, cfg(tmp_path))
+    assert (got[0]["cause"], got[0]["commit"]) == ("the turn ended", "abc1234 x")
+    assert "cause" not in got[1] and "commit" not in got[1]
+
+
 def test_a_plan_card_carries_its_file_capped_and_redacted(tmp_path):
     plan = tmp_path / "plan.md"
     plan.write_text("# Plan\nuse sk-ant-api03-abcdefghijklmnopqrstuvwx\n" + "x" * 50)
@@ -1146,6 +1154,16 @@ def test_a_tick_writes_a_page_answer_into_the_prompt_and_the_row_leaves_needs_yo
     b = payload(tmp_path, 2)["board"]
     assert not [i for i in b["needs"] if i["ref"] == "ops/CC96"]
     assert b["needs_applied_at"] == "2026-10-30T15:58:00-04:00"
+
+
+def test_the_board_sends_every_blocked_prompt_sorted_by_ref(sbox, tmp_path):
+    """CC145: the desk's Blocked list carries every blocked prompt (it was cut at 10), in ref order."""
+    for i in reversed(range(10, 46)):
+        write_prompt(sbox, f"ops/Ops-B{i}-X.md", {"id": f"B{i}", "status": "blocked", "needs_owner": '"which one?"'})
+    assert run("conduct") == 0
+    b = payload(tmp_path, 1)["board"]
+    refs = [r["ref"] for r in b["blocked"]]
+    assert len(refs) == 36 == b["blocked_total"] and refs == sorted(refs)
 
 
 # --- CC70: Adopt on the page -------------------------------------------------------------------------------------------

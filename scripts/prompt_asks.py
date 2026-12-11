@@ -6,10 +6,15 @@ page answers it (CC60/CC61). The owner decided sign-off comes before shipping, s
 prompt main would ship has a review not yet approved (``review_pending``).
 
 Asks are keyed by the prompt (``module/ID``), not by the session: approving a plan resumes into a copy with a new
-session id (CC58). There is no command that answers an ask: a page answer is not an owner quote, and no session
-clears its own review gate. ``answer`` is the page's (and the tests') helper.
+session id (CC58). No command answers an ask for the owner: a page answer is not an owner quote, and no session
+clears its own review gate. ``answer`` is the page's (and the tests') helper. One exception, CC123: the conductor's
+tick and the owner's ``cc asks --close-finished`` close (``hold``, applied) the cards the conductor filed itself and
+the plan cards of a prompt already done, deployed, superseded or skipped (``prompt_conduct.closable``). That is
+housekeeping, never a session answering its own ask, and it never closes a review, a cost or a session's question.
 
 Row: ``id, at, prompt, session_id, kind, text, file, cost_credits, answer, answer_kind, answered_at, applied_at``.
+CC131: kind ``stalled`` is the conductor's card for a session that stalled a second time (the first one it resumes
+itself); it carries ``cause`` and ``commit`` and is answered Adopt (``approve``) or Stop (``hold``).
 Every write takes the store's lock (fcntl) and rewrites it atomically (tmp + replace). A reader never raises: an
 unreadable store is empty, a torn line is skipped. Nothing is pruned.
 """
@@ -26,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-KINDS = ("plan", "question", "cost", "review")
+KINDS = ("plan", "question", "cost", "review", "stalled")
 ANSWER_KINDS = ("approve", "change", "hold")
 
 
@@ -73,14 +78,16 @@ def _iso(now: float) -> str:
 
 
 def add(prompt: str, session_id: str | None, kind: str, text: str | None = None, file: str | None = None,
-        cost: float | None = None, now: float | None = None) -> dict[str, Any]:
-    """Append one open ask; the row written."""
+        cost: float | None = None, now: float | None = None, cause: str | None = None,
+        commit: str | None = None) -> dict[str, Any]:
+    """Append one open ask; the row written. ``cause``/``commit``: a ``stalled`` card's (CC131)."""
     if kind not in KINDS:
         raise ValueError(f"ask kind must be one of {', '.join(KINDS)}: {kind!r}")
     now = time.time() if now is None else now
     row = {"id": datetime.fromtimestamp(now).strftime("%Y%m%dT%H%M%S") + "-" + secrets.token_hex(3), "at": _iso(now),
            "prompt": prompt, "session_id": session_id, "kind": kind, "text": text, "file": file,
            "cost_credits": cost, "answer": None, "answer_kind": None, "answered_at": None, "applied_at": None}
+    row.update({k: v for k, v in (("cause", cause), ("commit", commit)) if v is not None})
     with _locked() as path:
         _write(path, _read(path) + [row])
     return row
@@ -97,7 +104,8 @@ def open_asks() -> list[dict[str, Any]]:
 
 
 def answer(ask_id: str, text: str, answer_kind: str, now: float | None = None) -> dict[str, Any]:
-    """Record the owner's answer on ``ask_id`` (the page's helper; no command calls it); the row as written."""
+    """Record the owner's answer on ``ask_id`` (the page's helper; the only command that calls it is CC123's close of
+    a finished prompt's leftover cards); the row as written."""
     if answer_kind not in ANSWER_KINDS:
         raise ValueError(f"answer kind must be one of {', '.join(ANSWER_KINDS)}: {answer_kind!r}")
     now = time.time() if now is None else now

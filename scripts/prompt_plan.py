@@ -38,6 +38,12 @@ _NOT_PROVED = re.compile(r"\bFAIL(?:ED|S)?\b|\bproof owed\b|^\s*OWED\b", re.IGNO
 _ANSWERED = re.compile(r"answered\b", re.IGNORECASE)  # command_center.ANSWERED: "answered 10-29: …" asks nothing
 _NO_ASK = re.compile(r"(?:no|none|false|-|—)\s*(?:$|[(:;,.])", re.IGNORECASE)
 RANKS = ("proved", "free", "unknown", "paid", "owner")
+# CC128: what kind of proof it is: a probe a script runs, a free check by hand, a paid one, the owner's, or one that
+# waits for something to happen. ``proof_class:`` in the frontmatter names it; else ``proof_class`` guesses.
+PROOF_CLASSES = ("free-cmd", "free-hand", "paid", "owner", "event")
+_CLASS_RANK = {"free-cmd": "free", "free-hand": "free", "paid": "paid", "owner": "owner"}  # event: rank as guessed
+_FREE_LINE = re.compile(r"\s*free\s*[:,;]", re.IGNORECASE)  # CC128: "free: the next conductor build resume's …"
+_EVENT = re.compile(r"\bthe next\b|\bnext nightly\b|\bnext real charge\b", re.IGNORECASE)
 COST_RANKS = ("free", "unknown", "paid")
 _ID = r"[A-Z]{0,3}\d+[a-z]?(?:-\d+)?"
 # "Run last." / "Run after A01/A02" in a prompt's body; a quoted mention ("run last") is not a hint
@@ -109,10 +115,28 @@ def proof_rank(cost: Any, proof: Any, meta: dict[str, Any] | None = None) -> tup
         owner = m.group(0) if m else ""
     if _PROVED.search(proof_t) and not _NOT_PROVED.search(proof_t):
         return "proved", 0.0, owner
+    rank, dollars = cost_rank(" ; ".join(x for x in (cost_t, proof_t) if x))
+    explicit = _CLASS_RANK.get(str((meta or {}).get("proof_class") or "").strip())  # CC128: the key sets the rank
+    if explicit:
+        return explicit, dollars if explicit == "paid" else 0.0, owner if explicit == "owner" else ""
     if owner:
         return "owner", 0.0, owner
-    rank, dollars = cost_rank(" ; ".join(x for x in (cost_t, proof_t) if x))
+    if _FREE_LINE.match(proof_t):  # CC128: "free: …" is free, whatever word follows (`build`)
+        return "free", 0.0, ""
     return COST_RANKS[rank], dollars, ""
+
+
+def proof_class(meta: dict[str, Any], rank: str, proof_text: Any) -> tuple[str, bool]:
+    """CC128: (class, explicit). The ``proof_class:`` key when it is one of ``PROOF_CLASSES``; else a guess: rank
+    owner or paid, a ``proof_cmd`` (free-cmd), a proof that waits for something to happen (event), else free-hand."""
+    key = str(meta.get("proof_class") or "").strip()
+    if key in PROOF_CLASSES:
+        return key, True
+    if rank in ("owner", "paid"):
+        return rank, False
+    if str(meta.get("proof_cmd") or "").strip():
+        return "free-cmd", False
+    return ("event" if _EVENT.search(str(proof_text or "")) else "free-hand"), False
 
 
 def done_when_live(body: str) -> str:
@@ -140,9 +164,12 @@ def proof_row(p: pc.Prompt) -> dict[str, Any]:
     proof = str(p.meta.get("proof") or "").strip()
     cost = str(p.meta.get("cost") or "").strip()
     rank, dollars, owner = proof_rank(cost, proof, p.meta)
+    shown = proof or done_when_live(body_of(p))
+    cls, explicit = proof_class(p.meta, rank, shown)
     return {"module": p.module, "id": p.id, "name": p.name, "rel": p.rel, "status": p.status,
-            "proof": proof or done_when_live(body_of(p)), "source": "proof" if proof else "done-when",
+            "proof": shown, "source": "proof" if proof else "done-when",
             "cost": cost, "rank": rank, "dollars": dollars, "deployed": p.meta.get("deployed"),
+            "class": cls, "class_explicit": explicit,
             "owner_item": owner, "carry": rank == "proved" and bool(owner),
             "auto": bool(str(p.meta.get("proof_cmd") or "").strip())}  # CC47: deploy-run runs it
 

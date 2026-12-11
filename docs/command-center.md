@@ -21,8 +21,8 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc proofs [--carry-candidates]` | Deployed prompts and their owed proof: proved, free, unknown, paid, owner / the proven ones with an owner item | no |
 | `/cc inbox [--mine]` | Every open owner ask, oldest first / this session's Tell: lines | no |
 | `/cc morning [--dry-run]` | The morning summary (the SessionStart text); `--write` also closes the night-proven fixes and the open issues of closed prompts | `--write` |
-| `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue (all deployed prompts) | yes |
-| `/cc land-sweep` | CC55: writes today's `Ops-LS<date>-Land-Sweep.md` + issue (every stalled landing: salvage, rebase, needs owner) | yes |
+| `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue: a batch of at most 15 free-hand proofs with a cursor, an unfinished sweep's unreached refs first (CC129) | yes |
+| `/cc land-sweep` | CC55: writes today's `Ops-LS<date>-Land-Sweep.md` + issue: a batch of at most 15 stalled landings (salvage, rebase, needs owner) with a cursor (CC129) | yes |
 | `/cc night-fixes` | Writes one NF fix prompt per new nightly failure | yes |
 | `/cc tidy`, `sort`, `audit`, `issues`, `board-check`, `map-check` | Housekeeping: stale claims, misfiled prompts, data problems, GitHub mismatches; `tidy` closes closed prompts' open issues | `tidy`/`sort` yes |
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
@@ -30,6 +30,7 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc salvage [--module M] [--json]` | CC51: each stalled prompt and parked tree with its bucket (merged, ready, conflicting, uncommitted, stale), age, size, owning prompt and suggested outcome | no |
 | `/cc doctor [--json] [--online]` | CC57: one PASS/WARN/FAIL/OFF line per check of this install (tools, config, settings, hooks, version, key files, Command Center, next.json, optional, memory, server), each problem with its `fix:`; exit 1 on any FAIL | no |
 | `/cc where` | CC57: the config file in use, the project repo, its prompts folder, README and CLAUDE.md | no |
+| `/cc watch <sid8\|ref> [--follow]` | CC138: what a session is doing now: its feed (header, now, waits, last 20 steps, scrubbed); `--follow` reprints on change | no |
 | `/new-prompt <task>` / `/new-project <idea>` | CC57 (Fable): session-sized prompt files by the README rules, one issue each, the `run /full/path` lines / a plan, its modules and prompts | yes (prompts) |
 | `/cc accept <ref>`, `drop <ref>`, `merge <ref> --into <ref2>` | CC78, the owner's answer to a prompt a session filed: it may start / skipped / superseded by an open one | yes |
 | `/cc sbx-path`, `park` | Next sandbox path for a prompt / archive a parked worktree | `park --archive` |
@@ -85,6 +86,8 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `tests_red` | CC52, the fail-first proof of an app-repo landing: `"<SUMMARY> · <red .json> · <merge base>"` (`set --red`: a `run_tests.py --out` run of the branch's test files on the merge base, one failing, BROKEN counts) or `"none: <why>"` (`--no-red`). `set … on-main` refuses a prompt with a commit in the prompts repo without one, unless it has `tests_red` already or lands `--no-tests`; hooks-repo prompts are exempt |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
+| `proof_class` | CC128: how the proof is done: `free-cmd`, `free-hand`, `paid`, `owner` or `event` (absent = guessed from the cost, `needs_owner`, `proof_cmd` and the proof text). CC129: `set … --proof-class <class>` writes it (any other value is refused) |
+| `batch`, `cursor`, `carried`, `carried_out`, `carried_to` | CC129, on a generated proof or land sweep: the refs it owns (at most 15), the refs whose outcome is written (`set … running --cursor <ref>`), how many it carried in, the refs it handed to a newer sweep, and on a superseded one the sweep id its last unreached refs went to. Unreached = batch − cursor − carried_out. See "Batches" under the morning |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `holder`, `branch` | CC108: `holder: laptop` + `branch: laptop/<name>` on a `pending` prompt = held for laptop hand work (`claim <ref> --laptop`; see "Laptop work"). `claim --release` removes both; `adopt-branch` removes `holder` and keeps `branch` (then the worktree's branch) |
@@ -111,7 +114,8 @@ python3 scripts/command_center.py --board         # rewrite the status block of 
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
 python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT | --add-note TEXT | --replace-notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
                                   [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--red FILE | --no-red WHY] [--progress N[/M] [text …]]
-                                  [--clear KEY]… [--comment] [--close] [--no-commit]
+                                  [--clear KEY]… [--comment] [--close] [--no-commit] [--proof-class CLASS]
+                                  a proof or land sweep: [--cursor REF] (CC129: REF of its batch: has its outcome written)
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
 python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
@@ -119,7 +123,7 @@ python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # at
 python3 scripts/command_center.py claim <ref> --laptop laptop/<name> | claim <ref> --release   # hold a pending prompt for laptop hand work / give it back (CC108)
 python3 scripts/command_center.py adopt-branch <ref> [--repo PATH] [--no-commit]   # a laptop hold's pushed branch → <worktree_root>/<module>-<id>-laptop, running under this session (CC108)
 python3 scripts/command_center.py sbx-path [module/ID] [--session SID]     # /var/tmp/sbx-<module>-<ID>-<n> for a frozen sandbox copy (CC14), reserved (CC41)
-python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
+python3 scripts/command_center.py conduct [--dry-run] [--json] | conduct on|off | conduct add|remove <ref> [--open] | conduct adopt <ref> [--dry-run] | conduct close | conduct --queue | conduct auto-start on|off | conduct auto-approve on|off | conduct auto-approve hold migration|restart-deploy|paid on|off  # one conductor tick: start next prompts as `claude --bg`, resume answered asks, flag stalls (CC60); sync the approval page (CC61)
 python3 scripts/command_center.py accept <ref> | drop <ref> | merge <ref> --into <ref2>  # the owner's answer to a prompt a session filed (CC78)
 python3 scripts/command_center.py priority [set <pattern>... | clear]  # the desk's start order: listed patterns first (owner 11-29)
 python3 scripts/command_center.py park <worktree> [--archive]             # commits + uncommitted edits + stray files -> archive/<name>.*, checked, then remove (CC14/CC15)
@@ -568,6 +572,25 @@ external asset; light and dark; one column under 520 px.
     writes the JSON and its text beside it (`usage-digest.txt`). A failed digest is logged and never fails the cache.
     `/cc --html` shows a **Usage this week** card from the JSON with a `file://` link to the text; the terminal `/cc`
     and `--json` show nothing new.
+  - **Model and effort (CC133, 2026-12-10).** The digest adds a **by model and effort** table (turns, input =
+    fresh + cache writes, output, cache read, cost) and a **rule** block under it, also in `--days` (cost `-`). Effort
+    is the transcript line's `effort`, else the subagent's `agent-<id>.meta.json` `effort`, else `-`; `<synthetic>`
+    calls are left out. Cost per row = the model's ccusage cost x that effort's share of the model's call units
+    (`usage_cache.call_units`), so it is a split, not a price. The rule block (build model and effort from
+    `prompt_conduct.config`, default `claude-opus-5-5`/`medium`): **code written** = transcripts (main or subagent)
+    with an Edit/Write/NotebookEdit on a non-doc path in the window, and those edit calls, on the build model at the
+    build effort / at another effort / on another model (a transcript with edits in two buckets counts in both; a
+    tool call a resumed copy repeats counts once, by its id);
+    **code-writing agent calls** = `Agent`/`Task` calls whose `subagent_type` is not read-only (`READ_ONLY_AGENTS`;
+    none = general-purpose), with an effort (by value) or without, on opus / another model / none named. New JSON
+    keys `by_model_effort` (list of `{model, effort, turns, input, output, cache_read, cost}`) and `rule`; every older
+    key and line is unchanged, and a digest without the new keys prints as before.
+    The live view: `/cc` session rows show `opus/medium` (the usage cache's last call now carries `effort`), and a
+    conductor session at stage `build` whose last call ran at another effort than `build_effort` gets
+    `⚠ build at high (rule: medium)`. Desk rows (`board.json` `sessions`) gain `model`, `effort`, `effort_off`, and
+    the same mark at the end of `why`. `sessions.py` has a `model` column from the usage cache. Limits: the rule block
+    cannot tell past conductor stages apart (a "build" there = a transcript that edited code); the live mark compares
+    effort only and reads the last call, so a build between turns shows the effort of its latest call.
 
 ## Names, owed proofs, liveness, holder, stages, window (CC26, 2026-11-09)
 
@@ -594,14 +617,44 @@ Split by the owner on 11-09: the parts below landed in CC29; the night's fix pro
 tidy step and the `ops_watch` push are CC29b (next section). Logic in `scripts/prompt_morning.py`.
 
 - **`proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes one generated prompt,
-  `Ops/Pending/Ops-PS<yyyymmdd>-Proof-Sweep.md` (`kind: proof-sweep`, `sweep_date:`), listing every `deployed`
-  prompt once, oldest deploy first. Each row says when it was deployed and how many days ago, whether its session was
-  gone at deploy (`proof_owed`), what it waits on the owner for (`needs_owner`), and the proof on record, or "No proof
-  written down". The rules are PS1's (the owner's 11-06 conditions verbatim, 0 credits). It creates the prompt's issue
-  (`[Ops] PS<yyyymmdd>: morning proof sweep <date>`) and commits the file with a pathspec. Run again the same day, it
-  rewrites a sweep that is still `pending` and keeps its issue; once a session has claimed it, it refuses. An older
-  sweep still `pending` becomes `superseded` (its issue closed with a pointer). The id, not the date, ends the file
-  name, because `scan()` takes a trailing `-10-29` for a dated twin of one prompt.
+  `Ops/Pending/Ops-PS<yyyymmdd>-Proof-Sweep.md` (`kind: proof-sweep`, `sweep_date:`). Each row says when it was
+  deployed and how many days ago, whether its session was gone at deploy (`proof_owed`), and the proof on record, or
+  "No proof written down". The rules are PS1's (the owner's 11-06 conditions verbatim, 0 credits). It creates the
+  prompt's issue (`[Ops] PS<yyyymmdd>: morning proof sweep <date>`) and commits the file with a pathspec. The id, not
+  the date, ends the file name, because `scan()` takes a trailing `-10-29` for a dated twin of one prompt.
+- **Batches (CC129, 2026-12-10).** Before, a sweep listed every deployed prompt (160 on 12-09); no session finished
+  one, and the next morning superseded it with its refs unreached. Now a sweep owns `batch:` (at most `BATCH_MAX` =
+  15 refs) and `cursor:` (the refs whose outcome is written; `scripts/prompt_morning.py`):
+  - Only class `free-hand` proofs are listed (`prompt_plan.proof_row`, CC128), oldest deploy first. The other
+    classes are counted in one line, "Not in this batch: N owner, N paid, …: see `command_center.py proofs`", and a
+    sweep never attempts them.
+  - Per ref, exactly one of four outcomes is written with `set` before the next starts: done (`--proof … --close`),
+    a fix prompt named in `--notes`, an owner question (`--needs-owner`), or a paid proof (`--proof-class paid`,
+    a `set` flag checked against `PROOF_CLASSES`). Then `set ops/PS<date> running --cursor <ref>` appends the ref
+    to `cursor:` (refused for a ref outside the batch) and sets `progress: n/<batch>`.
+  - A session that runs short stops at a ref boundary and sets the sweep `pending`: the cursor is the handoff. A
+    sweep is never `blocked` for a context limit. Cursor = batch → `set ops/PS<date> done`.
+  - The next generator (`write_sweep`, shared with the land sweep): an older open sweep that is `running` or
+    `blocked` and whose session is gone (`live_sid` None) goes back to `pending` with its batch and cursor, note
+    "session <sid8> gone: back to pending with its cursor". One a live session holds is not touched, and its refs stay
+    out of the new batch; so do the refs of an older sweep in any other status, and of one whose write fails (a
+    session claimed it meanwhile: the batch is re-planned without it). Every older `pending` sweep gives its
+    unreached, still-eligible refs first (oldest sweep first; a sweep from before CC129 with no `batch:` uses its
+    `- **ref**` lines) and records them in `carried_out:`. Only when nothing is left to carry (a ref that is no
+    longer eligible counts as resolved) does it become `superseded` with `carried_to: <new id>` and "superseded by
+    <path>: N unreached refs carried to <new id>" (its issue closed with the same words); otherwise it stays
+    `pending` with "N of M unreached carried to <new id>; K still to carry", and its remaining refs go first the
+    next day. No sweep is superseded with refs unreached. The rest of the batch is filled oldest first. The new
+    file is written first, then the older sweeps.
+  - A ref in the `cursor:` of a sweep of the same kind dated within `RESWEEP_DAYS` = 7 days is skipped: its outcome
+    stands. Refs over the cap stay in the pool for the next batch.
+  - `--cursor` writes only if the cursor is still what `set` read, so two sessions moving it at once cannot lose
+    one (the second is refused; run it again).
+  - Today's own sweep: `pending` with an empty cursor is rewritten (its issue kept, the refs it carried in kept
+    first); `pending` with a cursor was
+    started, so it is left as it is (exit 0, says why); any other status means a session has it (exit 1).
+  - The frontmatter's `carried:` counts the refs carried in; the morning summary, the `/cc` header and the report's
+    "Today's sweep" name the batch ("sweep PS<date>: 15 refs, 3 carried"); "proofs owed" stays the full count.
 - **Queue lanes** (`top`, `/cc-top`, the /cc Top 5) come before every other rule: a **fix task** (any open prompt
   with `fix_for: "<night> <node id>"`, which CC29b's night fix prompts write), then **today's proof sweep**, then the
   usual order. Rows carry `lane` (0, 1, 2).
@@ -1311,10 +1364,15 @@ were in `/cc` itself:
   for a conflicting one (above). Each next step names the branch and worktree. 26 of 32 rows were "needs owner"
   before.
 - **`land-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes `Ops/Pending/Ops-LS<yyyymmdd>-Land-Sweep.md`
-  (`kind: land-sweep`, `sweep_date:`) and its issue. It lists every stalled prompt of the salvage pass: salvage
-  first, then rebase, then needs owner (with the question), oldest first. Each row carries its full `run` line. It
-  follows the proof sweep's rules (`write_sweep`): an older pending sweep is superseded and its issue closed, and a
-  claimed one is never rewritten (exit 1). Its session triages: no merge, no restart. Each landing is one fresh
+  (`kind: land-sweep`, `sweep_date:`) and its issue. It lists a batch of at most 15 stalled prompts of the salvage
+  pass (CC129): salvage first, then rebase, then needs owner (with the question), oldest first. Each row carries its
+  full `run` line. It follows the proof sweep's batch rules (`write_sweep`, above): `batch:` and `cursor:`, an
+  unfinished sweep's unreached refs first and that sweep `superseded` with `carried_to:`, a gone session's sweep
+  back to `pending`, a live-held one untouched, the 7-day cursor skip, and a claimed one never rewritten (exit 1).
+  Each landing ends with its concrete next command written into THAT prompt's notes (`LS<date> next: cc conduct add
+  <ref>`, `… adopt <ref>` for a laptop branch (`adopt-branch`), `… owner applies migration <revision>`), then
+  `set ops/LS<date> running --cursor <ref>`. The sweep only writes these commands; it runs none of them. Its
+  session triages: no merge, no restart. Each landing is one fresh
   session. The morning chain writes it after the proof sweep.
 - **Finish first.** In `status <module>`, a branch that no session has held for 3 days and whose salvage outcome is
   `salvage` or `rebase` is **Run next** ("land it"), oldest first. An owner question, uncommitted work or an unknown
@@ -1417,7 +1475,18 @@ launches (`CC_CONDUCTOR=1`) cannot stop at a dialog, so it records what it needs
   clears it. A prompt that ships nothing never WAITs. It is not an owner hold (`hold`/`unhold` never see it) and not
   in the deploy windows' retryable set: a window WAITs on it, as on a hold.
 
-Tests: `tests/test_prompt_asks.py`.
+`command_center.py asks --close-finished [--dry-run]` tidies up after finished prompts. Cards first (CC123): plan
+cards and the conductor's own stalled, waiting and resume-failed cards on done, deployed, superseded or skipped
+prompts close; review and cost cards and a session's own questions stay open; on-main and blocked prompts are not
+touched. Then sessions (CC124): a listed background session maps to a prompt by its exact session id in `session_id`
+or `previous_sessions`, else by its `cc-<module>-<ID>` name, else by an intent that is exactly `run <prompt path>`.
+It is stopped only when every prompt it maps to is finished. It is never the caller's own session, an interactive or
+busy one, one with work in flight, one whose prompt has an open review or cost card, or one on an on-main, blocked,
+running or pending prompt. The stop is `claude stop` only: the job record stays, so `/resume <sid>` still works. The
+tick does both on every run and logs "Closed cards" (finished prompts, and since CC131 the re-checked stalled cards) and "Stopped on finished prompts" in
+`cc-conduct.log`; it also drops parked conductor entries on those prompts.
+
+Tests: `tests/test_prompt_asks.py`, `tests/test_conduct_stop_finished_jobs.py`.
 
 ## The conductor: prompts start themselves (CC60, 2026-11-27)
 
@@ -1454,10 +1523,39 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
     `CLAUDE_CODE_SESSION_ID=<full sid>` (2026-12-02: a ux_walk + Chrome and a queued run_tests.py outlived their
     sessions). Waits 5 s, never SIGKILL; a merge, commit, push, deploy-run, restart, alembic/migration or vault_exec
     command and the tick's own line are kept. The report's `Freed` lines say what ended, what was kept, what still runs.
-  - **Busy past its stage limit** (`stage_minutes`, default plan 45 / build 180) → one `question` ask `stalled: …`
-    per stage. **Ended its turn with no ask** and the prompt not finished → `stalled: …` (the page offers Retry /
-    Park). **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else
-    a question naming what it waits for.
+  - **Stalled builds recover themselves (CC131, 2026-12-09).** On 12-08 the owner's list held 19 conductor "stalled"
+    cards; 11 were sessions still working past the clock, 5 ended on a "next session" note, 2 ended while their own
+    builder ran, 1 gave its prompt back (`reports/cc131-stalled-builds.md`). A stall candidate is a session **busy
+    past its stage limit** (`stage_minutes`, plan 45 / build 180), or that **ended its turn with no ask**, or that is
+    **gone from `claude agents`**, with the prompt not finished. `stall_facts(sid)` reads its transcript once
+    (`quiet_min` since the newest write of it or its subagents, `context` = the last turn's input tokens, the usage-
+    limit message, `stall_cause`) and its job state (`in_flight`); the tick adds the prompt worktree's last commit.
+    - **Still working, not stalled:** a write in the last `quiet_minutes` (20), or work in flight and a write in the
+      last `in_flight_minutes` (120). No card, no resume; the row says `still working: last write N min ago`.
+    - **Usage limit** (the last turn hit it and the week's pace is at the stop line, or unknown): waits, no card.
+    - **Gave it back** (build stage, prompt `pending` again, turn ended): parked and stopped, no card.
+    - **First stall → one automatic resume, no ask.** The entry goes `queued` and resumes through the CC96 queue
+      (memory, cap) with `RECOVER` (commit, `--progress`, carry on to tests, /verify and the land, or `cc ask
+      question`; no "next session" note), `recover_max` (2) per tick; the owner's answers go first. `recovered: 1`,
+      `recovery {cause, at, from}`. When the copy is claimed under its new id the report prints
+      `Recovered <ref>: <cause>; resumed once as <new sid8> (was <old sid8>)` (in `/var/log/cc-conduct.log`).
+    - **Context over `recover_fresh_tokens` (250000)** in a build: the one resume is `HANDOFF_TEXT` (commit, write
+      `/var/tmp/cc-handoff-<module>-<ID>.md`, `--progress`, end the turn). When that turn ends, or after
+      `handoff_minutes` (20), the tick stops it and launches a **fresh build session** (`build_model`, `build_effort`,
+      `build_mode`, no plan turn): `run <path>` plus a note naming the handoff note, the approved plan file, the branch
+      and worktree. A failed handoff resume files no card (the next tick launches fresh).
+    - **Second stall → one card** of kind `stalled` (fields `cause`, `commit`): `stalled: <cause>; last commit <sha
+      subject>; resumed once at <time>. Adopt or Stop?`. **Adopt** writes `approve` (resumed as a Retry was, and
+      `recovered` goes back to 0), **Stop** writes `hold` (park + `claude stop`). Sessions cannot file this kind.
+    - **Old cards:** an open conductor question `stalled: … Retry or park?` (pre-CC131) on an unfinished prompt is
+      closed ("re-checked by the conductor (CC131)") and the session goes through the rules above in the same tick.
+      On on-main/blocked prompts it stays (CC123).
+    - Never more than one resume without the owner; a session with an open ask is left alone; nothing is killed by
+      pattern; the conductor neither merges nor deploys. A plan approval's build text (`BUILD_GO`) now also says to
+      carry the build to the land in the same session. Tests: `tests/test_conduct_stall_recovery.py`.
+  - **Waiting at a dialog** → a `plan` ask with its newest `~/.claude/plans/*<sid>*.md` in the plan stage, else a
+    question naming what it waits for. An adopted hand session with no prompt that stalls still gets a `stalled: …`
+    question (Retry / Park).
   - **Finished** (on-main, deployed, done, skipped, superseded, blocked) with no ask left → `claude stop`, entry
     dropped (one task per session). An ask comes first: a review asked at on-main is answered into the session.
   - **Starts** while working < `cap` (default 4), `slots.guard_reason()` is None and the week's pace
@@ -1518,8 +1616,10 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
 - **Config** `prompts.conduct` (all optional): `enabled` (false), `cap` (4), `pace_stop_pct` (90), `cap_mode`
   (fixed), `mem_floor_gb` (2.5), `cap_max` (4), `owner_starts` ([]), `auto_start` (true, CC84), `stage_minutes`,
   `launch_grace_s` (300: a launch not yet in `claude agents` is still starting), `plan_model`, `build_model`,
-  `build_mode` (dontAsk), `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`:
-  set it for cron, whose PATH is short).
+  `build_mode` (dontAsk), `build_effort` (medium: a build/question resume passes `--effort`; empty = no flag),
+  `cwd`, `settings`, `plans_dir`, `claude_bin` (else `CC_CLAUDE_BIN`, else `which claude`: set it for cron, whose
+  PATH is short). CC131: `quiet_minutes` (20), `in_flight_minutes` (120), `recover_max` (2), `recover_fresh_tokens`
+  (250000), `handoff_minutes` (20).
 - **`.claude/conductor-settings.json`**: `env.CC_CONDUCTOR=1` (in case `--bg` does not pass the environment), an
   allow-list seeded from the sessions' commands in the week to 11-27, and a deny list: the owner-quote commands
   (`hold`, `unhold`, `deploy-run`, `requests … --close`, `proofs --legacy … --close`, `park --archive`), every
@@ -1542,6 +1642,7 @@ the answer back. CC61 (below) added the owner's page and the sync, and turned it
 - **A stalled card says why (CC91).** After `apply`, `name_causes` puts the cause from the session's last turn
   (`stall_cause`) first in each open "stalled: …" ask, once: hooks that could not run, a don't-ask refusal (the tool's
   name only), a refused claim, or "cause not known". The ask stays open. Tests: `tests/test_conduct_stalled_cause.py`.
+  Since CC131 a `stalled` card is filed with its cause already set.
 - **Every launch and resume text ends with `DONT_ASK_NOTE` (CC93).** Claude Code's own checks refuse some forms in
   don't-ask mode whatever `allow` says (`cd <other dir> && git`, `VAR=x cmd`, `$(…)`, `env`, `>` to a file, `cp -f`,
   EnterWorktree with `path`); the note gives the form that passes. No rule was widened. Evidence:
@@ -1567,7 +1668,7 @@ Part 3 of the coordinator. The owner answers every ask on ONE private claude.ai 
   much of the week is gone), conduct Running/Paused and cap. The cards are grouped Reviews, Plans, Questions, Costs. A
   review whose prompt is on main says "holds the HH:00 deploy window" and sorts first. Each card has a 6-line preview
   and "Show me" (the full plan or report text, screenshots), plus Approve / Change (text box) / Hold. Stalled cards
-  are labelled Retry / Reply / Park, and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
+  are labelled Retry / Reply / Park (CC131's kind `stalled`: Adopt / Stop, no reply box), and plans Approve plan, costs OK the cost, reviews Sign off / Ask for changes.
   A tap writes `answers/<ask id>` `{kind, text, at, prompt}` once, and the card then reads "sent". **Pause all**
   writes `control/pause` `{paused, at}`. The page can only pause: `cc conduct on` stays in the terminal. A viewer
   who is not the owner gets a read-only page. **Start next** (CC64) lists up to 8 startable prompts from the tick's
@@ -1803,7 +1904,8 @@ its sync"). `cc doctor`'s Coordinator section checks the desk folder: `desk boar
 
 The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admin/cc` (owner, 11-29; plan:
 `Documentation/Command-Center-Desk-Plan-2026-11-29.md`, pages CC73-CC75). The page and the conductor tick exchange
-**files only**, with no model session in between. A press reaches the conductor at the next tick (2 minutes at most).
+**files only**, with no model session in between. A press reaches the conductor at the next tick (2 minutes at most),
+or within seconds with the fast lane installed (CC140, below).
 `scripts/prompt_desk.py` holds the file side. The page imports nothing from this repo.
 
 - **The switch.** `prompts.conduct.desk = {"enabled": true, "dir": "/opt/neurogenserver/var/cc-desk"}` in the tracker
@@ -1816,9 +1918,19 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     cap_max, mem_gb, stops}`, from `board.conduct`, the `auto_start` key and the tick's stops. Its `stops` are plain
     sentences with their numbers; `board.stops` has the same ones without the numbers that move (`calm_words`),
     because the board is hashed for the billed sync.
+    CC142 adds three fields for the page's Settings tab (`prompt_desk.settings_block`, from the tick's config and its
+    own record):
+    - `settings`: `{enabled, auto_start, auto_approve_plans, auto_approve_holds: {migration, restart_deploy, paid}}`,
+      all true or false. These are the switches a `setting` press writes.
+    - `readonly`: `{plan_model, build_model, build_effort, cap_mode, cap}`. The page shows them; no press changes them.
+      `cap` and `cap_mode` are the cap in use, the same as the block's own `cap` and `cap_mode` (in auto mode the cap
+      moves with memory); the configured values show only when the board lacks them.
+    - `holds_24h`: `{migration, restart_deploy, paid}`, how many plans each hold kept waiting in the last 24 hours
+      (`prompt_conduct.holds_24h`, see "Auto-approve plans").
   - `sessions` (CC87) is every session: `{counts, rows}`. One row per session `claude agents --json` lists or the
     conductor holds, with or without a process: `{sid, sid_full, origin (conductor | hand | sync), ref, title, group,
-    why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit}`.
+    why, stage, tty, process, mem_mb, started, last_seen, last_tool, last_text, cwd, branch, last_commit, watch}`.
+    `watch` (CC138) is true when the session has a feed file (`cc watch`, see "Session feed" below).
     - `group` is one of `working` (a turn, its own background work, or a start in progress), `waits_for_you` (an open
       ask or a dialog), `stalled` (a "stalled: …" ask, or no process and no ask), `idle` (a live process that asked
       nothing) and `parked`. `why` is one plain sentence. `counts` has the five groups and `total`.
@@ -1836,6 +1948,15 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     - `dup: true` marks a ready row whose prompt has its own row too: draw one of them.
     - `write_needs_answer(view, ref, {n: words})` answers parts. The others stay open with their numbers. Each answer
       goes into the notes, up to 1000 characters. `answered: …` is written when no part is left.
+  - CC126 (owner 12-08: "focus on the blockers"), from `prompt_desk.rank_needs`, written only with `needs_all`:
+    - Every `needs_all` row adds `rank` (the prompts it frees, `blocks` or `held_refs` when longer, +1000 when it holds
+      the next deploy window), `group` (`decision`: decision, escalated, ready · `waiting` · `blocked`: blocked, held ·
+      `filed` · `hands`: any other kind) and `unblocks` ("unblocks 6: INT4, INT5, INT6 …"; "ships …" for the restart plan).
+    - `needs_cards` is `{card id: {group, rank, unblocks}}` for each open (unsent) ask card: `stalled` for the conductor's
+      "stalled: …" question, `waiting` for a hand card, `decision` for any other.
+    - `needs_now` is the 7 highest ranks over both, `[{src: need | card, id, group, rank, unblocks}]`, oldest first on a
+      tie. Never a `dup` or `filed` row, and a stalled card only when nothing else waits.
+    - `needs_counts` is `{decision, hands, waiting, stalled, blocked}` over the same. The page's badge is decision + hands.
   - `done_recent` (CC99) is the prompts set `done` in the last 7 days by `updated`, newest first: `{ref, title, at, commit}`.
   - Both are beside `board`, like `sessions`, and a failed one is `null`. If the file is still over 700 KB after `sessions` is
     shortened, the oldest `done_recent` rows go first (`done_recent_cut`), then `needs_all` texts are shortened (`cut`
@@ -1885,7 +2006,14 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
     (`prompt_requests.desk_ask`), never a request row: it names no prompt, changes no deploy-ready verdict and runs
     nothing. `/cc requests` lists the asks since the last deploy record under "From the desk"; `board.json` carries the
     newest as `deploy_asked: {at, line, n}` until that record. A restart still needs the owner's words in a session.
-  - These three refuse any field outside `v, id, kind, at, by` and their own: such a file is `.bad`. The older kinds
+  - `setting` (CC142): `key` and `value`. `key` is one of `prompt_desk.SETTING_KEYS`: `auto_start`,
+    `auto_approve_plans`, `enabled`, `auto_approve_holds.migration`, `auto_approve_holds.restart_deploy`,
+    `auto_approve_holds.paid`. Any other key is `.bad` ("setting key is not allowed"). `value` must be JSON `true` or
+    `false`; a string or a number is `.bad`. The tick's `setting` callback writes that one key through
+    `command_center.set_conduct_setting` and changes this tick's config too. `enabled` takes Pause all's path (`pause`)
+    or its way back (`resume`). The result reads `<plain words>: ON|OFF`. Models, effort and cap are not settings: no
+    press changes them.
+  - These four refuse any field outside `v, id, kind, at, by` and their own: such a file is `.bad`. The older kinds
     keep their CC72 shape.
 
   `start` (or the Artifact's adopt) of a **parked** prompt resumes its own conversation (CC89, `unpark`): it records one
@@ -1913,8 +2041,82 @@ The Approval Desk is moving to a NeuroGenServer master-admin page, `/master-admi
   `board.json written HH:MM:SS · N taken in, N bad, N failed, N left`. `--json` has a `desk` key. `--dry-run` writes
   nothing and takes nothing in.
 
-Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
+Tests: `tests/test_prompt_desk.py`, `tests/test_desk_sessions.py` (CC87, CC138 `watch`), `tests/test_desk_stop_message.py` (CC89), `tests/test_owner_questions.py` (CC99), `tests/test_command_center_cc138.py` (CC138), plus `tests/test_prompt_sync.py::test_ingest_uses_shared_apply_functions`.
 `tests/conftest.py` clears `CC_CLAUDE_BIN`, so a test run from a conductor session never starts the real `claude`.
+
+### The desk's fast lane (CC140, 2026-12-10)
+
+A press is applied within seconds, not at the next tick. `deployment/systemd/cc-desk-presses.path` watches the inbox
+(`PathChanged=`) and starts `cc-desk-presses.service` (oneshot, `Nice=10`, the conduct cron line's `PATH` and
+`CC_CLAUDE_BIN`, `HOME=/root`), which runs `command_center.py conduct --presses-only`. Its output goes to
+`/var/log/cc-conduct-presses.log`, one line per run: `taken N, bad N, failed N, left N; resume <ref> (1.4 s)`.
+
+- **What it does.** It applies the inbox with `take_in` and the tick's own callbacks (`desk_fns` + `desk_take_in`,
+  shared with the tick): same checks, same refusals, same `.done`/`.bad`, same `results.json`. For each ask it
+  answered, it runs `decide` and keeps only that ask's `resume`, `park` or `close`, so an answer resumes its session in
+  the same run. It writes `board.json`'s `results` key and leaves every other key as the tick wrote it, `written_at`
+  too. A press that lands while it runs is taken in the same run (up to 5 passes): systemd merges that trigger into
+  the running job.
+- **What it does not do.** It launches nothing, stops or frees no other session, claims nothing, runs no
+  auto-approve, sync or stale-card pass. A Start or Adopt press is queued, and the tick starts it. The cap, the
+  memory floor and Pause all hold an answer's resume exactly as a tick would; the tick resumes it later.
+- **Timing (live 12-10).** About 3-4 s to read the sessions and asks, then the press itself. It skips the `cc next`
+  order (~15 s): a `decision`, `accept`, `drop` or `merge` press still rescans it, as in a tick, so those take longer.
+- **The lock.** It takes the tick's own lock (`prompt_conduct.tick_lock`, `<tracker>/conductor.lock`) and waits up to
+  20 s (`PRESS_WAIT_S`). If the tick still holds it, the run exits 0 and leaves the press for the tick. A cron tick
+  that fires during a fast run prints "another tick is running" and the next tick runs 2 minutes later. Two appliers
+  never run at once, and a press is applied once: the rename to `.done`, and `mark_applied` on the ask.
+- **Exit 0, nothing done**, when the desk is off, the inbox is empty, or `claude agents` cannot be read.
+- **Install (owner only; a session never runs these):**
+  `cp /opt/claude-code-hooks-mastery/deployment/systemd/cc-desk-presses.path /etc/systemd/system/`,
+  `cp /opt/claude-code-hooks-mastery/deployment/systemd/cc-desk-presses.service /etc/systemd/system/`,
+  `systemctl daemon-reload`, `systemctl enable --now cc-desk-presses.path`.
+- **Turn it off:** `systemctl disable --now cc-desk-presses.path`. The 2-minute tick goes on applying presses.
+- **`cc doctor`**, in the Coordinator section with the desk on: `desk fast lane` PASS (installed as in the repo and
+  active), WARN (installed but inactive, or the installed copy differs from the repo's), OFF (not installed, with
+  the install lines).
+
+Tests: `tests/test_conduct_presses_only.py`.
+
+## Session feed: what each session is doing now (CC138, 2026-12-08)
+
+Each session keeps one small file that says what it is doing now. `cc watch` prints it. CC139 shows it on the desk.
+
+- **Who writes it.** The session's own PostToolUse and Stop hooks call `scripts/session_feed.py` `write_for`. There
+  is no daemon. The write reads only the transcript's last 64 KB.
+- **Where.** `<prompts.conduct.desk.dir>/watch/<first 8 chars of the session id>.json` (default
+  `/opt/neurogenserver/var/cc-desk/watch/`). `CC_WATCH_DIR` overrides the folder; the tests point it at a tmp dir.
+  The file is written whole (temp file, then rename), mode 0600.
+- **Fields.** `now` (the newest step, one line), `waits`, `steps`, `ref` (the prompt the session holds), `model`,
+  `effort`, `tty`, `worktree`, `sid`, `written_at`.
+- **Steps.** The last 20, each `{at, kind, text, result?}`. Kinds: `say` (the session's own text), `edit` (Edit, Write,
+  NotebookEdit), `read` (Read, Grep, Glob), `run` (Bash and any other tool), `agent` (Agent, Task), `ask`
+  (AskUserQuestion, `command_center.py ask`), `wait` (ScheduleWakeup, Monitor). A Bash step is its description and the
+  command's first line. `result` is `ok`, or `failed: <the first line of the error>`. A tool's output never gets in.
+- **Caps.** A text keeps 3 lines and 300 characters.
+- **`waits`.** `permission: <reason>` (the tracker says it waits on the owner), `owner ask <id>` (an open ask of the
+  session or of its prompt), `idle since <time>`, else `nothing`.
+- **Scrub.** Every text passes `scrub`. The older redactor (`prompt_sync.redact`) runs first; its hits read
+  `[secret]`. Then CC138's rules: `Authorization`/`Cookie`/`Set-Cookie` headers, curl `-b`/`--cookie`, `NAME=value`
+  env lines, `key`/`token`/`password`/`secret`/`credential` names with a value, `--token`-style flags, and long opaque
+  strings with letters and digits (paths, uuids and git shas stay readable). Their hits read `<redacted N chars>`. A
+  step that touches a sensitive file (`.env*`, `*api_keys*.json`, `secrets.json`, `credentials.json`) keeps only its
+  description or path, never the command or the error.
+- **Cost.** The hook's budget is 150 ms; a write measured about 20 ms. Any error is swallowed and goes to the
+  tracker's `tracker.log`: the feed never breaks a hook.
+- **Clean-up.** A feed not written for a day is removed by the 04:30 clean-up (`scripts/test_scratch_janitor.py`,
+  run by neurogenserver's `cleanup_dev_copies.py`, and at the end of each nightly run). Each is a `session feed` row
+  with `action: remove`; a dry run only lists them. A prune error never fails the janitor.
+- **`cc watch <target> [--follow]`.** `target` is 4 or more characters of a session id, or a prompt (`module/ID` or
+  `ID`), which means the session that holds it. It prints a header (sid8, ref, model/effort, tty, worktree,
+  `written_at`), `now:`, `waits:` and one block per step: local time, kind, text (more lines indented), `→ result`.
+  `waits` is worked out again at read time from the tracker, because a permission wait starts after the last hook
+  write. Every line passes `scrub` again. An unknown target, an ambiguous prefix or a session with no feed exits 2
+  with one line on stderr. `--follow` checks the file every second and reprints when it changes; Ctrl-C ends it.
+- **Read-only.** `cc watch` writes nothing and sends nothing to the session. It takes no input.
+
+Tests: `tests/test_session_feed.py`, `tests/test_session_feed_scrub.py`, `tests/test_command_center_cc138.py`,
+`tests/test_desk_sessions.py` (`watch`), `tests/test_test_scratch_janitor_20261129.py` (the prune).
 
 ## Auto-approve plans (CC77, 2026-11-29)
 
@@ -1954,9 +2156,29 @@ Everything else still waits for the owner.
 - **The tick's lines.** The `Conduct ·` header ends with `auto-approve plans ON|OFF`. Each approval prints
   `auto-approved <ref> plan <id>`. `--dry-run` answers nothing and prints `would auto-approve …` or `auto-approve
   holds …`. `--json` has an `auto_approve` key: `{on, lines, waits, approved}`.
+- **Holds the owner can switch off (CC142).** Three rails have a name: `migration` (a database migration),
+  `restart_deploy` (a restart or deploy) and `paid` (the prompt costs credits). They live in
+  `prompts.conduct.auto_approve_holds` (`prompt_conduct.HOLDS`). Each is ON by default, and a missing name means ON.
+  With one switched off, that rail is skipped: a plan that mentions a migration, say, is approved when every other
+  rail holds. If the plan also mentions a later group, that group's reason is given. With every hold on, the reasons
+  and the tick's lines are the same as before.
+  - **Never switchable:** a non-plan ask, an answered ask, a session not at its plan, `needs_owner`, an unreadable
+    plan, a plan too long to show whole, deleting data, a site build, one auto-approval per session, and the conductor
+    being on.
+  - **Switches:** `cc conduct auto-approve hold migration|restart-deploy|paid on|off` (`restart_deploy` is accepted
+    too), or a desk `setting` press with key `auto_approve_holds.<name>`. Both write through
+    `command_center.set_auto_approve_hold`, which changes that one name only. `cc conduct auto-approve on|off` is
+    unchanged.
+  - **Approving a plan runs no deploy and applies no migration.** The session only goes on to build. Its restarts and
+    migrations still go through `/deploy`, the deploy windows and the guards in CLAUDE.md §3 and §4.
+  - **Counts.** Each tick (not `--dry-run`) records which hold kept each plan waiting:
+    `conductor.json › auto_holds` = `{ask id: {key, at}}`. `key` is `migration`, `restart_deploy`, `paid` or `other`.
+    A plan's row is overwritten each tick, dropped when it is auto-approved, and pruned after 24 hours (the newest 500
+    are kept). `prompt_conduct.holds_24h(state, now)` counts the plans per named hold over the last 24 hours. The desk
+    board carries the counts as `conductor.holds_24h`. The log (`/var/log/cc-conduct.log`) is never read for them.
 
 Tests: `tests/test_conduct_auto_approve.py`, plus
-`tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter`.
+`tests/test_prompt_desk.py::test_auto_approve_inbox_kind_calls_the_same_setter` and the CC142 `setting` tests there.
 
 ## Fix prompts a session files (CC78, 2026-12-02)
 
@@ -2272,3 +2494,18 @@ instead of the server's. Every 2 minutes (CC114's timer) it runs five steps in t
   laptop. `conduct on|off`, `auto-approve`, `auto-start` and `adopt` act on the laptop's own config and conductor.
 
 Tests: `tests/test_laptop_conduct_cc116.py`.
+
+## Failed deploy windows explain themselves (CC137, 2026-12-10)
+
+- A failed `deploy-run` prints one machine line, `FAILED: {json}`: `class` (`memory`, `command`, `proof`, `other`,
+  `not-ready`, `migrations`, `locked`), `step`/`of`/`unit` when a step ran, `reason` (at most 160 characters),
+  `live`, `not_live` and `continue` (`prompt_run.continue_command`: the owner's `/deploy`, with what comes first).
+  Never the owner's quote. A failed step also writes it as `failure` in its deploy record.
+- `deploy_windows.py` reads the last `FAILED:` line of the run's log (`read_failure`): the day's report line names
+  the step, the reason and class, what is live and not, the continue command and the log; a log with no such line
+  keeps the old `deploy-run EXIT=<n> (log …)` text. "Never rerun without the owner" stays.
+- `board.json` `last_deploy` adds `class`, `step` and `continue`; the Needs-you deploy row's `do` is the continue
+  command (old records keep `/cc deploy-ready`).
+- The 10 failed windows of 11-19..12-06: `reports/cc137-failed-windows.md` (all 10 the memory floor; fix prompt CC144).
+
+Tests: `tests/test_deploy_run_failure_result.py`.

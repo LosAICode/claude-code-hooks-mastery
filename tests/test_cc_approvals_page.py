@@ -103,6 +103,13 @@ def test_a_retry_says_retry_sent_but_still_writes_approve():
     assert 'send(c, "approve", "")' in SCRIPT
 
 
+def test_a_cc131_stalled_card_is_adopt_or_stop_with_no_reply():
+    assert 'c.kind === "stalled"' in SCRIPT
+    assert 'return ["Adopt", null, "Stop"]' in SCRIPT
+    assert "if (chg) row.append(b2)" in SCRIPT  # no reply box for it
+    assert '"stalled"' in re.search(r"const KNOWN = new Set\(\[[^\]]*\]\)", SCRIPT).group(0)
+
+
 @pytest.mark.parametrize("shape", [
     'db.doc("answers/" + c.id).set({ kind, text: text || "", at: new Date().toISOString(), prompt: c.ref })',
     'db.doc("starts/" + startId(r.ref)).set({ ref: r.ref, at: new Date().toISOString(), op })',

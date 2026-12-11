@@ -14,7 +14,9 @@ even-hour git auto-sync and of the 21:00 night). One window:
    WAIT (verify gap, untested, migration, hold, freeze, merge state, uncommitted unit files, main line) stops the
    window at once: it needs a session or the owner, and the report says which.
 5. OK → ``deploy_launch.sh "<standing OK> (window HH:MM)"`` with ``CC_DEPLOY_ACTOR=window HH:MM`` (the deploy
-   record's session), then waits for ``EXIT=`` in its log. A failed run is reported and never rerun here.
+   record's session), then waits for ``EXIT=`` in its log. A failed run is reported and never rerun here, except
+   CC144: a run that stopped on the memory floor with nothing restarted (``FAILED:`` class ``memory``, nothing live)
+   is a retryable WAIT like those in 4: deploy-ready is read again and the run launched again within the same budget.
 6. CC120 (owner 12-06): after ``EXIT=0`` and the log's "deploy done: commits to main are open again" line, push
    neurogen main to GitHub, fast-forward only (``merge-base --is-ancestor origin/main main``): never ``--force``, never
    a merge in the live tree. If GitHub has commits main lacks, the record says so and the owner decides.
@@ -171,6 +173,38 @@ def read_exit(log: str, sleep: Callable[[float], None] = time.sleep, clock: Call
         sleep(15)
 
 
+FAILED_PREFIX = "FAILED: "  # CC137: prompt_run.FAILED_PREFIX (this script imports nothing of the command center)
+
+
+def read_failure(log: str) -> dict[str, Any] | None:
+    """CC137: the last ``FAILED: {json}`` line deploy-run wrote to its log, or None (no line, a bad line, no log)."""
+    try:
+        lines = Path(log).read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.startswith(FAILED_PREFIX):
+            try:
+                got = json.loads(line[len(FAILED_PREFIX):])
+            except ValueError:
+                return None
+            return got if isinstance(got, dict) else None
+    return None
+
+
+def failure_text(f: dict[str, Any]) -> str:
+    """CC137: the report line's words for a failed run: where it stopped, why, what is live, how to continue."""
+    if f.get("unit"):
+        where = f"at step {f.get('step')} of {f.get('of')} ({f['unit']})"
+    else:
+        where = "before any restart"
+    text = f"deploy-run stopped {where}: {f.get('reason') or 'no reason given'} [{f.get('class') or 'other'}]"
+    if f.get("unit"):
+        text += (f"; live: {', '.join(f.get('live') or []) or 'none'}"
+                 f"; not live: {', '.join(f.get('not_live') or []) or 'none'}")
+    return text + f"; continue: {f.get('continue') or '/deploy'}"
+
+
 def deploy_done(log: str) -> bool:
     """CC120: the run's log closed its restart window with "deploy done" (the "window open" lines only quote it)."""
     try:
@@ -221,6 +255,7 @@ class Window:
         self.launch = launch
         self.read_exit = read_exit
         self.deploy_done = deploy_done
+        self.read_failure = read_failure
         self.push = push_main
         self.lock_held = lock_held
         self.sleep = time.sleep
@@ -268,30 +303,42 @@ class Window:
                 self.say(f"window {self.when}: WAIT {wait_text(waits)}; reading again in {int(every // 60)} min")
                 self.sleep(every)
                 continue
-            break
-        full = f"{quote} (window {self.when})"
-        if self.dry_run:
-            self.say(self.dry_plan(full) or "")
-            return self._end(rec, "would ship", f"{len(rec['units'])} units: {', '.join(rec['units'])}")
-        rc, got = self.launch(full, f"window {self.when}")
-        if rc is not None:
-            return self._end(rec, "failed", f"deploy_launch.sh could not start (exit {rc}): {got.strip()}",
+            full = f"{quote} (window {self.when})"
+            if self.dry_run:
+                self.say(self.dry_plan(full) or "")
+                return self._end(rec, "would ship", f"{len(rec['units'])} units: {', '.join(rec['units'])}")
+            rc, got = self.launch(full, f"window {self.when}")
+            if rc is not None:
+                return self._end(rec, "failed", f"deploy_launch.sh could not start (exit {rc}): {got.strip()}",
+                                 needs="owner")
+            rec["log"] = got
+            code = self.read_exit(got)
+            if code == 0:
+                why = f"{len(rec['units'])} units: {', '.join(rec['units'])}"
+                if self.deploy_done(got):
+                    rec["push"], line = self.push()
+                    why += f"; main {rec['push']} to GitHub: {line}"
+                else:
+                    rec["push"] = "not pushed"
+                    why += f'; main not pushed: the log has no "{DONE_LINE}" line'
+                return self._end(rec, "shipped", why, needs=None if rec["push"] == "pushed" else "owner")
+            if code is None:
+                return self._end(rec, "failed", f"no EXIT= in {got} after {RUN_WAIT_S // 60} min", needs="owner")
+            f = self.read_failure(got)
+            if f:
+                rec["failure"] = {**f, "log": got}
+            if f and f.get("class") == "memory" and f.get("live") == []:  # CC144: nothing restarted, memory passes
+                if self.clock() + every > until:
+                    return self._end(rec, "wait", f"{failure_text(f)} (still after {self.tries} reads; next window)")
+                self.say(f"window {self.when}: WAIT {failure_text(f)}; reading again in {int(every // 60)} min")
+                rec.pop("failure", None)  # a later launch that ships leaves no stale failure in the record
+                self.sleep(every)
+                continue
+            if f:
+                return self._end(rec, "failed", f"{failure_text(f)}; log {got}; never rerun without the owner",
+                                 needs="owner")
+            return self._end(rec, "failed", f"deploy-run EXIT={code} (log {got}); never rerun without the owner",
                              needs="owner")
-        rec["log"] = got
-        code = self.read_exit(got)
-        if code == 0:
-            why = f"{len(rec['units'])} units: {', '.join(rec['units'])}"
-            if self.deploy_done(got):
-                rec["push"], line = self.push()
-                why += f"; main {rec['push']} to GitHub: {line}"
-            else:
-                rec["push"] = "not pushed"
-                why += f'; main not pushed: the log has no "{DONE_LINE}" line'
-            return self._end(rec, "shipped", why, needs=None if rec["push"] == "pushed" else "owner")
-        if code is None:
-            return self._end(rec, "failed", f"no EXIT= in {got} after {RUN_WAIT_S // 60} min", needs="owner")
-        return self._end(rec, "failed", f"deploy-run EXIT={code} (log {got}); never rerun without the owner",
-                         needs="owner")
 
     decide = staticmethod(decide)
 
