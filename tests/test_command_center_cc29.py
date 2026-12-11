@@ -34,10 +34,12 @@ def deployed(r, name, pid, when, **extra):
     write_prompt(r, f"agents/{name}", {"id": pid, "status": "deployed", "deployed": f'"{when}"', **extra}, DONE_WHEN)
 
 
-def sweep_file(r, date, status, issue=None):
+def sweep_file(r, date, status, issue=None, session=None):
     meta = {"module": "ops", "id": pm.sweep_id(date), "kind": "proof-sweep", "sweep_date": f'"{date}"', "status": status}
     if issue:
         meta["issue"] = f'"{issue}"'
+    if session:
+        meta["session_id"] = session
     write_prompt(r, f"Ops/Ops-{pm.sweep_id(date)}-Proof-Sweep.md", meta)
 
 
@@ -65,9 +67,10 @@ def morning_dirs(tmp_path, monkeypatch):
 
 # --- Do 4: the proof sweep --------------------------------------------------------------------------------
 
-def test_sweep_lists_every_deployed_prompt_once_oldest_first_with_its_issue(box, gh, capsys):
-    deployed(box, "Agents-A4-X.md", "A4", "2026-10-25T09:00:00", proof='"probe 321 sees the menu"',
-             needs_owner='"one real SMS (~2 cr)?"')
+def test_sweep_lists_free_hand_deployed_prompts_once_oldest_first_with_its_issue(box, gh, capsys):
+    # CC129: a sweep lists only free-hand proofs; one waiting on the owner (A5) is counted, never listed
+    deployed(box, "Agents-A5-X.md", "A5", "2026-10-21T09:00:00", needs_owner='"one real SMS (~2 cr)?"')
+    deployed(box, "Agents-A4-X.md", "A4", "2026-10-25T09:00:00", proof='"probe 321 sees the menu"')
     deployed(box, "Agents-A3-X.md", "A3", "2026-10-20T09:00:00", proof_owed='"2026-10-20T09:00:00"', needs_owner="no")
     assert run("proof-sweep") == 0
     text = (box / SWEEP).read_text()
@@ -77,7 +80,7 @@ def test_sweep_lists_every_deployed_prompt_once_oldest_first_with_its_issue(box,
     assert "agents/A1" not in body and "agents/A2" not in body  # on-main: not live yet
     assert "(proof owed)" in body.split("agents/A4")[0]  # A3 had no live holder at deploy
     assert "Proof on record: probe 321 sees the menu" in body
-    assert body.count("Waits on the owner:") == 1 and "Waits on the owner:** one real SMS (~2 cr)?" in body
+    assert "agents/A5" not in text and "Not in this batch: 1 owner" in text
     assert "No proof written down" in body.split("agents/A4")[0]
     assert "we don't rush through proofs" in text  # the owner's words, verbatim
     meta = meta_of(box, SWEEP)
@@ -103,7 +106,7 @@ def test_sweep_keeps_a_claimed_sweep_and_dry_run_writes_nothing(box, gh, capsys)
 
 def test_sweep_supersedes_an_older_pending_sweep_and_closes_its_issue(box, gh, capsys):
     sweep_file(box, "2026-10-29", "pending", issue="970")
-    sweep_file(box, "2026-10-28", "running")  # a session has it: left alone
+    sweep_file(box, "2026-10-28", "running", session=LIVE_SID)  # a live session has it: left alone (CC129)
     assert run("proof-sweep", "--no-commit") == 0
     old = meta_of(box, "docs/Prompts/Ops/Ops-PS20261029-Proof-Sweep.md")
     assert old["status"] == "superseded" and SWEEP in old["notes"]

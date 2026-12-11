@@ -21,8 +21,8 @@ are deployed, and which wait on the owner. The data is the prompt files themselv
 | `/cc proofs [--carry-candidates]` | Deployed prompts and their owed proof: proved, free, unknown, paid, owner / the proven ones with an owner item | no |
 | `/cc inbox [--mine]` | Every open owner ask, oldest first / this session's Tell: lines | no |
 | `/cc morning [--dry-run]` | The morning summary (the SessionStart text); `--write` also closes the night-proven fixes and the open issues of closed prompts | `--write` |
-| `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue (all deployed prompts) | yes |
-| `/cc land-sweep` | CC55: writes today's `Ops-LS<date>-Land-Sweep.md` + issue (every stalled landing: salvage, rebase, needs owner) | yes |
+| `/cc proof-sweep` | Writes today's `Ops-PS<date>-Proof-Sweep.md` + issue: a batch of at most 15 free-hand proofs with a cursor, an unfinished sweep's unreached refs first (CC129) | yes |
+| `/cc land-sweep` | CC55: writes today's `Ops-LS<date>-Land-Sweep.md` + issue: a batch of at most 15 stalled landings (salvage, rebase, needs owner) with a cursor (CC129) | yes |
 | `/cc night-fixes` | Writes one NF fix prompt per new nightly failure | yes |
 | `/cc tidy`, `sort`, `audit`, `issues`, `board-check`, `map-check` | Housekeeping: stale claims, misfiled prompts, data problems, GitHub mismatches; `tidy` closes closed prompts' open issues | `tidy`/`sort` yes |
 | `/cc set / claim / run` | Move a prompt's status (`done --carry` opens an Owner to-do) / attach a session / claim for this session | yes |
@@ -86,6 +86,8 @@ Flat `key: value` lines (YAML-compatible; lists as `[a, b]`; a value a YAML read
 | `tests_red` | CC52, the fail-first proof of an app-repo landing: `"<SUMMARY> · <red .json> · <merge base>"` (`set --red`: a `run_tests.py --out` run of the branch's test files on the merge base, one failing, BROKEN counts) or `"none: <why>"` (`--no-red`). `set … on-main` refuses a prompt with a commit in the prompts repo without one, unless it has `tests_red` already or lands `--no-tests`; hooks-repo prompts are exempt |
 | `proof` | recommended for a new prompt (optional for old ones): what proves it live (script, probe account, cost); else `proofs` uses the first "live" bullet under `## Done when` |
 | `proof_cmd`, `proof_account` | CC47: the free probe that proves it, as argv (a script under the live tree's `tests/browser/` or `tests/live_probes/`; `{out}` = its output dir), and the probe account(s) whose cookie it reads on stdin (318 320 321 322 323). Written with `set … --proof-cmd/--proof-account`, which refuses anything else; deploy-run runs it after the restart and sets done on a pass |
+| `proof_class` | CC128: how the proof is done: `free-cmd`, `free-hand`, `paid`, `owner` or `event` (absent = guessed from the cost, `needs_owner`, `proof_cmd` and the proof text). CC129: `set … --proof-class <class>` writes it (any other value is refused) |
+| `batch`, `cursor`, `carried`, `carried_out`, `carried_to` | CC129, on a generated proof or land sweep: the refs it owns (at most 15), the refs whose outcome is written (`set … running --cursor <ref>`), how many it carried in, the refs it handed to a newer sweep, and on a superseded one the sweep id its last unreached refs went to. Unreached = batch − cursor − carried_out. See "Batches" under the morning |
 | `after`, `run_last` | optional: `[ID, …]` (or `module/ID`, CC48) that must be done first besides `depends_on`; `true` = not while another prompt of the module runs or is on a branch. Without them `next` reads "Run after <ID>" / "Run last" in the body (a quoted mention is not a hint) |
 | `priority` | optional: `high` ranks first in `top`, `low` last; any other value is flagged and ignored (the owner's override, CC16) |
 | `holder`, `branch` | CC108: `holder: laptop` + `branch: laptop/<name>` on a `pending` prompt = held for laptop hand work (`claim <ref> --laptop`; see "Laptop work"). `claim --release` removes both; `adopt-branch` removes `holder` and keeps `branch` (then the worktree's branch) |
@@ -112,7 +114,8 @@ python3 scripts/command_center.py --board         # rewrite the status block of 
 python3 scripts/command_center.py --html          # write the HTML page now (prompts.html, default ~/.claude/session-tracker/command-center.html; CC19: rewritten by itself too)
 python3 scripts/command_center.py set <ID|module/ID|file> <status> [--commit SHA]… [--deployed TS] [--notes TEXT | --add-note TEXT | --replace-notes TEXT] [--expect-status S] [--force WHY] [--needs-owner TEXT] [--proof TEXT]
                                   [--tests FILE|DIR|TEXT [--tested SHA] | --no-tests WHY] [--red FILE | --no-red WHY] [--progress N[/M] [text …]]
-                                  [--clear KEY]… [--comment] [--close] [--no-commit]
+                                  [--clear KEY]… [--comment] [--close] [--no-commit] [--proof-class CLASS]
+                                  a proof or land sweep: [--cursor REF] (CC129: REF of its batch: has its outcome written)
                                   done|skipped|superseded: [--dry-run] [--keep-worktree]; done: [--no-deploy WHY]
 python3 scripts/command_center.py run <path|module/ID> [--no-commit]      # claim it for THIS session (CC35): the README's `run <path>`, typed in Bash
 python3 scripts/command_center.py claim <ref> [--session SID] [--no-commit] # attach a live session by hand (running + session_id + its Stop gate),
@@ -613,14 +616,44 @@ Split by the owner on 11-09: the parts below landed in CC29; the night's fix pro
 tidy step and the `ops_watch` push are CC29b (next section). Logic in `scripts/prompt_morning.py`.
 
 - **`proof-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes one generated prompt,
-  `Ops/Pending/Ops-PS<yyyymmdd>-Proof-Sweep.md` (`kind: proof-sweep`, `sweep_date:`), listing every `deployed`
-  prompt once, oldest deploy first. Each row says when it was deployed and how many days ago, whether its session was
-  gone at deploy (`proof_owed`), what it waits on the owner for (`needs_owner`), and the proof on record, or "No proof
-  written down". The rules are PS1's (the owner's 11-06 conditions verbatim, 0 credits). It creates the prompt's issue
-  (`[Ops] PS<yyyymmdd>: morning proof sweep <date>`) and commits the file with a pathspec. Run again the same day, it
-  rewrites a sweep that is still `pending` and keeps its issue; once a session has claimed it, it refuses. An older
-  sweep still `pending` becomes `superseded` (its issue closed with a pointer). The id, not the date, ends the file
-  name, because `scan()` takes a trailing `-10-29` for a dated twin of one prompt.
+  `Ops/Pending/Ops-PS<yyyymmdd>-Proof-Sweep.md` (`kind: proof-sweep`, `sweep_date:`). Each row says when it was
+  deployed and how many days ago, whether its session was gone at deploy (`proof_owed`), and the proof on record, or
+  "No proof written down". The rules are PS1's (the owner's 11-06 conditions verbatim, 0 credits). It creates the
+  prompt's issue (`[Ops] PS<yyyymmdd>: morning proof sweep <date>`) and commits the file with a pathspec. The id, not
+  the date, ends the file name, because `scan()` takes a trailing `-10-29` for a dated twin of one prompt.
+- **Batches (CC129, 2026-12-10).** Before, a sweep listed every deployed prompt (160 on 12-09); no session finished
+  one, and the next morning superseded it with its refs unreached. Now a sweep owns `batch:` (at most `BATCH_MAX` =
+  15 refs) and `cursor:` (the refs whose outcome is written; `scripts/prompt_morning.py`):
+  - Only class `free-hand` proofs are listed (`prompt_plan.proof_row`, CC128), oldest deploy first. The other
+    classes are counted in one line, "Not in this batch: N owner, N paid, …: see `command_center.py proofs`", and a
+    sweep never attempts them.
+  - Per ref, exactly one of four outcomes is written with `set` before the next starts: done (`--proof … --close`),
+    a fix prompt named in `--notes`, an owner question (`--needs-owner`), or a paid proof (`--proof-class paid`,
+    a `set` flag checked against `PROOF_CLASSES`). Then `set ops/PS<date> running --cursor <ref>` appends the ref
+    to `cursor:` (refused for a ref outside the batch) and sets `progress: n/<batch>`.
+  - A session that runs short stops at a ref boundary and sets the sweep `pending`: the cursor is the handoff. A
+    sweep is never `blocked` for a context limit. Cursor = batch → `set ops/PS<date> done`.
+  - The next generator (`write_sweep`, shared with the land sweep): an older open sweep that is `running` or
+    `blocked` and whose session is gone (`live_sid` None) goes back to `pending` with its batch and cursor, note
+    "session <sid8> gone: back to pending with its cursor". One a live session holds is not touched, and its refs stay
+    out of the new batch; so do the refs of an older sweep in any other status, and of one whose write fails (a
+    session claimed it meanwhile: the batch is re-planned without it). Every older `pending` sweep gives its
+    unreached, still-eligible refs first (oldest sweep first; a sweep from before CC129 with no `batch:` uses its
+    `- **ref**` lines) and records them in `carried_out:`. Only when nothing is left to carry (a ref that is no
+    longer eligible counts as resolved) does it become `superseded` with `carried_to: <new id>` and "superseded by
+    <path>: N unreached refs carried to <new id>" (its issue closed with the same words); otherwise it stays
+    `pending` with "N of M unreached carried to <new id>; K still to carry", and its remaining refs go first the
+    next day. No sweep is superseded with refs unreached. The rest of the batch is filled oldest first. The new
+    file is written first, then the older sweeps.
+  - A ref in the `cursor:` of a sweep of the same kind dated within `RESWEEP_DAYS` = 7 days is skipped: its outcome
+    stands. Refs over the cap stay in the pool for the next batch.
+  - `--cursor` writes only if the cursor is still what `set` read, so two sessions moving it at once cannot lose
+    one (the second is refused; run it again).
+  - Today's own sweep: `pending` with an empty cursor is rewritten (its issue kept, the refs it carried in kept
+    first); `pending` with a cursor was
+    started, so it is left as it is (exit 0, says why); any other status means a session has it (exit 1).
+  - The frontmatter's `carried:` counts the refs carried in; the morning summary, the `/cc` header and the report's
+    "Today's sweep" name the batch ("sweep PS<date>: 15 refs, 3 carried"); "proofs owed" stays the full count.
 - **Queue lanes** (`top`, `/cc-top`, the /cc Top 5) come before every other rule: a **fix task** (any open prompt
   with `fix_for: "<night> <node id>"`, which CC29b's night fix prompts write), then **today's proof sweep**, then the
   usual order. Rows carry `lane` (0, 1, 2).
@@ -1330,10 +1363,15 @@ were in `/cc` itself:
   for a conflicting one (above). Each next step names the branch and worktree. 26 of 32 rows were "needs owner"
   before.
 - **`land-sweep [--date D] [--dry-run] [--no-issue] [--no-commit]`** writes `Ops/Pending/Ops-LS<yyyymmdd>-Land-Sweep.md`
-  (`kind: land-sweep`, `sweep_date:`) and its issue. It lists every stalled prompt of the salvage pass: salvage
-  first, then rebase, then needs owner (with the question), oldest first. Each row carries its full `run` line. It
-  follows the proof sweep's rules (`write_sweep`): an older pending sweep is superseded and its issue closed, and a
-  claimed one is never rewritten (exit 1). Its session triages: no merge, no restart. Each landing is one fresh
+  (`kind: land-sweep`, `sweep_date:`) and its issue. It lists a batch of at most 15 stalled prompts of the salvage
+  pass (CC129): salvage first, then rebase, then needs owner (with the question), oldest first. Each row carries its
+  full `run` line. It follows the proof sweep's batch rules (`write_sweep`, above): `batch:` and `cursor:`, an
+  unfinished sweep's unreached refs first and that sweep `superseded` with `carried_to:`, a gone session's sweep
+  back to `pending`, a live-held one untouched, the 7-day cursor skip, and a claimed one never rewritten (exit 1).
+  Each landing ends with its concrete next command written into THAT prompt's notes (`LS<date> next: cc conduct add
+  <ref>`, `… adopt <ref>` for a laptop branch (`adopt-branch`), `… owner applies migration <revision>`), then
+  `set ops/LS<date> running --cursor <ref>`. The sweep only writes these commands; it runs none of them. Its
+  session triages: no merge, no restart. Each landing is one fresh
   session. The morning chain writes it after the proof sweep.
 - **Finish first.** In `status <module>`, a branch that no session has held for 3 days and whose salvage outcome is
   `salvage` or `rebase` is **Run next** ("land it"), oldest first. An owner question, uncommitted work or an unknown
