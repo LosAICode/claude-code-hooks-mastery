@@ -19,7 +19,8 @@ from test_prompt_desk import desk_config
 INPUT = "Claude is waiting for your input"
 PERMISSION = "Claude needs your permission to use Bash"
 FIELDS = {"sid", "sid_full", "origin", "ref", "title", "group", "why", "stage", "tty", "process", "mem_mb", "started",
-          "last_seen", "last_tool", "last_text", "cwd", "branch", "last_commit", "watch"}
+          "last_seen", "last_tool", "last_text", "cwd", "branch", "last_commit", "watch",
+          "model", "effort", "effort_off"}  # CC133
 GROUPS = ("working", "waits_for_you", "stalled", "idle", "parked")
 
 
@@ -51,9 +52,11 @@ def ask(n, ref, kind="question", text="", **kw):
     return {"id": f"a{n}", "session_id": sid(n), "prompt": ref, "kind": kind, "text": text, "answer_kind": None, **kw}
 
 
-def build(agents=(), conductor=None, trackers=(), asks=(), background=None, activity=None, mem=None, live=None):
+def build(agents=(), conductor=None, trackers=(), asks=(), background=None, activity=None, mem=None, live=None,
+          **kw):
     return cc.desk_session_rows(conductor or {}, list(trackers), live or {}, {}, T, {}, {}, background or {},
-                           agents=list(agents), asks=list(asks), titles={}, activity=activity or {}, mem=mem or {})
+                           agents=list(agents), asks=list(asks), titles={}, activity=activity or {}, mem=mem or {},
+                           **kw)
 
 
 def only(**kw):
@@ -171,9 +174,49 @@ def test_tail_activity_gives_the_tools_description_never_its_command(tmp_path):
     got = ps.tail_activity(str(path))
     assert got == {"last_text": "Running the tests.", "last_tool": "Bash: Run the tests",
                    "last_seen": iso(datetime.fromisoformat("2026-10-30T19:00:00+00:00").timestamp()),
-                   "branch": "ops-x", "cwd": "/w"}
+                   "branch": "ops-x", "cwd": "/w", "model": "", "effort": ""}
     assert ps.last_text(str(path)) == "Running the tests."
     assert ps.tail_activity(str(tmp_path / "none")) == {}
+
+
+def test_tail_activity_gives_the_last_main_lines_model_and_effort(tmp_path):  # CC133
+    def line(model, effort=None, **kw):
+        row = {"type": "assistant", "timestamp": "2026-10-30T19:00:00.000Z",
+               "message": {"model": model, "content": [{"type": "text", "text": "x"}]}, **kw}
+        return json.dumps({**row, "effort": effort} if effort else row)
+    path = tmp_path / "t.jsonl"
+    path.write_text("\n".join([line("claude-fable-5-1", "low"), line("claude-opus-5-5", "high"),
+                               line("claude-sonnet-4-6", "low", isSidechain=True)]))
+    got = ps.tail_activity(str(path))
+    assert (got["model"], got["effort"]) == ("claude-opus-5-5", "high")
+    path.write_text(line("claude-opus-5-5"))  # a line without effort: the model alone
+    assert (ps.tail_activity(str(path))["model"], ps.tail_activity(str(path))["effort"]) == ("claude-opus-5-5", "")
+
+
+OPUS_AT = {"high": {"model": "claude-opus-5-5", "effort": "high"}, "medium": {"model": "claude-opus-5-5",
+                                                                             "effort": "medium"}}
+
+
+def test_a_conductor_build_at_another_effort_is_marked():  # CC133
+    r = only(agents=[row(1, status="busy", pid=1)], conductor=con(1, "ops/CC1", state="working"),
+             activity={sid(1): OPUS_AT["high"]})
+    assert (r["model"], r["effort"], r["effort_off"]) == ("claude-opus-5-5", "high", True)
+    assert r["why"].endswith(" ⚠ build at high (rule: medium)")
+    r = only(agents=[row(1, status="busy", pid=1)], conductor=con(1, "ops/CC1", state="working"),
+             activity={sid(1): OPUS_AT["high"]}, build_effort="high")  # the configured rule wins
+    assert r["effort_off"] is False and "⚠" not in r["why"]
+
+
+@pytest.mark.parametrize("kw", [
+    dict(conductor=con(1, "ops/CC1", state="working"), activity={sid(1): OPUS_AT["medium"]}),  # at the rule
+    dict(conductor=con(1, "ops/CC1", state="working", stage="plan"), activity={sid(1): OPUS_AT["high"]}),  # a plan
+    dict(activity={sid(1): OPUS_AT["high"]}),  # a hand session
+    dict(conductor=con(1, "ops/CC1", state="working"), activity={}),  # effort unknown
+])
+def test_no_mark_at_the_rule_in_a_plan_on_a_hand_session_or_unknown(kw):  # CC133
+    r = only(agents=[row(1, status="busy", pid=1)], **kw)
+    assert r["effort_off"] is False and "⚠ build" not in r["why"]
+    assert r["effort"] == (kw["activity"].get(sid(1)) or {}).get("effort", "")
 
 
 def test_board_hash_ignores_sessions(cbox, tmp_path, monkeypatch):

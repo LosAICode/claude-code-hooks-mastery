@@ -1279,6 +1279,7 @@ def usage_view(view: View) -> dict[str, Any] | None:
     except (TypeError, ValueError, AttributeError):  # a bad config value or a hand-edited cache never breaks /cc
         return {"line": "Plan week: unreadable usage cache or prompts.usage config ⚠", "hygiene": [], "summary": None}
     out["sessions"] = session_usage_rows(cache, view.now)
+    mark_conductor_builds(view, out["sessions"])
     if ucfg.get("digest"):  # CC25: the hourly digest, for the --html card only
         d = uc.load(str(ucfg["digest"]))
         if d:
@@ -1287,9 +1288,25 @@ def usage_view(view: View) -> dict[str, Any] | None:
     return out
 
 
+def mark_conductor_builds(view: View, rows: dict[str, dict[str, Any]]) -> None:
+    """CC133: a usage row whose session is a conductor session at stage ``build`` gains ``stage`` and the rule's
+    ``build_effort`` (``prompt_conduct.config``), so ``usage_parts`` can mark a build off its effort. An unreadable
+    conductor state or config marks nothing."""
+    import prompt_conduct as pcd
+
+    try:
+        build_effort = str(pcd.config(view.spec).get("build_effort") or "")
+        for e in pcd.load_state()["sessions"].values():
+            row = rows.get(str(e.get("sid") or ""))
+            if row is not None and e.get("stage") == "build":
+                row.update(stage="build", build_effort=build_effort)
+    except (AttributeError, TypeError, ValueError):
+        return
+
+
 def session_usage_rows(cache: dict[str, Any] | None, now: float) -> dict[str, dict[str, Any]]:
-    """CC24: the cache's per-session rows, flat (``ctx``, ``model``, ``cost_today``, ``code_edits``). A cache from
-    another day keeps the context and model but drops the cost, which was yesterday's."""
+    """CC24: the cache's per-session rows, flat (``ctx``, ``model``, ``effort`` (CC133), ``cost_today``,
+    ``code_edits``). A cache from another day keeps the context and model but drops the cost, which was yesterday's."""
     rows = (cache or {}).get("sessions")
     if not isinstance(rows, dict):
         return {}
@@ -1299,7 +1316,7 @@ def session_usage_rows(cache: dict[str, Any] | None, now: float) -> dict[str, di
         if not isinstance(s, dict):
             continue
         last = s.get("last") if isinstance(s.get("last"), dict) else {}
-        out[str(sid)] = {"ctx": last.get("ctx"), "model": last.get("model"),
+        out[str(sid)] = {"ctx": last.get("ctx"), "model": last.get("model"), "effort": str(last.get("effort") or ""),
                          "cost_today": s.get("cost_today") if same_day else None,
                          "code_edits": list(s.get("code_edits") or [])}
     return out
@@ -5710,12 +5727,14 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
                       live: dict[str, dict[str, Any]], holders: dict[str, tuple[str, str]], now: float,
                       refs: dict[str, tuple[str, str]], stages: dict[str, tuple[str, str]],
                       background: dict[str, str], *, agents: list[dict[str, Any]], asks: list[dict[str, Any]],
-                      titles: dict[str, str], activity: dict[str, dict[str, str]], mem: dict[str, int]
-                      ) -> dict[str, Any]:
+                      titles: dict[str, str], activity: dict[str, dict[str, str]], mem: dict[str, int],
+                      build_effort: str = "medium") -> dict[str, Any]:
     """CC87: ``board.json``'s ``sessions``: ``{counts, rows}``, one row per session that ``claude agents --json`` lists
     (``listed_agents``) or the conductor holds, process or not. Takes ``working_rows``' inputs, the tick's agents and
     asks, ``activity`` ({sid: ``prompt_sync.tail_activity``}) and ``mem`` ({sid: MB}). The tracker record wins; the
-    transcript fills what it lacks (a conductor session has none). Groups: ``session_group``."""
+    transcript fills what it lacks (a conductor session has none). Groups: ``session_group``. CC133: each row has the
+    transcript's last ``model`` and ``effort``; a conductor build at another effort than ``build_effort`` has
+    ``effort_off`` and the mark at the end of ``why``."""
     import prompt_conduct as pcd
     import prompt_sync as ps
 
@@ -5746,11 +5765,14 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
             ref, title = holders.get(sid) or ps.session_ref(t, refs, None)
         mine = [a for a in open_asks if (sid and a.get("session_id") == sid) or (e and a.get("prompt") == ref)]
         group, why = session_group(e, agent, t, mine[-1] if mine else None, background.get(sid, ""), now)
+        effort = str(act.get("effort") or "")
+        mark = cc_render.effort_mark(str((e or {}).get("stage") or ""), effort, build_effort) if e else ""
         started = (agent or {}).get("startedAt")
         rows.append({
             "sid": sid[:8], "sid_full": sid, "origin": origin, "ref": ref,
             "title": title or ps.redact(" ".join(str(t.get("task") or name).split()))[:120],
-            "group": group, "why": why, "stage": str((e or {}).get("stage") or stages.get(ref, ("", ""))[0]),
+            "group": group, "why": f"{why} {mark}" if mark else why,
+            "stage": str((e or {}).get("stage") or stages.get(ref, ("", ""))[0]),
             "tty": (live.get(sid) or {}).get("tty") or None, "process": bool((agent or {}).get("pid")),
             "mem_mb": mem.get(sid),
             "started": _iso(started / 1000) if isinstance(started, (int, float)) else str(t.get("started") or ""),
@@ -5760,7 +5782,8 @@ def desk_session_rows(conductor_sessions: dict[str, dict[str, Any]], tracker_ses
             "cwd": str(t.get("worktree") or act.get("cwd") or (agent or {}).get("cwd") or ""),
             "branch": str(t.get("branch") or act.get("branch") or ""),
             "last_commit": ps.redact(t.get("last_commit") or "")[:160],
-            "watch": (watch / f"{sid[:8]}.json").is_file() if sid else False})
+            "watch": (watch / f"{sid[:8]}.json").is_file() if sid else False,
+            "model": str(act.get("model") or ""), "effort": effort, "effort_off": bool(mark)})
     rows.sort(key=lambda r: (SESSION_GROUPS.index(r["group"]), r["ref"], r["sid_full"]))
     counts = {g: sum(r["group"] == g for r in rows) for g in SESSION_GROUPS}
     return {"counts": {**counts, "total": len(rows)}, "rows": rows}
@@ -5771,6 +5794,7 @@ def sessions_block(view: View, agents: list[dict[str, Any]], state: dict[str, An
     """CC87: ``desk_session_rows`` with this tick's inputs read: the asks (this tick's own too), the end of each row's
     transcript and each live process's resident memory."""
     import prompt_asks as pa
+    import prompt_conduct as pcd
     import prompt_quote as pqt
     import prompt_sync as ps
 
@@ -5794,7 +5818,8 @@ def sessions_block(view: View, agents: list[dict[str, Any]], state: dict[str, An
         sessions, view.sessions, live, holders, view.now, refs,
         {r: (str(p.status or ""), str(p.meta.get("updated") or "")) for r, p in by_ref.items()}, background,
         agents=[a for a in agents if a in listed or a.get("name") in names or a.get("sessionId") in sids],
-        asks=pa.load(), titles={r: ps.redact(p.title or p.name) for r, p in by_ref.items()}, activity=activity, mem=mem)
+        asks=pa.load(), titles={r: ps.redact(p.title or p.name) for r, p in by_ref.items()}, activity=activity, mem=mem,
+        build_effort=str(pcd.config(view.spec).get("build_effort") or ""))  # CC133
 
 
 def hand_lines(now: float, hand: list[dict[str, Any]]) -> str:
