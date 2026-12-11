@@ -262,3 +262,120 @@ def test_the_summary_names_a_batch_of_at_most_15_and_the_full_owed_count(box, gh
     head = capsys.readouterr().out.splitlines()[0]
     assert head.startswith(f"Morning {TODAY}: 20 proofs owed")
     assert "sweep PS20261030: 15 refs, 2 carried" in head
+
+
+# --- review fixes: nothing is superseded with refs unreached, reruns and races keep the carry ------------------------
+
+
+def test_an_old_sweep_over_the_cap_stays_pending_with_carried_out_and_carries_the_rest_next_day(box, gh, capsys):
+    free_hand(box, 25)
+    old = sweep_at(box, "2026-10-29", "pending", batch=refs(*range(5, 25)), cursor=[])
+    assert run("proof-sweep", "--no-commit") == 0
+    assert meta_of(box, SWEEP)["batch"] == refs(*range(5, 20))
+    o = meta_of(box, old)
+    assert o["status"] == "pending" and o["carried_out"] == refs(*range(5, 20))
+    assert "15 of 20 unreached carried to PS20261030; 5 still to carry" in o["notes"]
+    assert pm.unreached(cc.find_prompt(view(), "ops/PS20261029")) == refs(*range(20, 25))
+    assert run("proof-sweep", "--date", "2026-10-31", "--no-commit") == 0
+    nxt = meta_of(box, "docs/Prompts/Ops/Ops-PS20261031-Proof-Sweep.md")["batch"]
+    assert nxt[:5] == refs(*range(20, 25))  # the old sweep's remaining refs first, none listed twice
+    o = meta_of(box, old)
+    assert o["status"] == "superseded" and o["carried_to"] == "PS20261031"
+
+
+def test_a_second_old_sweep_that_got_no_room_stays_pending(box, gh, capsys):
+    free_hand(box, 40)
+    a = sweep_at(box, "2026-10-28", "pending", batch=refs(*range(20, 35)), cursor=[])
+    b = sweep_at(box, "2026-10-29", "pending", batch=refs(35, 36), cursor=[])
+    assert run("proof-sweep", "--no-commit") == 0
+    assert meta_of(box, SWEEP)["batch"] == refs(*range(20, 35))
+    assert meta_of(box, a)["status"] == "superseded"
+    mb = meta_of(box, b)
+    assert mb["status"] == "pending" and "0 of 2 unreached carried to PS20261030; 2 still to carry" in mb["notes"]
+
+
+def test_unreached_refs_no_longer_eligible_count_as_resolved(box, gh, capsys):
+    free_hand(box, 3)
+    old = sweep_at(box, "2026-10-29", "pending", batch=["agents/F01", "agents/A1"], cursor=[])  # A1 is on-main
+    assert run("proof-sweep", "--no-commit") == 0
+    assert meta_of(box, old)["status"] == "superseded"
+
+
+def test_a_same_day_rerun_keeps_the_carried_refs_first(box, gh, capsys):
+    free_hand(box, 25)
+    sweep_at(box, "2026-10-29", "pending", batch=refs(20, 21, 22), cursor=[])
+    assert run("proof-sweep", "--no-commit") == 0
+    assert meta_of(box, SWEEP)["batch"][:3] == refs(20, 21, 22)
+    assert run("proof-sweep", "--no-commit") == 0
+    m = meta_of(box, SWEEP)
+    assert m["batch"][:3] == refs(20, 21, 22) and str(m["carried"]) == "3"
+
+
+def failing_writes(monkeypatch, rel):
+    real = cc.pc.set_status
+
+    def fake(spec, r, status, *a, **k):
+        if r == rel:
+            raise OSError(f"{r} changed while writing; not written")
+        return real(spec, r, status, *a, **k)
+
+    monkeypatch.setattr(cc.pc, "set_status", fake)
+
+
+def test_a_source_whose_supersede_write_fails_keeps_its_refs_out_of_the_batch(box, gh, capsys, monkeypatch):
+    free_hand(box, 25)
+    old = sweep_at(box, "2026-10-29", "pending", batch=refs(20, 21), cursor=[])
+    before = (box / old).read_text()
+    failing_writes(monkeypatch, old)
+    assert run("proof-sweep", "--no-commit") == 0
+    batch = meta_of(box, SWEEP)["batch"]
+    assert "agents/F20" not in batch and "agents/F21" not in batch and len(batch) == 15
+    assert (box / old).read_text() == before
+
+
+def test_a_gone_sweep_whose_pending_write_fails_keeps_its_refs_out(box, gh, capsys, monkeypatch):
+    free_hand(box, 5)
+    old = sweep_at(box, "2026-10-28", "running", batch=refs(0, 1), cursor=[], session=DEAD_SID)
+    failing_writes(monkeypatch, old)
+    assert run("proof-sweep", "--no-commit") == 0
+    assert meta_of(box, SWEEP)["batch"] == refs(2, 3, 4)
+    assert meta_of(box, old)["status"] == "running"
+
+
+def test_an_old_sweep_in_another_status_is_held(box, gh, capsys):
+    free_hand(box, 3)
+    odd = sweep_at(box, "2026-10-29", "on-branch", batch=refs(0), cursor=[])
+    before = (box / odd).read_text()
+    assert run("proof-sweep", "--no-commit") == 0
+    assert meta_of(box, SWEEP)["batch"] == refs(1, 2)
+    assert (box / odd).read_text() == before
+
+
+def test_a_dry_run_writes_nothing(box, gh, capsys):
+    free_hand(box, 5)
+    sweep_at(box, "2026-10-28", "running", batch=refs(1, 2), cursor=[], session=DEAD_SID)
+    sweep_at(box, "2026-10-29", "pending", batch=refs(3), cursor=[])
+    before = {p: p.read_bytes() for p in box.rglob("*.md")}
+    assert run("proof-sweep", "--dry-run") == 0
+    assert {p: p.read_bytes() for p in box.rglob("*.md")} == before and gh == []
+
+
+def test_a_cursor_write_is_refused_when_the_cursor_moved_meanwhile(box, gh, capsys, monkeypatch):
+    free_hand(box, 3)
+    assert run("proof-sweep", "--no-commit") == 0
+    real = cc.sweep_cursor_fields
+
+    def racing(p, args):
+        got = real(p, args)
+        cc.pc.write_meta(box / SWEEP, {"cursor": ["agents/F02"]})  # another session's --cursor landed first
+        return got
+
+    monkeypatch.setattr(cc, "sweep_cursor_fields", racing)
+    assert run("set", "ops/PS20261030", "running", "--cursor", "agents/F00", "--no-commit") != 0
+    assert meta_of(box, SWEEP)["cursor"] == ["agents/F02"]
+
+
+def test_the_land_sweep_says_its_next_commands_are_written_not_run(box, gh, stalled, capsys):
+    assert run("land-sweep", "--date", "2026-10-30", "--no-commit") == 0
+    text = (box / LS).read_text()
+    assert "written into that prompt's notes" in text and "This sweep runs none of them" in text
