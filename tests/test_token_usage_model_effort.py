@@ -125,6 +125,17 @@ def test_rule_counts_code_edits_and_agent_calls(tmp_path):
     assert agents["model"] == {"opus": 1, "other": 1, "not named": 1}
 
 
+def test_a_tool_call_repeated_in_another_file_counts_once(tmp_path):
+    root = projects(tmp_path)
+    write(root / "-opt-x" / "sess-copy.jsonl", [  # a resumed copy repeats sess-a's first call, tool ids included
+        call("2026-11-02T10:00:00Z", "m1", effort="medium", inp=10, read=1_000, create=90, out=100,
+             tools=[("Edit", {"file_path": "/w/a.py"})]),
+        call("2026-11-02T12:00:00Z", "new", effort="medium", inp=1, read=10, out=1)])  # its own new call
+    start = datetime.strptime(WEEK, "%Y-%m-%d")
+    rule = tur.week_digest({"dollars_per_percent": 21.4}, start, None, root)["rule"]
+    assert rule["code"]["edits"] == 4 and rule["code"]["on_rule"]["edits"] == 2
+
+
 def test_rule_build_comes_from_the_conductor_config_and_falls_back_to_opus_medium(monkeypatch):
     import prompt_conduct as pcd
 

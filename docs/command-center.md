@@ -579,7 +579,8 @@ external asset; light and dark; one column under 520 px.
     (`usage_cache.call_units`), so it is a split, not a price. The rule block (build model and effort from
     `prompt_conduct.config`, default `claude-opus-5-5`/`medium`): **code written** = transcripts (main or subagent)
     with an Edit/Write/NotebookEdit on a non-doc path in the window, and those edit calls, on the build model at the
-    build effort / at another effort / on another model (a transcript with edits in two buckets counts in both);
+    build effort / at another effort / on another model (a transcript with edits in two buckets counts in both; a
+    tool call a resumed copy repeats counts once, by its id);
     **code-writing agent calls** = `Agent`/`Task` calls whose `subagent_type` is not read-only (`READ_ONLY_AGENTS`;
     none = general-purpose), with an effort (by value) or without, on opus / another model / none named. New JSON
     keys `by_model_effort` (list of `{model, effort, turns, input, output, cache_read, cost}`) and `rule`; every older
