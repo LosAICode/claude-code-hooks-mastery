@@ -148,8 +148,11 @@ def scan(
                             and "limit" not in tool_input
                         ):
                             reads[str(tool_input.get("file_path", ""))] += 1
-                        if model == SYNTHETIC or not isinstance(tool_input, dict):
+                        tool_key = ("tool_use", block.get("id"))  # a resumed copy repeats it: count it once
+                        if model == SYNTHETIC or not isinstance(tool_input, dict) or tool_key in seen:
                             continue
+                        if block.get("id"):
+                            seen.add(tool_key)
                         if block.get("name") in uc.EDIT_TOOLS:
                             p = str(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
                             if p and not p.lower().endswith(uc.DOC_SUFFIXES):
