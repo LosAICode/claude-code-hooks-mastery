@@ -11,7 +11,7 @@ Reads the prompt files (frontmatter status) and the session tracker files, and j
     python3 scripts/command_center.py --html              # write the HTML dashboard, print its path
     python3 scripts/command_center.py set <id|module/id|file> <status> [--commit SHA] [--deployed TS]
                                           [--notes TEXT] [--needs-owner TEXT] [--comment] [--close] [--no-commit]
-                                          running: [--progress 3/6 text]
+                                          running: [--progress 3/6 text]; a sweep: [--cursor REF] (CC129)
                                           done: [--proof TEXT] [--no-deploy WHY] [--dry-run] [--keep-worktree]
     python3 scripts/command_center.py issues [--module M] [--fix [--no-commit]]  # prompts × GitHub issues
     python3 scripts/command_center.py audit [--module M]       # exit 1 when it finds something
@@ -1822,6 +1822,10 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     proof_fields = proof_cmd_fields(view, p, args)
     if proof_fields is None:
         return 2
+    sweep_fields = sweep_cursor_fields(p, args)
+    if sweep_fields is None:
+        return 2
+    proof_fields.update(sweep_fields)
     if args.dry_run:
         if carry is not None:
             print(f"--carry would write {carry_rel(view, p)} (blocked, needs_owner: {carry}) with its own issue")
@@ -2003,6 +2007,41 @@ def proof_cmd_fields(view: View, p: pc.Prompt, args: argparse.Namespace) -> dict
         print(f"{ref_of(p)}: {e}; nothing written", file=sys.stderr)
         return None
     return {k: str(v).strip() for k, v in (("proof_cmd", cmd), ("proof_account", acct)) if v is not None}
+
+
+SWEEP_KINDS = ("proof-sweep", "land-sweep")
+
+
+def sweep_cursor_fields(p: pc.Prompt, args: argparse.Namespace) -> dict[str, Any] | None:
+    """CC129: ``--cursor <ref>`` appends a ref of a sweep's ``batch:`` to its ``cursor:`` and sets ``progress:`` n/batch
+    (a legacy sweep gets its ``batch:`` written from its body); ``--proof-class <class>`` writes ``proof_class:``. The
+    fields to write ({} when neither is given), None (printed) if refused: nothing is written then."""
+    import prompt_morning as pm
+    import prompt_plan as pp
+
+    fields: dict[str, Any] = {}
+    cls = getattr(args, "proof_class", None)
+    if cls is not None:
+        if cls not in pp.PROOF_CLASSES:
+            print(f"--proof-class {cls!r}: one of {', '.join(pp.PROOF_CLASSES)}; nothing written", file=sys.stderr)
+            return None
+        fields["proof_class"] = cls
+    ref = str(getattr(args, "cursor", None) or "").strip()
+    if not ref:
+        return fields
+    if str(p.meta.get("kind") or "") not in SWEEP_KINDS:
+        print(f"--cursor moves a sweep's cursor; {ref_of(p)} is no sweep; nothing written", file=sys.stderr)
+        return None
+    batch = pm.batch_of(p)
+    if ref not in batch:
+        print(f"{ref} is not in {ref_of(p)}'s batch ({', '.join(batch) or 'empty'}); nothing written", file=sys.stderr)
+        return None
+    cursor = pm.cursor_of(p)
+    cursor = cursor if ref in cursor else [*cursor, ref]
+    fields.update({"cursor": cursor, "batch": batch})
+    if getattr(args, "progress", None) is None:
+        args.progress = f"{len(cursor)}/{len(batch)}"
+    return fields
 
 
 def run_owed(view: View, p: pc.Prompt, journal: dict[str, Any]) -> int:
@@ -7023,65 +7062,119 @@ def _create_issue(view: View, title: str, body: str) -> str:
     return m.group(1) if m else ""
 
 
-def write_sweep(view: View, args: argparse.Namespace, *, date: str, mine: Any, opened: list[pc.Prompt], rel_new: str,
-                sid: str, build: Any, count: str, issue_title: str, issue_body: str, commit_msg: str) -> int:
-    """CC29 Do 4, shared by CC55's land sweep: write today's generated sweep prompt (``build(issue)`` gives its text)
-    + its issue; an older one still pending is superseded by it (its issue closed). A sweep a session has claimed is
-    never rewritten (exit 1). ``mine(p)``: p is a sweep of this kind for ``date``; ``opened``: open ones of the kind."""
-    same = next((p for p in view.prompts if mine(p)), None)
+def _with_note(view: View, p: pc.Prompt, text: str) -> str:
+    """``p``'s notes with ``YYYY-MM-DD: text`` appended (as ``set --notes`` writes them)."""
+    day = datetime.fromtimestamp(view.now).strftime("%Y-%m-%d")
+    old = str(p.meta.get("notes") or "")
+    return "; ".join([old, f"{day}: {text}"] if old else [f"{day}: {text}"])
+
+
+def write_sweep(view: View, args: argparse.Namespace, *, date: str, is_kind: Any, rel_new: str, sid: str,
+                eligible: list[str], build: Any, noun: str, issue_title: str, issue_body: str, commit_msg: str) -> int:
+    """CC29 Do 4, shared by CC55's land sweep; CC129: a batch of at most ``BATCH_MAX`` refs with a cursor.
+
+    1. An older open sweep of the kind that is running or blocked and whose holder is gone goes back to ``pending``
+       (batch and cursor kept). One a live session holds is never touched, and its refs stay out of the new batch.
+    2. The unreached, still-eligible refs of the older pending ones go first (oldest sweep first); each of them is then
+       ``superseded`` with ``carried_to:`` (its issue closed). 3. ``eligible`` fills the batch, minus any ref in the
+       cursor of a sweep of the kind from the last ``RESWEEP_DAYS``. 4. Today's own sweep: not pending = a session has
+       it (exit 1); pending with a cursor = started, so it is not rewritten (exit 0); else rewritten.
+    ``build(issue, batch, carried)`` gives the text; ``is_kind(p)``: p is a sweep of this kind."""
+    import prompt_morning as pm
+
+    sweeps = [p for p in view.prompts if is_kind(p)]
+    same = next((p for p in sweeps if str(p.meta.get("sweep_date") or "") == date), None)
     if same and same.status != "pending":
         print(f"{same.rel} is {same.status}: a session has it, so it is not regenerated", file=sys.stderr)
         return 1
-    rel = same.rel if same else rel_new
-    issue = str(same.meta.get("issue") or "") if same else ""
-    if args.dry_run:
-        print(build(issue or None))
+    if same and pm.cursor_of(same):
+        print(f"{same.rel} is pending with a cursor ({len(pm.cursor_of(same))}/{len(pm.batch_of(same))} written): a "
+              f"session started it, so it is not rewritten; `run {same.rel}` goes on from its cursor")
         return 0
+    rel = same.rel if same else rel_new
+    older = [p for p in sweeps if p.status not in pc.CLOSED and p.rel != rel
+             and str(p.meta.get("sweep_date") or "") < date]
+    held = [p for p in older if live_sid(view, p, view.live)]
+    free = [p for p in older if p.rel not in {h.rel for h in held}]
+    gone = [p for p in free if p.status in ("running", "blocked")]
+    carry = [p for p in free if p.status in ("pending", "running", "blocked")]
+    skip = {r for p in held for r in pm.batch_of(p)} | pm.recently_swept(sweeps, date)
+    batch, carried = pm.plan_batch(eligible, carry, skip)
+    n_carried = sum(len(v) for v in carried.values())
+    issue = str(same.meta.get("issue") or "") if same else ""
+    gone_notes = {p.rel: (f"session {str(p.meta['session_id'])[:8]} gone" if p.meta.get("session_id")
+                          else "no session holds it") + ": back to pending with its cursor" for p in gone}
+    if args.dry_run:
+        for p in held:
+            print(f"{p.module} {p.id}: held by live session {live_sid(view, p, view.live)}: not touched, its refs "
+                  "stay out of the batch")
+        for p in gone:
+            print(f"{p.module} {p.id}: {p.status} → pending ({gone_notes[p.rel]})")
+        for p in carry:
+            print(f"{p.module} {p.id}: {len(carried.get(p.rel) or [])} unreached refs carried to {sid}, then superseded")
+        print(build(issue or None, batch, n_carried))
+        return 0
+    rels: list[str] = []
+    for p in gone:
+        notes = _with_note(view, p, gone_notes[p.rel])
+        try:
+            pc.set_status(view.spec, p.rel, "pending", clear=["session_id"], notes=notes, expect={"status": (p.status,)})
+        except (ValueError, OSError) as e:
+            print(f"{p.rel}: left alone ({e})")
+            carry.remove(p)
+            continue
+        p.meta["notes"] = notes  # the carry note below appends to it
+        for s in {r["sid"] for r in view.runs_of(p)}:
+            release_prompt(s, p.rel)
+        rels.append(p.rel)
+        print(f"{p.module} {p.id or p.name}: {p.status} → pending ({gone_notes[p.rel]})")
     if not issue and not args.no_issue:
         issue = _create_issue(view, issue_title, issue_body.format(rel=rel))
     path = Path(str(view.spec["repo"])) / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(build(issue or None))
-    print(f"{'rewrote' if same else 'wrote'} {rel}: {count}" + (f", issue #{issue}" if issue else ", no issue"))
-    rels = [rel]
-    for old in opened:
-        if old.rel == rel or old.status != "pending" or str(old.meta.get("sweep_date") or "") >= date:
-            continue
+    path.write_text(build(issue or None, batch, n_carried))
+    print(f"{'rewrote' if same else 'wrote'} {rel}: {len(batch)} {noun} ({n_carried} carried, {len(eligible)} eligible)"
+          + (f", issue #{issue}" if issue else ", no issue"))
+    rels.append(rel)
+    for old in carry:
+        took = carried.get(old.rel) or []
+        note = f"superseded by {rel}: {len(took)} unreached refs carried to {sid}"
         try:
-            pc.set_status(view.spec, old.rel, "superseded", notes=f"superseded by {rel}", expect={"status": ("pending",)})
+            pc.set_status(view.spec, old.rel, "superseded", notes=_with_note(view, old, note), carried_to=sid,
+                          expect={"status": ("pending",)})
         except (ValueError, OSError) as e:
             print(f"{old.rel}: left alone ({e})")
             continue
         rels += [old.rel, *(pc.place(view.spec, old.rel, "superseded")[1] if view.spec.get("status_folders") else [])]
-        print(f"{old.module} {old.id or old.name}: pending → superseded (by {sid})")
+        print(f"{old.module} {old.id or old.name}: pending → superseded ({note})")
         olds = pi.issues_of(old.meta)
         if olds and not args.no_issue:
             try:
                 pi.gh(str(view.spec["repo"]), "issue", "close", str(olds[0]), "--comment",
-                      f"Superseded by {sid}" + (f" (#{issue})" if issue else "") + f": `{rel}`")
+                      f"Superseded by {sid}" + (f" (#{issue})" if issue else "") + f": `{rel}`; {note}")
             except (OSError, subprocess.SubprocessError) as e:
                 print(f"#{olds[0]} NOT closed ({type(e).__name__}); close it yourself", file=sys.stderr)
     if not args.no_commit:  # a new file: a pathspec commit needs it in the index (this file only, never add -A)
         subprocess.run(["git", "-C", str(view.spec["repo"]), "add", "--", rel], capture_output=True, timeout=20)
-    commit_change(view, ["ops"], rels, commit_msg, args.no_commit)
+    commit_change(view, ["ops"], rels, commit_msg.format(n=len(batch)), args.no_commit)
     return 0
 
 
 def cmd_proof_sweep(view: View, args: argparse.Namespace) -> int:
-    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` (every deployed prompt, oldest first) + its issue;
-    an older sweep still pending is superseded by it. A sweep a session has claimed is never rewritten."""
+    """CC29 Do 4: write today's ``Ops-PS<yyyymmdd>-Proof-Sweep.md`` + its issue; CC129: a batch of at most 15
+    free-hand proofs, oldest first, an unfinished sweep's unreached refs first (``write_sweep``)."""
     import prompt_morning as pm
 
     date = args.date or pm.day_of(view.now)
     sid = pm.sweep_id(date)
-    n = len(pm.sweep_rows(view))
+    eligible = [r["ref"] for r in pm.eligible_rows(pm.sweep_rows(view))]
     return write_sweep(
-        view, args, date=date, mine=lambda p: pm.is_sweep(p) and pm.sweep_date(p) == date,
-        opened=pm.open_sweeps(view), rel_new=pm.sweep_rel(view, date), sid=sid,
-        build=lambda issue: pm.build_sweep(view, date, issue), count=f"{n} deployed prompts",
+        view, args, date=date, is_kind=pm.is_sweep, rel_new=pm.sweep_rel(view, date), sid=sid, eligible=eligible,
+        build=lambda issue, batch, carried: pm.build_sweep(view, date, issue, batch, carried), noun="free-hand proofs",
         issue_title=f"[Ops] {sid}: morning proof sweep {date}",
-        issue_body="Generated prompt `{rel}` (CC29): " + f"{n} deployed prompts to prove live, oldest first.",
-        commit_msg=f"docs(prompts): ops {sid} proof sweep for {date} ({n} prompts)")
+        issue_body="Generated prompt `{rel}` (CC29, CC129): " + f"a batch of at most {pm.BATCH_MAX} of the "
+                   f"{len(eligible)} free-hand proofs owed, oldest first.",
+        commit_msg=f"docs(prompts): ops {sid} proof sweep for {date} ({{n}} prompts)")
 
 
 def cmd_land_sweep(view: View, args: argparse.Namespace) -> int:
@@ -7096,12 +7189,13 @@ def cmd_land_sweep(view: View, args: argparse.Namespace) -> int:
     by_ref = {ref_of(p): p for p in view.prompts}
     asks = {ref: ask for ref, ask in ((r["ref"], owner_ask(by_ref[r["ref"]])) for r in rows if r["ref"] in by_ref) if ask}
     return write_sweep(
-        view, args, date=date, mine=lambda p: pls.is_land(p) and pls.land_date(p) == date,
-        opened=pls.open_lands(view), rel_new=pls.land_rel(view, date), sid=sid,
-        build=lambda issue: pls.build_land(view, rows, date, issue, asks), count=f"{len(rows)} stalled landings",
-        issue_title=f"[Ops] {sid}: land sweep {date}",
-        issue_body="Generated prompt `{rel}` (CC55): " + f"{len(rows)} stalled landings, salvage first.",
-        commit_msg=f"docs(prompts): ops {sid} land sweep for {date} ({len(rows)} landings)")
+        view, args, date=date, is_kind=pls.is_land, rel_new=pls.land_rel(view, date), sid=sid,
+        eligible=[r["ref"] for r in rows],
+        build=lambda issue, batch, carried: pls.build_land(view, rows, date, issue, asks, batch, carried),
+        noun="stalled landings", issue_title=f"[Ops] {sid}: land sweep {date}",
+        issue_body="Generated prompt `{rel}` (CC55, CC129): " + f"a batch of at most {pm.BATCH_MAX} of the "
+                   f"{len(rows)} stalled landings, salvage first.",
+        commit_msg=f"docs(prompts): ops {sid} land sweep for {date} ({{n}} landings)")
 
 
 def cmd_morning(view: View, args: argparse.Namespace) -> int:
@@ -7657,6 +7751,12 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     s.add_argument("--progress", nargs="+", metavar="N[/M] [text]",
                    help="how far a running prompt is, e.g. --progress 3/6 text (the words after it are its text); "
                         "M defaults to its ## Do items")
+    s.add_argument("--cursor", metavar="REF",
+                   help="CC129, on a proof or land sweep: REF (one of its batch:) has its outcome written; appends it "
+                        "to cursor: and sets progress: n/batch (refused for a ref outside the batch)")
+    s.add_argument("--proof-class", dest="proof_class", metavar="CLASS",
+                   help="CC129: write proof_class: (free-cmd, free-hand, paid, owner, event), e.g. a sweep's "
+                        "\"needs a paid proof\" outcome")
     s.add_argument("--needs-owner", dest="needs_owner")
     s.add_argument("--clear", action="append", metavar="KEY", help="remove a frontmatter key (repeatable)")
     s.add_argument("--no-commit", action="store_true")

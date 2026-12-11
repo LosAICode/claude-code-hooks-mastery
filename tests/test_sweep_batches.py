@@ -138,7 +138,7 @@ def test_an_unfinished_pending_sweep_carries_its_unreached_refs_first_and_is_sup
     batch = meta_of(box, SWEEP)["batch"]
     assert batch[:2] == refs(11, 12) and len(batch) == 15
     assert "agents/F10" not in batch  # its outcome is written (7-day skip)
-    assert batch[2:] == refs(*range(13))
+    assert batch[2:] == refs(*range(10), 13, 14, 15)
     o = meta_of(box, old)
     assert o["status"] == "superseded" and o["carried_to"] == "PS20261030"
     assert "2 unreached refs carried to PS20261030" in o["notes"]
