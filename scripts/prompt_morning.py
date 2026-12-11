@@ -105,8 +105,14 @@ def cursor_of(p: pc.Prompt) -> list[str]:
     return _refs(p.meta.get("cursor"))
 
 
+def carried_out_of(p: pc.Prompt) -> list[str]:
+    """The refs an older sweep handed to a newer one (``carried_out:``); they are not carried from it again."""
+    return _refs(p.meta.get("carried_out"))
+
+
 def unreached(p: pc.Prompt) -> list[str]:
-    done = set(cursor_of(p))
+    """``batch`` minus ``cursor`` minus ``carried_out``."""
+    done = set(cursor_of(p)) | set(carried_out_of(p))
     return [r for r in batch_of(p) if r not in done]
 
 
@@ -119,25 +125,28 @@ def recently_swept(sweeps: list[pc.Prompt], date: str, days: int = RESWEEP_DAYS)
     return {r for p in sweeps if since <= str(p.meta.get("sweep_date") or "") <= date for r in cursor_of(p)}
 
 
-def plan_batch(eligible: list[str], carry_from: list[pc.Prompt], skip: set[str],
-               cap: int = BATCH_MAX) -> tuple[list[str], dict[str, list[str]]]:
-    """(batch, {sweep rel: refs carried from it}): the unreached, still-eligible refs of ``carry_from`` (oldest sweep
-    first), then the other eligible refs in their order, up to ``cap``; ``skip`` never goes in."""
+def plan_batch(eligible: list[str], carry_from: list[pc.Prompt], skip: set[str], cap: int = BATCH_MAX,
+               first: list[str] | tuple[str, ...] = ()) -> tuple[list[str], dict[str, list[str]]]:
+    """(batch, {sweep rel: its unreached refs that are in the batch}): ``first`` (a same-day rerun's carried refs),
+    then the unreached, still-eligible refs of ``carry_from`` (oldest sweep first), then the other eligible refs in
+    their order, up to ``cap``; ``skip`` never goes in (but for ``first``: already written as carried)."""
     ok = set(eligible)
-    batch: list[str] = []
-    carried: dict[str, list[str]] = {}
-    for p in sorted(carry_from, key=lambda s: (str(s.meta.get("sweep_date") or ""), s.rel)):
-        took = carried.setdefault(p.rel, [])
-        for r in unreached(p):
-            if len(batch) < cap and r in ok and r not in skip and r not in batch:
-                batch.append(r)
-                took.append(r)
-    for r in eligible:
+    batch: list[str] = [r for r in dict.fromkeys(first) if r in ok][:cap]
+    ordered = sorted(carry_from, key=lambda s: (str(s.meta.get("sweep_date") or ""), s.rel))
+    for r in [*(r for p in ordered for r in unreached(p)), *eligible]:
         if len(batch) >= cap:
             break
-        if r not in skip and r not in batch:
+        if r in ok and r not in skip and r not in batch:
             batch.append(r)
-    return batch, carried
+    inside = set(batch)
+    return batch, {p.rel: [r for r in unreached(p) if r in inside] for p in ordered}
+
+
+def still_to_carry(p: pc.Prompt, batch: list[str], eligible: list[str], resolved: set[str]) -> list[str]:
+    """An older sweep's unreached refs that are neither in ``batch`` nor resolved (no longer eligible: closed, or a
+    written outcome within ``RESWEEP_DAYS``): while any is left, the sweep stays pending."""
+    ok, inside = set(eligible), set(batch)
+    return [r for r in unreached(p) if r not in inside and r in ok and r not in resolved]
 
 
 def sweep_rows(view: Any) -> list[dict[str, Any]]:

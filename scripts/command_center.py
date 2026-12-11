@@ -1847,6 +1847,8 @@ def cmd_set(view: View, args: argparse.Namespace) -> int:
     notes = notes_value(view, p, args)
     old_notes = str(p.meta.get("notes") or "")
     expect = {"status": (p.meta.get("status"),)} if getattr(args, "expect_status", None) else None
+    if "cursor" in sweep_fields:  # CC129: two --cursor writes at once must not lose one (the second is refused)
+        expect = {**(expect or {}), "cursor": (p.meta.get("cursor"),)}
     replace = getattr(args, "replace_notes", None)
     with signals_held():  # CC35 Do 2: a kill waits until the file and its commit are written
         todo = carry_todo(view, p, carry, args.proof) if carry is not None else None  # CC46 Do 5: before the parent
@@ -7074,11 +7076,14 @@ def write_sweep(view: View, args: argparse.Namespace, *, date: str, is_kind: Any
     """CC29 Do 4, shared by CC55's land sweep; CC129: a batch of at most ``BATCH_MAX`` refs with a cursor.
 
     1. An older open sweep of the kind that is running or blocked and whose holder is gone goes back to ``pending``
-       (batch and cursor kept). One a live session holds is never touched, and its refs stay out of the new batch.
-    2. The unreached, still-eligible refs of the older pending ones go first (oldest sweep first); each of them is then
-       ``superseded`` with ``carried_to:`` (its issue closed). 3. ``eligible`` fills the batch, minus any ref in the
-       cursor of a sweep of the kind from the last ``RESWEEP_DAYS``. 4. Today's own sweep: not pending = a session has
-       it (exit 1); pending with a cursor = started, so it is not rewritten (exit 0); else rewritten.
+       (batch and cursor kept). One a live session holds, or in any other status, is never touched, and its refs stay
+       out of the new batch; so do the refs of one whose write fails (a session claimed it meanwhile).
+    2. The unreached, still-eligible refs of the older pending ones go first (oldest sweep first). Each records them in
+       ``carried_out:``; it is ``superseded`` (``carried_to:``, its issue closed) only once nothing is left to carry
+       (a ref no longer eligible counts as resolved), else it stays pending ("N of M unreached carried …").
+    3. ``eligible`` fills the batch, minus any ref in the cursor of a sweep of the kind from the last
+       ``RESWEEP_DAYS``. 4. Today's own sweep: not pending = a session has it (exit 1); pending with a cursor = started,
+       so it is not rewritten (exit 0); else rewritten, its carried refs kept first.
     ``build(issue, batch, carried)`` gives the text; ``is_kind(p)``: p is a sweep of this kind."""
     import prompt_morning as pm
 
@@ -7094,59 +7099,108 @@ def write_sweep(view: View, args: argparse.Namespace, *, date: str, is_kind: Any
     rel = same.rel if same else rel_new
     older = [p for p in sweeps if p.status not in pc.CLOSED and p.rel != rel
              and str(p.meta.get("sweep_date") or "") < date]
-    held = [p for p in older if live_sid(view, p, view.live)]
-    free = [p for p in older if p.rel not in {h.rel for h in held}]
-    gone = [p for p in free if p.status in ("running", "blocked")]
-    carry = [p for p in free if p.status in ("pending", "running", "blocked")]
-    skip = {r for p in held for r in pm.batch_of(p)} | pm.recently_swept(sweeps, date)
-    batch, carried = pm.plan_batch(eligible, carry, skip)
-    n_carried = sum(len(v) for v in carried.values())
+    held = [p for p in older if p.status not in ("pending", "running", "blocked") or live_sid(view, p, view.live)]
+    held_rels = {h.rel for h in held}
+    gone = [p for p in older if p.rel not in held_rels and p.status in ("running", "blocked")]
+    carry = [p for p in older if p.rel not in held_rels]
+    recent = pm.recently_swept(sweeps, date)
+    skip = {r for p in held for r in pm.batch_of(p)} | recent
+    first: list[str] = []
+    if same:  # a same-day rerun: the refs it carried in stay first (their sources may be closed already)
+        try:
+            first = pm.batch_of(same)[:int(str(same.meta.get("carried") or 0))]
+        except ValueError:
+            first = []
     issue = str(same.meta.get("issue") or "") if same else ""
     gone_notes = {p.rel: (f"session {str(p.meta['session_id'])[:8]} gone" if p.meta.get("session_id")
                           else "no session holds it") + ": back to pending with its cursor" for p in gone}
+    rels: list[str] = []
+    if not args.dry_run:
+        for p in gone:
+            notes = _with_note(view, p, gone_notes[p.rel])
+            try:
+                pc.set_status(view.spec, p.rel, "pending", clear=["session_id"], notes=notes,
+                              expect={"status": (p.status,)})
+            except (ValueError, OSError) as e:
+                print(f"{p.rel}: left alone, its refs stay out of the batch ({e})")
+                carry.remove(p)
+                skip |= set(pm.batch_of(p))
+                continue
+            p.meta["notes"] = notes  # the carry note below appends to it
+            for s in {r["sid"] for r in view.runs_of(p)}:
+                release_prompt(s, p.rel)
+            rels.append(p.rel)
+            print(f"{p.module} {p.id or p.name}: {p.status} → pending ({gone_notes[p.rel]})")
+
+    def plan() -> tuple[list[str], dict[str, list[str]], int]:
+        batch, credit = pm.plan_batch(eligible, carry, skip, first=first)
+        carried_in = set(first) | {r for refs in credit.values() for r in refs}
+        return batch, credit, sum(1 for r in batch if r in carried_in)
+
+    batch, credit, n_carried = plan()
     if args.dry_run:
         for p in held:
-            print(f"{p.module} {p.id}: held by live session {live_sid(view, p, view.live)}: not touched, its refs "
-                  "stay out of the batch")
+            who = live_sid(view, p, view.live)
+            print(f"{p.module} {p.id}: " + (f"held by live session {who}" if who else f"{p.status}")
+                  + ": not touched, its refs stay out of the batch")
         for p in gone:
             print(f"{p.module} {p.id}: {p.status} → pending ({gone_notes[p.rel]})")
         for p in carry:
-            print(f"{p.module} {p.id}: {len(carried.get(p.rel) or [])} unreached refs carried to {sid}, then superseded")
+            left = pm.still_to_carry(p, batch, eligible, recent)
+            print(f"{p.module} {p.id}: {len(credit.get(p.rel) or [])} of {len(pm.unreached(p))} unreached carried to "
+                  f"{sid}, then " + (f"pending ({len(left)} still to carry)" if left else "superseded"))
         print(build(issue or None, batch, n_carried))
         return 0
-    rels: list[str] = []
-    for p in gone:
-        notes = _with_note(view, p, gone_notes[p.rel])
-        try:
-            pc.set_status(view.spec, p.rel, "pending", clear=["session_id"], notes=notes, expect={"status": (p.status,)})
-        except (ValueError, OSError) as e:
-            print(f"{p.rel}: left alone ({e})")
-            carry.remove(p)
-            continue
-        p.meta["notes"] = notes  # the carry note below appends to it
-        for s in {r["sid"] for r in view.runs_of(p)}:
-            release_prompt(s, p.rel)
-        rels.append(p.rel)
-        print(f"{p.module} {p.id or p.name}: {p.status} → pending ({gone_notes[p.rel]})")
     if not issue and not args.no_issue:
         issue = _create_issue(view, issue_title, issue_body.format(rel=rel))
     path = Path(str(view.spec["repo"])) / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(build(issue or None, batch, n_carried))
+    closed: list[tuple[pc.Prompt, str]] = []
+    done: set[str] = set()
+    while True:  # the sources are written after the new file; one whose write fails is dropped and the batch re-planned
+        path.write_text(build(issue or None, batch, n_carried))
+        failed = []
+        for old in carry:
+            if old.rel in done:
+                continue
+            took = credit.get(old.rel) or []
+            unreached = pm.unreached(old)
+            left = pm.still_to_carry(old, batch, eligible, recent)
+            out = [*pm.carried_out_of(old), *took]
+            if left:
+                note = f"{len(took)} of {len(unreached)} unreached carried to {sid}; {len(left)} still to carry"
+                fields = {"carried_out": out}
+                status = "pending"
+            else:
+                note = f"superseded by {rel}: {len(took)} unreached refs carried to {sid}"
+                fields = {"carried_out": out, "carried_to": sid}
+                status = "superseded"
+            try:
+                pc.set_status(view.spec, old.rel, status, notes=_with_note(view, old, note),
+                              expect={"status": ("pending",)}, **fields)
+            except (ValueError, OSError) as e:
+                print(f"{old.rel}: left alone, its refs stay out of the batch ({e})")
+                failed.append(old)
+                continue
+            done.add(old.rel)
+            first = [*first, *(r for r in took if r not in first)]  # a re-plan keeps what was written as carried
+            skip |= set(left)  # ... and leaves what it still owns to its next carry
+            rels += [old.rel, *(pc.place(view.spec, old.rel, status)[1]
+                                if status in pc.CLOSED and view.spec.get("status_folders") else [])]
+            print(f"{old.module} {old.id or old.name}: pending → {status} ({note})")
+            if status == "superseded":
+                closed.append((old, note))
+        if not failed:
+            break
+        for old in failed:
+            carry.remove(old)
+            skip |= set(pm.batch_of(old))
+        carry = [p for p in carry if p.rel not in done]
+        batch, credit, n_carried = plan()
     print(f"{'rewrote' if same else 'wrote'} {rel}: {len(batch)} {noun} ({n_carried} carried, {len(eligible)} eligible)"
           + (f", issue #{issue}" if issue else ", no issue"))
     rels.append(rel)
-    for old in carry:
-        took = carried.get(old.rel) or []
-        note = f"superseded by {rel}: {len(took)} unreached refs carried to {sid}"
-        try:
-            pc.set_status(view.spec, old.rel, "superseded", notes=_with_note(view, old, note), carried_to=sid,
-                          expect={"status": ("pending",)})
-        except (ValueError, OSError) as e:
-            print(f"{old.rel}: left alone ({e})")
-            continue
-        rels += [old.rel, *(pc.place(view.spec, old.rel, "superseded")[1] if view.spec.get("status_folders") else [])]
-        print(f"{old.module} {old.id or old.name}: pending → superseded ({note})")
+    for old, note in closed:
         olds = pi.issues_of(old.meta)
         if olds and not args.no_issue:
             try:

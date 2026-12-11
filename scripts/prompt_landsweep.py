@@ -91,7 +91,8 @@ landing. {len(listed)} landings ({carried} carried) of {len(rows)} stalled: {sum
 
 ## Do
 For each landing above, in order (`cursor:` in this prompt's frontmatter lists the ones done; start at the first
-one not in it). Each one ends with its concrete next command written into THAT prompt's notes:
+one not in it). Each one ends with its concrete next command written into that prompt's notes (`--notes`), for the
+session or the owner who takes it on. This sweep runs none of them: no `conduct add`, no `adopt-branch`, no merge.
 1. **salvage** or **rebase**: its next step is one fresh session's work (it merges main into the branch, reruns the
    affected tests and lands with `git merge --no-ff`). Queue it:
    `set <ref> <its status> --notes "{sid} next: cc conduct add <ref>"`, then `command_center.py conduct add <ref>`.
