@@ -72,3 +72,24 @@ def test_prompt_labels_follow_moved_paths():
     moved = {"docs/P/Alpha/Alpha-A1-First.md": "docs/P/Alpha/Completed/Alpha-A1-First.md"}
     labels = sessions.prompt_labels(["docs/P/Alpha/Alpha-A1-First.md", "docs/P/x.md"], index, moved)
     assert labels == {"docs/P/Alpha/Alpha-A1-First.md": "alpha/A1"}
+
+
+def test_model_column_shows_model_and_effort_from_the_usage_cache():  # CC133
+    cache = {"sessions": {"12345678abcdef": {"last": {"ctx": 1, "model": "claude-opus-5-5", "effort": "medium"}},
+                          "87654321": {"last": {"ctx": 1, "model": "claude-fable-5-1"}},
+                          "abcdabcd": {"last": None}, "bad": "x"}}
+    models = sessions.model_labels(cache)
+    assert models == {"12345678abcdef": "opus/medium", "87654321": "fable"}
+    assert sessions.model_labels(None) == {} == sessions.model_labels({"sessions": "x"})
+    rows = [s("12345678abcdef", "working", 30, task="Run x"), s("abcdabcd", "idle", 99)]
+    out = sessions.render(rows, NOW, models=models)
+    header = out.splitlines()[2]
+    assert header.index("seen") < header.index("model") < header.index("task")
+    assert "opus/medium" in out.splitlines()[3] and "opus" not in out.splitlines()[4]
+
+
+def test_model_labels_never_raise_without_a_cache(monkeypatch):  # CC133
+    import usage_cache as uc
+
+    monkeypatch.setattr(uc, "usage_cfg", lambda: (_ for _ in ()).throw(RuntimeError("no config")))
+    assert sessions.load_models() == {}

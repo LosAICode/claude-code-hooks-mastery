@@ -204,8 +204,9 @@ def model_short(model: str) -> str:
 
 
 def usage_parts(u: dict[str, Any] | None, cost: bool = True) -> list[str]:
-    """CC24: ``ctx 182k``, ``opus``, ``$74`` from the usage cache's row, then the flags: past 300k of context (the
-    existing hand-off rule), and a Fable session that touched code (an Edit/Write on a non-doc path) this turn.
+    """CC24: ``ctx 182k``, ``opus`` (CC133: ``opus/medium``), ``$74`` from the usage cache's row, then the flags: past
+    300k of context (the existing hand-off rule), a Fable session that touched code (an Edit/Write on a non-doc path)
+    this turn, and (CC133) a conductor build off the rule's effort (``effort_mark``).
     CC39: the landing leaves the cost out (today's total is in its header)."""
     import usage_cache as uc
 
@@ -215,14 +216,30 @@ def usage_parts(u: dict[str, Any] | None, cost: bool = True) -> list[str]:
     if isinstance(ctx, int):
         parts.append(f"ctx {ctx / 1000:.0f}k")
     if model:
-        parts.append(model_short(model))
+        parts.append(model_effort(model, u.get("effort")))
     if cost and isinstance(u.get("cost_today"), (int, float)):
         parts.append(f"${u['cost_today']:,.0f}")
     if isinstance(ctx, int) and ctx > uc.PAST_CONTEXT:
         parts.append("⚠ past 300k: hand off and start fresh")
     if "fable" in model.lower() and u.get("code_edits"):
         parts.append("⚠ Fable editing code")
+    mark = effort_mark(str(u.get("stage") or ""), str(u.get("effort") or ""), str(u.get("build_effort") or ""))
+    if mark:
+        parts.append(mark)
     return parts
+
+
+def model_effort(model: str, effort: Any = "") -> str:
+    """CC133: ``opus/medium``; ``opus`` when the effort is unknown."""
+    return model_short(model) + (f"/{effort}" if effort else "")
+
+
+def effort_mark(stage: str, effort: str, build_effort: str) -> str:
+    """CC133: ``⚠ build at high (rule: medium)`` for a conductor session at stage ``build`` whose last call ran at
+    another effort than the rule's; "" when either effort is unknown or it is not a build."""
+    if stage != "build" or not effort or not build_effort or effort == build_effort:
+        return ""
+    return f"⚠ build at {effort} (rule: {build_effort})"
 
 
 def session_line(r: dict[str, Any], cost: bool = True) -> str:

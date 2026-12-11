@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import cc_render
 import command_center as cc
 from test_command_center_cc9 import LIVE_SID, NOW, box, fakebin, run, write_prompt  # noqa: F401
 from test_command_center_cc23 import NOW_TS, UCFG, cache_of
@@ -67,7 +68,15 @@ def test_context_and_model_come_from_the_last_call(tmp_path):
         {"type": "user", "timestamp": stamp(29), "message": {"role": "user", "content": "<synthetic>"}},
     ], pad=1_000_000)  # a long line never breaks the read
     f = uc.read_transcript(p, (0, NOW_TS + 1), set())
-    assert f["last"] == {"ctx": 182_000, "model": "claude-opus-5-5"}
+    assert f["last"] == {"ctx": 182_000, "model": "claude-opus-5-5", "effort": ""}
+
+
+def test_the_last_calls_effort_rides_with_its_model(tmp_path):  # CC133
+    import usage_cache as uc
+
+    p = write_jsonl(tmp_path / "s.jsonl", [{**call(50), "effort": "high"}, {**call(30, read=1_000), "effort": "medium"}])
+    assert uc.read_transcript(p, (0, NOW_TS + 1), set())["last"] == {
+        "ctx": 1_010, "model": "claude-opus-5-5", "effort": "medium"}
 
 
 def test_units_weigh_reads_writes_and_output_the_same_for_every_model():
@@ -95,7 +104,7 @@ def test_cost_today_splits_each_models_ccusage_cost_by_units(tmp_path):
     assert out[LIVE_SID]["cost_today"] == pytest.approx(100 * 400 / 1000 + 10 * 0.5)
     assert out[OTHER_SID]["cost_today"] == pytest.approx(100 * 400 / 1000 + 10 * 0.5)
     assert set(out) == {LIVE_SID, OTHER_SID}
-    assert out[LIVE_SID]["last"] == {"ctx": 300, "model": "claude-opus-5-5"}  # the main file only, not its subagent
+    assert out[LIVE_SID]["last"] == {"ctx": 300, "model": "claude-opus-5-5", "effort": ""}  # the main file only
 
 
 def test_a_live_session_with_no_transcript_shows_nothing_not_a_crash(tmp_path):
@@ -154,6 +163,29 @@ def test_a_fable_session_with_a_code_edit_is_flagged_and_an_opus_one_is_not():
     assert "⚠" not in clean
 
 
+def test_a_row_shows_model_slash_effort_when_the_effort_is_known():  # CC133
+    line = cc.session_line(row(ctx=182_000, model="claude-opus-5-5", effort="medium", cost_today=74.2, code_edits=[]))
+    assert "ctx 182k · opus/medium · $74" in line and "⚠" not in line
+    assert "· opus ·" in cc.session_line(row(ctx=1, model="claude-opus-5-5", effort="", cost_today=1.0))
+
+
+@pytest.mark.parametrize("stage, effort, build_effort, mark", [
+    ("build", "high", "medium", "⚠ build at high (rule: medium)"),
+    ("build", "medium", "medium", ""),
+    ("plan", "high", "medium", ""),
+    ("build", "", "medium", ""),
+    ("build", "high", "", ""),
+])
+def test_effort_mark_only_for_a_build_off_its_effort(stage, effort, build_effort, mark):  # CC133
+    assert cc_render.effort_mark(stage, effort, build_effort) == mark
+
+
+def test_a_conductor_build_off_rule_is_marked_in_the_row():  # CC133
+    u = dict(ctx=50_000, model="claude-opus-5-5", cost_today=1.0, code_edits=[], stage="build", build_effort="medium")
+    assert "opus/high · $1 · ⚠ build at high (rule: medium)" in cc.session_line(row(**u, effort="high"))
+    assert "⚠" not in cc.session_line(row(**u, effort="medium"))
+
+
 def test_a_row_without_usage_is_unchanged():
     assert cc.session_line(row()) == cc.session_line({**row(), "usage": None})
     assert "ctx" not in cc.session_line(row())
@@ -185,11 +217,26 @@ def test_cc_header_counts_today_and_each_row_reads_the_cache(usage, capsys):
     assert "ctx 182k · opus · $74" in r
     assert run("--json") == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["sessions"][0]["usage"] == {"ctx": 182_000, "model": "claude-opus-5-5", "cost_today": 74.0,
+    assert data["sessions"][0]["usage"] == {"ctx": 182_000, "model": "claude-opus-5-5", "effort": "", "cost_today": 74.0,
                                             "code_edits": []}
     assert run("--html") == 0
     capsys.readouterr()
     assert "ctx 182k · opus · $74" in (usage["tmp"] / "cc.html").read_text()
+
+
+@pytest.mark.parametrize("stage, effort, marked", [("build", "high", True), ("build", "medium", False),
+                                                   ("plan", "high", False), (None, "high", False)])
+def test_cc_marks_a_conductor_build_off_its_effort(usage, capsys, stage, effort, marked):  # CC133
+    import prompt_conduct as pcd
+
+    put_cache(usage, 21.4 * 70, {LIVE_SID: {"last": {"ctx": 90_000, "model": "claude-opus-5-5", "effort": effort},
+                                            "cost_today": 1.0, "code_edits": []}})
+    if stage:
+        pcd.save_state({"sessions": {"ops/CC1": {"sid": LIVE_SID, "stage": stage, "state": "working"}}})
+    assert run("--full") == 0
+    r = next(x for x in capsys.readouterr().out.splitlines() if x.startswith(f"  {LIVE_SID[:8]}"))
+    assert f"opus/{effort}" in r
+    assert ("⚠ build at high (rule: medium)" in r) is marked
 
 
 def test_a_cache_from_yesterday_shows_no_cost_for_today(usage, capsys):
@@ -216,7 +263,7 @@ def test_refresh_writes_each_live_sessions_usage(usage, fakebin, monkeypatch):
     c = json.loads(usage["cache"].read_text())
     assert set(c["sessions"]) == {LIVE_SID}
     s = c["sessions"][LIVE_SID]
-    assert s["last"] == {"ctx": 120_100, "model": "claude-opus-5-5"}
+    assert s["last"] == {"ctx": 120_100, "model": "claude-opus-5-5", "effort": ""}
     assert s["cost_today"] == pytest.approx(50.0 * (100 + 12_000) / (100 + 12_000 + 100), abs=0.01)
 
 

@@ -569,6 +569,24 @@ external asset; light and dark; one column under 520 px.
     writes the JSON and its text beside it (`usage-digest.txt`). A failed digest is logged and never fails the cache.
     `/cc --html` shows a **Usage this week** card from the JSON with a `file://` link to the text; the terminal `/cc`
     and `--json` show nothing new.
+  - **Model and effort (CC133, 2026-12-10).** The digest adds a **by model and effort** table (turns, input =
+    fresh + cache writes, output, cache read, cost) and a **rule** block under it, also in `--days` (cost `-`). Effort
+    is the transcript line's `effort`, else the subagent's `agent-<id>.meta.json` `effort`, else `-`; `<synthetic>`
+    calls are left out. Cost per row = the model's ccusage cost x that effort's share of the model's call units
+    (`usage_cache.call_units`), so it is a split, not a price. The rule block (build model and effort from
+    `prompt_conduct.config`, default `claude-opus-5-5`/`medium`): **code written** = transcripts (main or subagent)
+    with an Edit/Write/NotebookEdit on a non-doc path in the window, and those edit calls, on the build model at the
+    build effort / at another effort / on another model (a transcript with edits in two buckets counts in both);
+    **code-writing agent calls** = `Agent`/`Task` calls whose `subagent_type` is not read-only (`READ_ONLY_AGENTS`;
+    none = general-purpose), with an effort (by value) or without, on opus / another model / none named. New JSON
+    keys `by_model_effort` (list of `{model, effort, turns, input, output, cache_read, cost}`) and `rule`; every older
+    key and line is unchanged, and a digest without the new keys prints as before.
+    The live view: `/cc` session rows show `opus/medium` (the usage cache's last call now carries `effort`), and a
+    conductor session at stage `build` whose last call ran at another effort than `build_effort` gets
+    `⚠ build at high (rule: medium)`. Desk rows (`board.json` `sessions`) gain `model`, `effort`, `effort_off`, and
+    the same mark at the end of `why`. `sessions.py` has a `model` column from the usage cache. Limits: the rule block
+    cannot tell past conductor stages apart (a "build" there = a transcript that edited code); the live mark compares
+    effort only and reads the last call, so a build between turns shows the effort of its latest call.
 
 ## Names, owed proofs, liveness, holder, stages, window (CC26, 2026-11-09)
 

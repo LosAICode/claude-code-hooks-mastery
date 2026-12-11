@@ -27,8 +27,31 @@ from session_tracker import (  # noqa: E402
     tracker_dir,
 )
 
-COLUMNS = [("id", 8), ("state", 16), ("seen", 5), ("task", 44), ("prompt", 16), ("worktree / branch", 40),
-           ("last commit", 40)]
+COLUMNS = [("id", 8), ("state", 16), ("seen", 5), ("model", 12), ("task", 44), ("prompt", 16),
+           ("worktree / branch", 40), ("last commit", 40)]
+
+
+def model_labels(cache: dict[str, Any] | None) -> dict[str, str]:
+    """CC133: ``opus/medium`` per session from the usage cache's ``sessions`` rows (their latest call)."""
+    from cc_render import model_effort
+
+    rows = (cache or {}).get("sessions")
+    out = {}
+    for sid, row in (rows if isinstance(rows, dict) else {}).items():
+        last = row.get("last") if isinstance(row, dict) else None
+        if isinstance(last, dict) and last.get("model"):
+            out[str(sid)] = model_effort(str(last["model"]), last.get("effort"))
+    return out
+
+
+def load_models() -> dict[str, str]:
+    """``model_labels`` of the configured usage cache; empty when there is none. Never raises."""
+    try:
+        import usage_cache as uc
+
+        return model_labels(uc.load(str((uc.usage_cfg() or {}).get("cache") or uc.DEFAULT_CACHE)))
+    except Exception:  # noqa: BLE001 - the column stays empty
+        return {}
 
 
 def prompt_labels(rels: list[str], index: list[Any], moved: dict[str, str]) -> dict[str, str]:
@@ -93,7 +116,7 @@ def fit(text: str, width: int) -> str:
 
 
 def render(sessions: list[dict[str, Any]], now: float, labels: dict[str, str] | None = None,
-           alive: dict[str, bool] | None = None) -> str:
+           alive: dict[str, bool] | None = None, models: dict[str, str] | None = None) -> str:
     alive = pc.process_states() if alive is None else alive
     waiting = sum(1 for s in sessions if display_state(s, now, alive) == "WAITING ON YOU")
     live = sum(1 for s in sessions if pc.is_live(s, now, alive))
@@ -107,6 +130,7 @@ def render(sessions: list[dict[str, Any]], now: float, labels: dict[str, str] | 
             str(s.get("session_id", ""))[:8],
             display_state(s, now, alive),
             age(now - (parse_iso(s.get("last_seen")) or now)),
+            (models or {}).get(str(s.get("session_id") or ""), ""),
             short_path(s.get("task")) if "/" in str(s.get("task") or "") else str(s.get("task") or ""),
             (labels or {}).get(str(s.get("prompt_file") or "")) or Path(str(s.get("prompt_file") or "")).name,
             where,
@@ -128,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     now = time.time()
     shown = visible(load_sessions(directory), now, args.all)
-    print(render(shown, now, load_labels(shown)))
+    print(render(shown, now, load_labels(shown), models=load_models()))
     return 0
 
 

@@ -233,8 +233,8 @@ def _human_turn(entry: dict[str, Any]) -> bool:
 
 def read_transcript(path: Path, window: tuple[float, float], seen: set[tuple[Any, Any]]) -> dict[str, Any]:
     """One pass over a transcript: ``units`` by model for the calls inside ``window`` (a call repeated in ``seen``
-    counts once), ``last`` = the latest call's context and model, ``code_edits`` = the non-doc paths an
-    Edit/Write/NotebookEdit touched since the last human turn."""
+    counts once), ``last`` = the latest call's context, model and effort (CC133; "" when the line has none),
+    ``code_edits`` = the non-doc paths an Edit/Write/NotebookEdit touched since the last human turn."""
     units: dict[str, float] = {}
     last: dict[str, Any] | None = None
     edits: list[str] = []
@@ -255,7 +255,7 @@ def read_transcript(path: Path, window: tuple[float, float], seen: set[tuple[Any
             model = str(msg.get("model") or "?")
             usage = msg.get("usage")
             if isinstance(usage, dict) and model != "<synthetic>":
-                last = {"ctx": call_context(usage), "model": model}
+                last = {"ctx": call_context(usage), "model": model, "effort": str(entry.get("effort") or "")}  # CC133
                 key = (msg.get("id"), entry.get("requestId"))
                 when = tur.call_time(entry)
                 if key not in seen and when is not None and window[0] <= when < window[1]:
